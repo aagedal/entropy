@@ -547,6 +547,8 @@ pub(super) fn build_bg_compaction_chat(
         compaction: bg_compaction,
         clear_before_index: None,
         prune_state: chat.prune_state.clone(),
+        frozen_system_prompt: chat.frozen_system_prompt.clone(),
+        last_system_prompt: chat.last_system_prompt.clone(),
         archived: false,
     };
     let bg_plan = context::CompactionPlan {
@@ -780,6 +782,8 @@ async fn run_turn_inner(
         }
     }
     let tools = cfg.tool_definitions();
+    let latest_system_prompt = cfg.system_prompt.clone();
+    cfg.system_prompt = chat.sync_system_prompt_for_turn(&latest_system_prompt);
     let system = json!({ "role": "system", "content": cfg.system_prompt });
     let client = crate::wire::http_client();
     let wire = cfg.endpoint.wire_protocol();
@@ -812,6 +816,7 @@ async fn run_turn_inner(
         std::collections::HashSet::new();
     let mut executed_explicit_tools: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+    let mut mutated_since_last_bash = false;
     const MAX_INTENT_NUDGES: usize = 1;
     const MAX_MALFORMED_TOOL_NUDGES: usize = 2;
     const MAX_STOP_HOOK_RETRIES: usize = 2;
@@ -2357,6 +2362,36 @@ async fn run_turn_inner(
                         });
                     }
                 }
+            } else if cfg.persistent
+                && !*stopped.borrow()
+                && mutated_since_last_bash
+                && recovery.goal_continuations < 2
+                && step + 2 < effective_max_steps
+            {
+                recovery.goal_continuations += 1;
+                mutated_since_last_bash = false;
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat.id.clone(),
+                    text: format!(
+                        "Persistent mode: nudging verification pass ({}/2)…",
+                        recovery.goal_continuations
+                    ),
+                });
+                append_and_save(
+                    sessions,
+                    sink.as_ref(),
+                    &cfg.store,
+                    chat,
+                    json!({
+                        "role": "user",
+                        "content": "Persistent mode is active: you modified files without running a verification check afterward. Run the relevant build/test/lint check now, fix any failures, and then present your final verified result."
+                    }),
+                )
+                .await?;
+                if wire == crate::WireProtocol::OpenAiCompletions {
+                    recovery.last_reported_prompt_tokens = None;
+                }
+                continue;
             }
             if let Some(hooks) = &cfg.hooks
                 && hooks.has_event(HookEvent::PostTurn)
@@ -3080,6 +3115,13 @@ async fn run_turn_inner(
                 if is_mutating_builtin || is_extra_tool_mutating {
                     executed_mutating_tools.insert(call.name.clone());
                 }
+                if matches!(call.name.as_str(), "write" | "edit" | "apply_patch")
+                    || is_subagent_apply_patch_mutating
+                {
+                    mutated_since_last_bash = true;
+                } else if call.name == "bash" {
+                    mutated_since_last_bash = false;
+                }
                 // Record non-hybrid tools (all custom `[[tools]]`, `mcp__*`, and non-hybrid
                 // builtins) so user-configured `stop` hooks naming them fire, while read-only
                 // `lsp`/`subagent` never trip built-in `done_check` and read-only turns never
@@ -3685,6 +3727,49 @@ async fn authorize_call(
             ))
         }
         ApprovalDecision::Ask => {
+            if let Some(guardian_ep) = &cfg.guardian_endpoint {
+                let sandbox_active = cfg.approval_rules.sandbox_enforces_path_rules;
+                let verdict = tokio::select! {
+                    biased;
+                    _ = crate::wait_cancelled(stopped) => {
+                        return Err(NOT_RUN.to_string());
+                    }
+                    v = crate::approval::review_tool_call(
+                        guardian_ep,
+                        &call.name,
+                        &call.arguments,
+                        cfg.workspace.main(),
+                        sandbox_active,
+                    ) => v,
+                };
+                match verdict {
+                    crate::approval::GuardianVerdict::Allow { reason } => {
+                        sink.emit(HarnessEvent::Notice {
+                            chat: chat_id.to_string(),
+                            text: format!("Guardian allowed `{}`: {reason}", call.name),
+                        });
+                        return Ok(crate::approval::ApprovalOrigin::Guardian);
+                    }
+                    crate::approval::GuardianVerdict::Deny { reason } => {
+                        sink.emit(HarnessEvent::Notice {
+                            chat: chat_id.to_string(),
+                            text: format!("Guardian blocked `{}`: {reason}", call.name),
+                        });
+                        return Err(format!(
+                            "Error: Blocked by Guardian reviewer ({reason}). Ask the user to run this manually if intended."
+                        ));
+                    }
+                    crate::approval::GuardianVerdict::Escalate { reason } => {
+                        sink.emit(HarnessEvent::Notice {
+                            chat: chat_id.to_string(),
+                            text: format!(
+                                "Guardian escalated `{}` to user: {reason}",
+                                call.name
+                            ),
+                        });
+                    }
+                }
+            }
             if cfg.non_interactive {
                 sink.emit(HarnessEvent::Notice {
                     chat: chat_id.to_string(),

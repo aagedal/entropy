@@ -126,6 +126,25 @@ pub struct AppState {
     pub capabilities: WorkspaceCapabilities,
     pub build_capabilities: WorkspaceCapabilities,
     pub plan_mode: bool,
+    /// Lightweight single-turn persistent mode (`/persistent`): nudges verification checks
+    /// after file edits before finishing a turn.
+    pub persistent_mode: bool,
+    /// Staged memory/skill suggestions awaiting explicit user review (`/memory review`).
+    pub pending_reviews: entropy::PendingReviewQueue,
+    /// Opt-in modal Vim editing inside the prompt composer (`/vim` or `vim_composer = true`).
+    pub vim_composer_enabled: bool,
+    /// True when modal Vim composer is currently in Normal mode (false = Insert mode).
+    pub composer_vim_normal: bool,
+    /// Pending `d` operator in Vim composer Normal mode (for `dd` / `dw`).
+    pub composer_vim_pending_d: bool,
+    /// Screen-reader / accessible TUI mode (`--accessible` or `screen_reader = "on"`).
+    pub accessible_mode: bool,
+    /// Show live Changed-Files Git panel in the docked right-hand sidebar (`/sidebar files`).
+    pub files_sidebar_enabled: bool,
+    /// Cached `git status --short` lines for the live Changed-Files sidebar panel.
+    pub git_changed_files: Vec<String>,
+    /// Optional remote SSH workspace target (`--ssh user@host:/path`).
+    pub ssh_target: Option<entropy::SshTarget>,
     /// Minimal context (bash-only) mode: exposes only `bash` and turns off interactive approvals
     /// while keeping catastrophic + non-`/tmp` recursive `rm` safety guards active.
     pub minimal_context: bool,
@@ -436,6 +455,9 @@ impl AppState {
         // `rebuild_lsp_manager()` enables LSP once workspace trust is applied via
         // `with_workspace_trust`, `with_cli_launch_flags`, or `/trust`.
         let lsp_manager = None;
+        let vim_composer_enabled = config.vim_composer_enabled();
+        let accessible_mode = config.screen_reader_enabled();
+        let files_sidebar_enabled = config.show_files_sidebar_enabled();
 
         let mut state = Self {
             workspace_root,
@@ -455,6 +477,15 @@ impl AppState {
             capabilities,
             build_capabilities: capabilities,
             plan_mode,
+            persistent_mode: false,
+            pending_reviews: entropy::PendingReviewQueue::default(),
+            vim_composer_enabled,
+            composer_vim_normal: false,
+            composer_vim_pending_d: false,
+            accessible_mode,
+            files_sidebar_enabled,
+            git_changed_files: Vec::new(),
+            ssh_target: None,
             minimal_context,
             minimal_context_user_override: None,
             was_minimal_before_plan: false,
@@ -681,6 +712,15 @@ impl AppState {
         cli_overrides: CliConfigOverrides,
         cli_trust_workspace: bool,
     ) -> Self {
+        if cli_overrides.persistent {
+            self.persistent_mode = true;
+        }
+        if cli_overrides.accessible {
+            self.accessible_mode = true;
+        }
+        if let Some(target) = cli_overrides.ssh_target.clone() {
+            self.ssh_target = Some(target);
+        }
         self.cli_overrides = cli_overrides;
         self.cli_trust_workspace = cli_trust_workspace;
         self.rebuild_lsp_manager();

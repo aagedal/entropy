@@ -195,7 +195,14 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
         Vec::new()
     };
     let command_sidebar_active = !ongoing_commands.is_empty() && command_sidebar_eligible;
-    let any_sidebar_active = subagent_sidebar_active || command_sidebar_active;
+    let files_sidebar_active = state.files_sidebar_enabled
+        && !state.sidebar_hidden
+        && !state.inline_mode
+        && !split_diff_active
+        && area.width >= 110
+        && area.height >= 10;
+    let any_sidebar_active =
+        subagent_sidebar_active || command_sidebar_active || files_sidebar_active;
     // Center the conversation column (transcript + warning/error banners + composer + inline
     // strips) on wide terminals (defaults to 120 cols; `/width off` or `max_conversation_width = 0`
     // uses the full terminal width) while keeping header/footer full-width.
@@ -360,14 +367,38 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
                 .split(sidebar_area);
             draw_subagent_sidebar(frame, split[0], state);
             draw_commands_sidebar(frame, split[1], state, &ongoing_commands);
+        } else if subagent_sidebar_active && files_sidebar_active {
+            state.command_sidebar_rect.set(Rect::default());
+            state.command_sidebar_rows.borrow_mut().clear();
+            let split = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+                .split(sidebar_area);
+            draw_subagent_sidebar(frame, split[0], state);
+            draw_files_sidebar(frame, split[1], state);
+        } else if command_sidebar_active && files_sidebar_active {
+            state.subagent_sidebar_rect.set(Rect::default());
+            state.subagent_sidebar_rows.borrow_mut().clear();
+            let split = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+                .split(sidebar_area);
+            draw_commands_sidebar(frame, split[0], state, &ongoing_commands);
+            draw_files_sidebar(frame, split[1], state);
         } else if subagent_sidebar_active {
             state.command_sidebar_rect.set(Rect::default());
             state.command_sidebar_rows.borrow_mut().clear();
             draw_subagent_sidebar(frame, sidebar_area, state);
-        } else {
+        } else if command_sidebar_active {
             state.subagent_sidebar_rect.set(Rect::default());
             state.subagent_sidebar_rows.borrow_mut().clear();
             draw_commands_sidebar(frame, sidebar_area, state, &ongoing_commands);
+        } else {
+            state.subagent_sidebar_rect.set(Rect::default());
+            state.subagent_sidebar_rows.borrow_mut().clear();
+            state.command_sidebar_rect.set(Rect::default());
+            state.command_sidebar_rows.borrow_mut().clear();
+            draw_files_sidebar(frame, sidebar_area, state);
         }
         Rect {
             width: left_w,
@@ -805,6 +836,64 @@ fn draw_subagent_pill(frame: &mut Frame, area: Rect, state: &AppState) {
 /// Docked right-hand Sub-agents sidebar rendered on wide terminals (`width >= 110`) in distinct
 /// violet/purple (`c_branch`) so sub-agents are spatially and visually separated from the main
 /// Entropy conversation and composer.
+fn draw_files_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
+    let border_style = Style::default().fg(c_muted());
+    let title = if state.git_changed_files.is_empty() {
+        " Files (clean) ".to_string()
+    } else {
+        format!(" Files ({}) ", state.git_changed_files.len())
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(if state.accessible_mode {
+            BorderType::Plain
+        } else {
+            BorderType::Rounded
+        })
+        .border_style(border_style)
+        .title(Line::from(Span::styled(title, Style::default().fg(c_branch()).add_modifier(Modifier::BOLD))))
+        .title_bottom(
+            Line::from(Span::styled(
+                " /diff · /sidebar files ",
+                Style::default().fg(c_muted()),
+            ))
+            .right_aligned(),
+        );
+    let inner = block.inner(area);
+    let max_w = inner.width.max(4) as usize;
+    let lines: Vec<Line<'static>> = if state.git_changed_files.is_empty() {
+        vec![Line::from(Span::styled(
+            "Working tree clean.",
+            Style::default().fg(c_muted()),
+        ))]
+    } else {
+        state
+            .git_changed_files
+            .iter()
+            .take(inner.height as usize)
+            .map(|entry| {
+                let status = entry.get(..2).unwrap_or("  ");
+                let path = entry.get(3..).unwrap_or(entry.as_str()).trim();
+                let color = if status.contains('?') || status.contains('A') {
+                    c_ok()
+                } else if status.contains('D') {
+                    c_err()
+                } else {
+                    c_warn()
+                };
+                Line::from(vec![
+                    Span::styled(format!("{status} "), Style::default().fg(color).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        truncate_display(path, max_w.saturating_sub(3)),
+                        Style::default().fg(c_surface_fg()),
+                    ),
+                ])
+            })
+            .collect()
+    };
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
 fn draw_subagent_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
     state.subagent_sidebar_rect.set(area);
     let mut hit_rows = state.subagent_sidebar_rows.borrow_mut();
@@ -1355,8 +1444,14 @@ fn draw_header(
     state: &AppState,
     main_activity: Option<&crate::state::MainAgentActivity>,
 ) {
-    let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
-    let (brand_glyph, brand_color) = if state.busy || state.connection.connecting {
+    let spin = if state.accessible_mode {
+        "*"
+    } else {
+        SPINNER[(state.tick as usize) % SPINNER.len()]
+    };
+    let (brand_glyph, brand_color) = if state.accessible_mode {
+        ("*", c_accent())
+    } else if state.busy || state.connection.connecting {
         let phase = (state.tick as usize / 3) % BRAND_PULSE.len();
         let col = if phase.is_multiple_of(2) { c_accent() } else { c_accent_alt() };
         (BRAND_PULSE[phase], col)
@@ -1379,6 +1474,16 @@ fn draw_header(
             Style::default()
                 .fg(c_badge_fg())
                 .bg(c_warn())
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if let Some(ssh) = state.ssh_target.as_ref() {
+        left.push(Span::raw(" "));
+        left.push(Span::styled(
+            format!(" {} ", truncate_display(&ssh.badge(), 32)),
+            Style::default()
+                .fg(c_badge_fg())
+                .bg(c_branch())
                 .add_modifier(Modifier::BOLD),
         ));
     }
@@ -2349,7 +2454,7 @@ fn draw_composer(
 
     let inner_w = inner.width.max(1) as usize;
     let inner_h = inner.height.max(1) as usize;
-    let (total_rows, cursor_row, cursor_col, scroll_y, visible_lines) =
+    let (total_rows, cursor_row, cursor_col, scroll_y, mut visible_lines) =
         state
             .composer
             .with_wrapped_layout(inner_w, |wrapped_rows, (cursor_row, cursor_col)| {
@@ -2368,21 +2473,51 @@ fn draw_composer(
                     .collect();
                 (total_rows, cursor_row, cursor_col, scroll_y, visible_lines)
             });
+    // Render Fish-style inline history ghost-text suffix in dim style on single-line drafts.
+    if total_rows == 1
+        && let Some(ghost) = state.composer.history_ghost_suffix()
+        && let Some(first_line) = visible_lines.first_mut()
+    {
+        let avail = inner_w.saturating_sub(cursor_col);
+        if avail > 1 {
+            first_line.spans.push(Span::styled(
+                truncate_display(ghost, avail),
+                Style::default().fg(c_muted()),
+            ));
+        }
+    }
     let est_draft_chars = state.composer.expanded_char_estimate();
     let draft_tok_hint = (est_draft_chars >= 240).then(|| format!("~{} tok", est_draft_chars.div_ceil(4)));
-    let right_badge = match (total_rows > inner_h, draft_tok_hint) {
-        (true, Some(tok)) => {
+    let vim_hint = state.vim_composer_enabled.then_some(if state.composer_vim_normal {
+        "NORMAL"
+    } else {
+        "INSERT"
+    });
+    let right_badge = match (total_rows > inner_h, draft_tok_hint, vim_hint) {
+        (true, Some(tok), Some(v)) => {
+            let above = if scroll_y > 0 { "↑" } else { "" };
+            let below = if scroll_y + inner_h < total_rows { "↓" } else { "" };
+            Some(format!(" {v} · {tok} · {above}{below} {}/{total_rows} ", cursor_row + 1))
+        }
+        (true, Some(tok), None) => {
             let above = if scroll_y > 0 { "↑" } else { "" };
             let below = if scroll_y + inner_h < total_rows { "↓" } else { "" };
             Some(format!(" {tok} · {above}{below} {}/{total_rows} ", cursor_row + 1))
         }
-        (true, None) => {
+        (true, None, Some(v)) => {
+            let above = if scroll_y > 0 { "↑" } else { "" };
+            let below = if scroll_y + inner_h < total_rows { "↓" } else { "" };
+            Some(format!(" {v} · {above}{below} {}/{total_rows} ", cursor_row + 1))
+        }
+        (true, None, None) => {
             let above = if scroll_y > 0 { "↑" } else { "" };
             let below = if scroll_y + inner_h < total_rows { "↓" } else { "" };
             Some(format!(" {above}{below} {}/{total_rows} ", cursor_row + 1))
         }
-        (false, Some(tok)) => Some(format!(" {tok} ")),
-        (false, None) => None,
+        (false, Some(tok), Some(v)) => Some(format!(" {v} · {tok} ")),
+        (false, Some(tok), None) => Some(format!(" {tok} ")),
+        (false, None, Some(v)) => Some(format!(" {v} ")),
+        (false, None, None) => None,
     };
     let block = if let Some(badge) = right_badge {
         block.title_top(

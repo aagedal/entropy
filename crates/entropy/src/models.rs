@@ -1455,6 +1455,11 @@ pub async fn fetch_models_for_wire_with_headers_and_timeout(
     }
     let mut parsed = parse_models_response_with_flags(&body);
     if is_local_url(&url) {
+        let first_model = parsed
+            .first()
+            .map(|(m, _)| m.id.as_str())
+            .unwrap_or("");
+        let _ = crate::wire::probe_local_telemetry(base_url, key, first_model).await;
         if let Some(server_n_ctx) = crate::wire::cached_local_server_n_ctx(base_url) {
             for (model, has_runtime_ctx) in &mut parsed {
                 if !*has_runtime_ctx {

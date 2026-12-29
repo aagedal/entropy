@@ -177,18 +177,43 @@ impl ContextBudget {
         self
     }
 
-    /// Applies both `[compaction].buffer` and `[compaction].max_tokens` in canonical precedence:
-    /// `max_tokens = 0` disables provider soft caps before applying `buffer`; any non-zero
-    /// `max_tokens` sets an explicit absolute ceiling (taking precedence over `buffer`).
+    /// Applies an explicit auto-compaction trigger threshold (e.g. `"65%"`, `"24k"`, `"32768"`),
+    /// clamping within `[30%, 95%]` of `context_window` and keeping Stage 1 pruning hysteresis below.
+    pub fn with_auto_compact_at(mut self, spec: Option<&str>) -> Self {
+        let Some(spec) = spec else {
+            return self;
+        };
+        let Some(target_tokens) = parse_auto_compact_at(spec, self.context_window) else {
+            return self;
+        };
+        let base = Self::for_window(self.context_window);
+        let ratio = ((target_tokens as f64) / (self.context_window as f64)).clamp(0.30, 0.95) as f32;
+        self.compact_ratio = ratio;
+        self.prune_ratio = base.prune_ratio;
+        self.prune_target_ratio = base.prune_target_ratio;
+        if self.prune_ratio >= self.compact_ratio - 0.05 {
+            self.prune_ratio = (self.compact_ratio - 0.12).clamp(0.20, 0.85);
+            self.prune_target_ratio = (self.prune_ratio - 0.15).clamp(0.15, self.prune_ratio);
+        }
+        self
+    }
+
+    /// Applies `[compaction].buffer`, `[compaction].auto_compact_at`, and `[compaction].max_tokens`
+    /// in canonical precedence:
+    /// `max_tokens = 0` disables provider soft caps before applying `auto_compact_at`/`buffer`;
+    /// `auto_compact_at` overrides `buffer`; any non-zero `max_tokens` sets an explicit ceiling.
     pub fn with_compaction_config(self, cfg: &crate::config::CompactionConfig) -> Self {
+        let apply_threshold = |b: Self| {
+            if cfg.auto_compact_at.is_some() {
+                b.with_auto_compact_at(cfg.auto_compact_at.as_deref())
+            } else {
+                b.with_compaction_buffer(cfg.buffer.as_deref())
+            }
+        };
         match cfg.max_tokens {
-            Some(0) => self
-                .with_compaction_max_tokens(Some(0))
-                .with_compaction_buffer(cfg.buffer.as_deref()),
-            Some(cap) => self
-                .with_compaction_buffer(cfg.buffer.as_deref())
-                .with_compaction_max_tokens(Some(cap)),
-            None => self.with_compaction_buffer(cfg.buffer.as_deref()),
+            Some(0) => apply_threshold(self.with_compaction_max_tokens(Some(0))),
+            Some(cap) => apply_threshold(self).with_compaction_max_tokens(Some(cap)),
+            None => apply_threshold(self),
         }
     }
 
@@ -321,6 +346,39 @@ pub fn parse_compaction_buffer(raw: &str, context_window: u64) -> Option<u64> {
     }
     let lo = min_reserve.max(1_024).min(max_reserve);
     Some(tokens.clamp(lo, max_reserve))
+}
+
+/// Parses an explicit `[compaction].auto_compact_at` threshold (`"65%"`, `"24k"`, `"32768"`)
+/// into a token count clamped to `[30%, 95%]` of `context_window`.
+pub fn parse_auto_compact_at(raw: &str, context_window: u64) -> Option<u64> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || context_window == 0 {
+        return None;
+    }
+    let min_trigger = ((context_window as f64) * 0.30).round() as u64;
+    let max_trigger = ((context_window as f64) * 0.95).round() as u64;
+    if let Some(pct_str) = trimmed.strip_suffix('%') {
+        let pct: f64 = pct_str.trim().parse().ok()?;
+        if !pct.is_finite() || pct <= 0.0 {
+            return None;
+        }
+        let frac = (pct / 100.0).clamp(0.30, 0.95);
+        return Some(((context_window as f64) * frac).round() as u64);
+    }
+    let tokens = if let Some(k_str) = trimmed.strip_suffix('k') {
+        let k: f64 = k_str.trim().parse().ok()?;
+        if !k.is_finite() || k <= 0.0 {
+            return None;
+        }
+        (k * 1024.0).round() as u64
+    } else {
+        trimmed.parse::<u64>().ok()?
+    };
+    if tokens == 0 || max_trigger == 0 {
+        return None;
+    }
+    let lo = min_trigger.max(2_048).min(max_trigger);
+    Some(tokens.clamp(lo, max_trigger))
 }
 
 /// Rolling tokenizer calibration tracker (`actual_prompt_tokens / estimated_tokens`) so local
@@ -675,6 +733,22 @@ fn for_model_with_wire_options(
             object.remove("reasoning_blocks");
         }
         object.remove("entropy_display");
+        if let Some(delta) = object
+            .remove("entropy_runtime_delta")
+            .and_then(|v| v.as_str().map(str::to_string))
+            .filter(|s| !s.trim().is_empty())
+            && object.get("role").and_then(Value::as_str) == Some("user")
+        {
+            match object.get_mut("content") {
+                Some(Value::String(text)) => {
+                    *text = format!("{delta}\n\n{text}");
+                }
+                Some(Value::Array(parts)) => {
+                    parts.insert(0, json!({ "type": "text", "text": delta }));
+                }
+                _ => {}
+            }
+        }
         if let Some(parts) = object.get_mut("content").and_then(Value::as_array_mut) {
             for part in parts {
                 if let Some(part_obj) = part.as_object_mut() {
@@ -774,6 +848,7 @@ fn build_compaction_summary_message(chat: &Chat) -> (usize, Option<Value>) {
             modified_files,
             tasks,
             pinned_user_prompt,
+            user_constraints,
             ..
         }) if chat.clear_before_index.is_none() || *before_index > clear_start => {
             let start = (*before_index).min(chat.messages.len());
@@ -784,6 +859,15 @@ fn build_compaction_summary_message(chat: &Chat) -> (usize, Option<Value>) {
                 body.push_str("\n\n<user_request>\n");
                 body.push_str(pinned);
                 body.push_str("\n</user_request>");
+            }
+            if !user_constraints.is_empty() && !has_xml_section(summary, "user_constraints") {
+                body.push_str("\n\n<user_constraints>\n");
+                for c in user_constraints {
+                    body.push_str("- ");
+                    body.push_str(c);
+                    body.push('\n');
+                }
+                body.push_str("</user_constraints>");
             }
             body.push_str("\n\n");
             body.push_str(summary);
@@ -2872,7 +2956,8 @@ pub fn build_compaction_prompt_with_scale(
     let system_prompt = format!(
         "Summarize this coding session tightly so the coding agent can continue seamlessly. \
          Keep ONLY high-signal facts in short bullet points:\n\
-         - Goal & user constraints\n\
+         - Goal, explicit user corrections & constraints (preserve every override verbatim)\n\
+         - Active plan & recent short tool results still relevant to the next step\n\
          - Key findings (exact file paths, symbols, exact numeric constants/values, errors)\n\
          - Changes already made\n\
          - Remaining work / next steps{split_turn_clause}\n\
@@ -2972,7 +3057,8 @@ pub fn build_cached_compaction_messages_with_last_user_pos(
         "[Context compaction request — do NOT call any tools]\n\
          Summarize our conversation above tightly so you can continue seamlessly from this point. \
          Keep ONLY high-signal facts in short bullet points:\n\
-         - Goal & user constraints\n\
+         - Goal, explicit user corrections & constraints (preserve every override verbatim)\n\
+         - Active plan & recent short tool results still relevant to the next step\n\
          - Key findings (exact file paths, symbols, exact numeric constants/values, errors)\n\
          - Changes already made\n\
          - Remaining work / next steps{split_turn_clause}\n\
@@ -4760,6 +4846,7 @@ pub const ETA_VALUE: usize = 7007;
 
         let raised = anth.with_compaction_config(&crate::config::CompactionConfig {
             buffer: None,
+            auto_compact_at: None,
             max_tokens: Some(600_000),
             background: None,
         });
@@ -4776,6 +4863,7 @@ pub const ETA_VALUE: usize = 7007;
 
         let disabled_with_buf = anth.with_compaction_config(&crate::config::CompactionConfig {
             buffer: Some("20%".into()),
+            auto_compact_at: None,
             max_tokens: Some(0),
             background: None,
         });
@@ -4792,6 +4880,7 @@ pub const ETA_VALUE: usize = 7007;
 
         let buf_only = anth.with_compaction_config(&crate::config::CompactionConfig {
             buffer: Some("20%".into()),
+            auto_compact_at: None,
             max_tokens: None,
             background: None,
         });

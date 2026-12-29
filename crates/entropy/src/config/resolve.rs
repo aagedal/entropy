@@ -300,6 +300,37 @@ impl EntropyConfig {
         self.resolve_profile_endpoint(trimmed_prof, trimmed_model, effort, parent)
     }
 
+    /// Resolves the optional `[classifier]` fast auxiliary model endpoint (defaulting reasoning
+    /// effort to `Off` when unset so approval triage and commit drafting stay fast).
+    pub fn resolve_classifier_endpoint(&self, parent: &ModelEndpoint) -> Option<ModelEndpoint> {
+        let trimmed_prof = self
+            .classifier
+            .profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let trimmed_model = self
+            .classifier
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if trimmed_prof.is_none()
+            && trimmed_model.is_none()
+            && self.classifier.reasoning_effort.is_none()
+        {
+            return None;
+        }
+        let profile_has_effort = trimmed_prof
+            .and_then(|n| self.profiles.get(n))
+            .is_some_and(|p| p.reasoning_effort.is_some());
+        let effort = self
+            .classifier
+            .reasoning_effort
+            .or_else(|| (!profile_has_effort).then_some(ReasoningEffort::Off));
+        self.resolve_profile_endpoint(trimmed_prof, trimmed_model, effort, parent)
+    }
+
 /// Assembles a [`ModelEndpoint`] from a partially specified [`ResolvedEndpointConfig`] and a
 /// fallback `parent` endpoint.
 ///

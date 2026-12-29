@@ -1731,6 +1731,7 @@ fn review_regressions_metrics_preserves_disk_compaction_history_redacts_provider
         modified_files: vec!["src/main.rs".into()],
         tasks: Vec::new(),
         pinned_user_prompt: None,
+        user_constraints: Vec::new(),
     });
     state.store.save(&mut on_disk).unwrap();
 
@@ -3123,6 +3124,35 @@ fn cd_while_connecting_reissues_probe_and_mode_toggle_preserves_mcp_reconnect() 
 
     let _ = std::fs::remove_dir_all(&dir_b);
     let _ = std::fs::remove_file(&trust_store);
+}
+
+#[test]
+fn composer_ghost_text_vim_line_delete_and_turn_quote() {
+    let mut c = Composer::default();
+    c.history.push("cargo test --workspace".into());
+    c.history.push("cargo clippy --all-targets".into());
+
+    c.insert_str("cargo c");
+    assert_eq!(c.history_ghost_suffix(), Some("lippy --all-targets"));
+    assert!(c.accept_history_ghost());
+    assert_eq!(c.text, "cargo clippy --all-targets");
+    assert_eq!(c.history_ghost_suffix(), None);
+
+    // Undo restores pre-ghost draft cleanly.
+    assert!(c.undo());
+    assert_eq!(c.text, "cargo c");
+
+    // Vim `dd` deletes current line and supports undo.
+    c.insert_str("\nsecond line");
+    assert!(c.delete_current_line());
+    assert_eq!(c.text, "cargo c");
+    assert!(c.undo());
+    assert_eq!(c.text, "cargo c\nsecond line");
+
+    // Quoting inserts a Markdown blockquote cleanly.
+    c.clear();
+    c.insert_quote("line one\nline two");
+    assert_eq!(c.text, "> line one\n> line two\n\n");
 }
 
 #[test]

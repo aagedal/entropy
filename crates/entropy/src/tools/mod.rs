@@ -6,6 +6,7 @@
 //! cleanly with zero platform coupling inside the harness.
 
 mod apply_patch;
+mod batch_query;
 mod board;
 mod compact_output;
 mod git_read;
@@ -20,6 +21,7 @@ mod workspace;
 mod tests;
 
 pub use apply_patch::{HunkLine, PatchHunk, PatchOp, apply_hunks_to_text, parse_patch};
+pub use batch_query::BatchQueryProvider;
 pub use board::{BoardEntry, BoardToolProvider, SwarmBoard};
 pub use git_read::GitReadProvider;
 pub use memory_tool::MemoryToolProvider;
@@ -131,7 +133,16 @@ pub enum ReplayPolicy {
 /// `SubagentMode::from_args(args).is_readonly()` to allow replaying `read_only` sub-agents.
 pub fn replay_policy(name: &str) -> ReplayPolicy {
     match name {
-        "read" | "glob" | "grep" | "git_read" | "lsp" | "tasks" | "web_fetch" | "web_search"
+        "read"
+            | "glob"
+            | "grep"
+            | "git_read"
+            | "batch"
+            | "session_search"
+            | "lsp"
+            | "tasks"
+            | "web_fetch"
+            | "web_search"
         | "mcp_discover" | "mcp_resource" | "mcp_prompt" => {
             ReplayPolicy::Safe
         }

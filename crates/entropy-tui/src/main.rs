@@ -306,6 +306,10 @@ struct Cli {
     #[arg(long, value_enum)]
     approvals: Option<ApprovalArg>,
 
+    /// Who reviews borderline tool approvals: `user` (default) or `guardian` (AI reviewer, fails closed to user).
+    #[arg(long, value_name = "REVIEWER")]
+    approvals_reviewer: Option<String>,
+
     /// OS shell sandbox (macOS Seatbelt / Linux bwrap): workspace (default when flag passed), workspace-net, or off.
     #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "workspace")]
     sandbox: Option<SandboxArg>,
@@ -472,6 +476,30 @@ struct Cli {
     /// Remove a saved `[profiles.<NAME>]` entry from `~/.config/entropy/config.toml` and exit.
     #[arg(long = "remove-profile", value_name = "NAME")]
     remove_profile: Option<String>,
+
+    /// Enable lightweight Persistent mode (verifies file edits with build/test checks before stopping).
+    #[arg(long)]
+    persistent: bool,
+
+    /// List configured `[[automations]]` routines with schedule validation and exit.
+    #[arg(long = "list-automations")]
+    list_automations: bool,
+
+    /// Run a named `[[automations]]` routine headlessly and exit.
+    #[arg(long = "automation", value_name = "NAME")]
+    automation: Option<String>,
+
+    /// Run the cross-process shared local MCP broker daemon (`0600` Unix socket) and exit on signal.
+    #[arg(long = "mcp-broker")]
+    mcp_broker: bool,
+
+    /// Accessible / screen-reader mode (disables decorative animations and rounded borders).
+    #[arg(long)]
+    accessible: bool,
+
+    /// Execute shell commands & file edits on a remote SSH host (`[user@]host[:port]:/remote/path`).
+    #[arg(long, value_name = "TARGET")]
+    ssh: Option<String>,
 }
 
 #[tokio::main]
@@ -484,7 +512,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let _offload_cleanup = OffloadCleanupGuard;
     entropy::cleanup_old_binary();
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
 
     if cli.check_update {
         use std::io::IsTerminal as _;
@@ -755,6 +783,98 @@ async fn main() -> anyhow::Result<()> {
     let (raw_workspace_root, missing_dir_notice) =
         resolve_cli_workspace_root(cli.dir.as_deref(), cli.session.is_some())?;
     let trust_store_path = WorkspaceTrustStore::default_path();
+
+    if cli.mcp_broker {
+        let sock = entropy::mcp::default_broker_socket_path()
+            .ok_or_else(|| anyhow::anyhow!("Could not determine MCP broker socket path"))?;
+        eprintln!("Entropy MCP broker listening on {}", sock.display());
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            let _ = stop_tx.send(true);
+        });
+        return entropy::mcp::run_mcp_broker(sock, stop_rx).await;
+    }
+
+    if cli.list_automations {
+        let loaded = EntropyConfig::load_with_trust(
+            Some(&raw_workspace_root),
+            trust_store_path.as_deref(),
+            cli.trust_workspace,
+        );
+        if loaded.config.automations.is_empty() {
+            println!("No [[automations]] configured.");
+        } else {
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            for a in &loaded.config.automations {
+                let sched_info = match a.validate() {
+                    Ok(spec) => match spec.next_run_after(now_secs) {
+                        Some(next) => format!("ok (next in {}m)", next.saturating_sub(now_secs) / 60),
+                        None => "ok".into(),
+                    },
+                    Err(e) => format!("invalid: {e}"),
+                };
+                println!(
+                    "{}\tenabled={}\tschedule={}\tstatus={}",
+                    a.name, a.enabled, a.schedule, sched_info
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    if let Some(auto_name) = cli.automation.clone() {
+        let loaded = EntropyConfig::load_with_trust(
+            Some(&raw_workspace_root),
+            trust_store_path.as_deref(),
+            cli.trust_workspace,
+        );
+        let auto = loaded
+            .config
+            .automations
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case(auto_name.trim()))
+            .cloned()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Automation `{auto_name}` not found in config (if defined in .entropy/config.toml, pass --trust-workspace)."
+                )
+            })?;
+        if !auto.enabled {
+            anyhow::bail!("Automation `{}` is disabled (`enabled = false`).", auto.name);
+        }
+        auto.validate().map_err(|e| anyhow::anyhow!(e))?;
+        cli.prompt = Some(auto.prompt);
+        if cli.profile.is_none() {
+            cli.profile = auto.profile;
+        }
+        if cli.max_steps.is_none() {
+            cli.max_steps = Some(auto.max_steps.unwrap_or(40));
+        }
+        if cli.approvals.is_none()
+            && let Some(app) = auto.approvals.as_deref()
+        {
+            cli.approvals = match app.trim().to_ascii_lowercase().as_str() {
+                "commands" => Some(ApprovalArg::Commands),
+                "everything" => Some(ApprovalArg::Everything),
+                "never" => Some(ApprovalArg::Never),
+                _ => None,
+            };
+        }
+        if cli.sandbox.is_none()
+            && let Some(sb) = auto.sandbox.as_deref()
+        {
+            cli.sandbox = match sb.trim().to_ascii_lowercase().as_str() {
+                "off" => Some(SandboxArg::Off),
+                "workspace" => Some(SandboxArg::Workspace),
+                "workspace-net" => Some(SandboxArg::WorkspaceNet),
+                _ => None,
+            };
+        }
+    }
 
     if cli.list_profiles {
         let loaded = EntropyConfig::load_with_trust(
@@ -1131,6 +1251,11 @@ async fn main() -> anyhow::Result<()> {
         let _ = crate::ui::set_theme_by_name(saved_theme);
     }
     let cli_toolset: Option<entropy::ToolSet> = resolve_cli_toolset(&cli, &config)?;
+    let parsed_ssh_target = match cli.ssh.as_deref() {
+        Some(raw) => Some(entropy::SshTarget::parse(raw).map_err(|e| anyhow::anyhow!(e))?),
+        None => None,
+    };
+
     let cli_overrides = CliConfigOverrides {
         profile: cli.profile.clone(),
         provider: cli.provider.clone(),
@@ -1151,6 +1276,9 @@ async fn main() -> anyhow::Result<()> {
         web_fetch: cli.web_fetch,
         web_search: cli.web_search,
         persistent_shell: cli.persistent_shell,
+        persistent: cli.persistent,
+        accessible: cli.accessible,
+        ssh_target: parsed_ssh_target,
         minimal_context: cli.minimal || cli_toolset.is_some_and(|t| t.is_bash_only()),
         toolset: cli_toolset,
         auto_load_skills: cli.auto_load_skills,
@@ -1179,6 +1307,14 @@ async fn main() -> anyhow::Result<()> {
         .map(Into::into)
         .or_else(|| config.approval_policy())
         .unwrap_or(ApprovalPolicy::Commands);
+    if let Some(raw_rev) = cli.approvals_reviewer.as_deref() {
+        let parsed = entropy::ApprovalsReviewer::parse(raw_rev).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Invalid --approvals-reviewer `{raw_rev}` (expected `user` or `guardian`)."
+            )
+        })?;
+        config.approvals_reviewer = Some(parsed);
+    }
     let approvals: ApprovalPolicy = if minimal_active
         && cli.approvals.is_none()
         && (cli.minimal || cli_toolset.is_some_and(|t| t.is_bash_only()) || !untrusted_pending)
@@ -1759,6 +1895,7 @@ pub(crate) fn build_turn_config_with_host(
                 .with_stripped_env(config_secret_env_vars.clone()),
         ));
     }
+    let batch_host_fs = host.host_fs.clone();
     if let Some(host_fs) = host.host_fs {
         workspace = workspace.with_host_fs(host_fs);
     }
@@ -1819,7 +1956,7 @@ pub(crate) fn build_turn_config_with_host(
         (capabilities.subagents && effective_toolset.subagent && !minimal_context).then(|| {
         Arc::new(DefaultSubagentHandler {
             project_name: project_name.to_string(),
-            folders,
+            folders: folders.clone(),
             endpoint: subagent_endpoint,
             observer: subagent_tx.map(|tx| {
                 Arc::new(TuiSubagentObserver { tx }) as Arc<dyn entropy::SubagentObserver>
@@ -1893,6 +2030,51 @@ pub(crate) fn build_turn_config_with_host(
             workspace_root.clone(),
             config.permissions.path_boundary_rules(),
         )));
+    }
+    if effective_toolset.batch {
+        let mut batch_ws = Workspace::new(&folders, None, false)?
+            .with_path_rules(config.permissions.path_boundary_rules())
+            .with_image_max_dimension(config.effective_image_max_dimension());
+        if let Some(host_fs) = batch_host_fs {
+            batch_ws = batch_ws.with_host_fs(host_fs);
+        }
+        if !discovered_skills.is_empty() {
+            batch_ws = batch_ws
+                .with_allowed_read_files(discovered_skills.iter().map(|s| s.path.clone()));
+        }
+        if let Some(sess) = &sessions {
+            let tracker = match host.chat_id.as_deref() {
+                Some(cid) => sess.file_tracker_for_chat(cid),
+                None => sess.file_tracker(),
+            };
+            batch_ws = batch_ws.with_read_tracker(tracker);
+        }
+        extra_tools.push(Arc::new(entropy::BatchQueryProvider::new(
+            Arc::new(batch_ws),
+            entropy::GitReadProvider::new(
+                workspace_root.clone(),
+                config.permissions.path_boundary_rules(),
+            ),
+        )));
+    }
+    if effective_toolset.session_search {
+        let endpoint_secrets = entropy::collect_endpoint_direct_secrets(&endpoint);
+        let mut direct_keys: Vec<(&str, &str)> = Vec::new();
+        for s in &endpoint_secrets {
+            direct_keys.push(("ENDPOINT_SECRET", s.as_str()));
+        }
+        for s in &config_direct_secrets {
+            direct_keys.push(("CONFIG_SECRET", s.as_str()));
+        }
+        let masker = Arc::new(entropy::SecretMasker::from_provider_env(
+            &config_secret_env_vars,
+            &direct_keys,
+        ));
+        extra_tools.push(Arc::new(
+            entropy::SessionSearchProvider::new(store.clone(), project_id)
+                .with_exclude_chat_id(host.chat_id.clone())
+                .with_secret_masker(masker),
+        ));
     }
     if effective_toolset.memory {
         extra_tools.push(Arc::new(entropy::MemoryToolProvider::new(
@@ -1986,6 +2168,15 @@ pub(crate) fn build_turn_config_with_host(
     }
     }
 
+    let guardian_endpoint = (config.approvals_reviewer
+        == Some(entropy::ApprovalsReviewer::Guardian))
+    .then(|| {
+        config
+            .resolve_classifier_endpoint(&endpoint)
+            .or_else(|| config.resolve_oracle_endpoint(&endpoint))
+            .unwrap_or_else(|| endpoint.clone())
+    });
+
     Ok(TurnConfig {
         store,
         endpoint,
@@ -1997,11 +2188,13 @@ pub(crate) fn build_turn_config_with_host(
         subagents,
         extra_tools,
         hooks,
-        compaction: config.compaction.clone(),
+        compaction: config.effective_compaction(connection.profile.as_deref()),
         minimal_context,
         resource_meter: config.resource_meter_enabled(),
         tasks_enabled: effective_toolset.tasks,
         ask_user: false,
+        guardian_endpoint,
+        persistent: false,
         max_steps: MAX_STEPS,
     })
 }
@@ -3159,7 +3352,11 @@ async fn tui_event_loop<W: io::Write>(
                             ep.context_window,
                             entropy::WireProtocol::AnthropicMessages,
                         )
-                        .with_compaction_config(&state.config.compaction);
+                        .with_compaction_config(
+                            &state
+                                .config
+                                .effective_compaction(state.connection.profile.as_deref()),
+                        );
                         let _ = entropy::context::reapply_existing_pruning_stubs(
                             &mut active,
                             &warm_budget,
@@ -4105,12 +4302,25 @@ fn launch_turn_task(
         );
     }
     let workspace_trusted = state.is_workspace_trusted();
+    let (ssh_runner, ssh_fs) = match state.ssh_target.clone() {
+        Some(target) => (
+            Some(Arc::new(entropy::SshCommandRunner::new(target.clone()))
+                as Arc<dyn entropy::CommandRunner>),
+            Some(Arc::new(entropy::SshHostFileSystem::new(
+                target,
+                state.workspace_root.clone(),
+            )) as Arc<dyn entropy::HostFileSystem>),
+        ),
+        None => (None, None),
+    };
     let host = TurnHostOverrides {
-        host_fs: None,
-        runner: state
-            .persistent_shell
-            .then(|| state.persistent_shell_runner()),
-        external_runner: false,
+        host_fs: ssh_fs,
+        runner: ssh_runner.clone().or_else(|| {
+            state
+                .persistent_shell
+                .then(|| state.persistent_shell_runner())
+        }),
+        external_runner: ssh_runner.is_some(),
         workspace_trusted,
         goal: state.chat.goal.clone(),
         pending_mcp: state.mcp_pending.clone(),
@@ -4147,6 +4357,7 @@ fn launch_turn_task(
     };
     cfg.max_steps = state.max_steps;
     cfg.ask_user = state.effective_toolset().ask_user;
+    cfg.persistent = state.persistent_mode;
 
     let turn_id = state.allocate_turn_id();
     state.busy = true;
@@ -4293,6 +4504,7 @@ fn launch_background_turn_task(
     };
     cfg.max_steps = state.max_steps;
     cfg.ask_user = state.effective_toolset().ask_user;
+    cfg.persistent = state.persistent_mode;
 
     let turn_id = state.next_unique_turn_id();
     if let Some(bg) = state.background_threads.get_mut(chat_id) {

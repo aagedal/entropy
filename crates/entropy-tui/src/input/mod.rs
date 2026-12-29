@@ -696,6 +696,112 @@ pub(crate) fn handle_key_event(
     let has_slash_suggestions = state.has_slash_suggestions();
     let has_at_suggestions = !has_slash_suggestions && state.has_at_suggestions();
 
+    // Opt-in modal Vim composer Normal mode (`/vim` or `vim_composer = true`).
+    if state.vim_composer_enabled && state.composer_vim_normal {
+        let pending_d = state.composer_vim_pending_d;
+        state.composer_vim_pending_d = false;
+        match key.code {
+            KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if state.composer.redo() {
+                    state.on_composer_edited();
+                }
+                return LoopEffect::None;
+            }
+            KeyCode::Char('h') | KeyCode::Left => {
+                state.composer.move_left();
+                return LoopEffect::None;
+            }
+            KeyCode::Char('l') | KeyCode::Right => {
+                state.composer.move_right();
+                return LoopEffect::None;
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                state.composer.move_visual_up(state.composer_width.get());
+                return LoopEffect::None;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                state.composer.move_visual_down(state.composer_width.get());
+                return LoopEffect::None;
+            }
+            KeyCode::Char('w') => {
+                if pending_d {
+                    state.composer.delete_word_forward();
+                    state.on_composer_edited();
+                } else {
+                    state.composer.move_word_right();
+                }
+                return LoopEffect::None;
+            }
+            KeyCode::Char('b') => {
+                state.composer.move_word_left();
+                return LoopEffect::None;
+            }
+            KeyCode::Char('0') | KeyCode::Home => {
+                state.composer.move_home();
+                return LoopEffect::None;
+            }
+            KeyCode::Char('$') | KeyCode::End => {
+                state.composer.move_end();
+                return LoopEffect::None;
+            }
+            KeyCode::Char('x') => {
+                state.composer.delete();
+                state.on_composer_edited();
+                return LoopEffect::None;
+            }
+            KeyCode::Char('d') => {
+                if pending_d {
+                    if state.composer.delete_current_line() {
+                        state.on_composer_edited();
+                    }
+                } else {
+                    state.composer_vim_pending_d = true;
+                }
+                return LoopEffect::None;
+            }
+            KeyCode::Char('u') => {
+                if state.composer.undo() {
+                    state.on_composer_edited();
+                }
+                return LoopEffect::None;
+            }
+            KeyCode::Char('i') => {
+                state.composer_vim_normal = false;
+                return LoopEffect::None;
+            }
+            KeyCode::Char('I') => {
+                state.composer.move_home();
+                state.composer_vim_normal = false;
+                return LoopEffect::None;
+            }
+            KeyCode::Char('a') => {
+                state.composer.move_right();
+                state.composer_vim_normal = false;
+                return LoopEffect::None;
+            }
+            KeyCode::Char('A') => {
+                state.composer.move_end();
+                state.composer_vim_normal = false;
+                return LoopEffect::None;
+            }
+            KeyCode::Char('o') => {
+                state.composer.move_end();
+                state.composer.insert_char('\n');
+                state.on_composer_edited();
+                state.composer_vim_normal = false;
+                return LoopEffect::None;
+            }
+            KeyCode::Enter => {
+                state.composer_vim_normal = false;
+                // Fall through to normal Enter submission below.
+            }
+            KeyCode::Esc => {
+                // Fall through to normal Esc (double-Esc rewind when idle).
+            }
+            _ => return LoopEffect::None,
+        }
+    }
+
     match key.code {
         KeyCode::Esc => {
             if has_slash_suggestions {
@@ -751,6 +857,10 @@ pub(crate) fn handle_key_event(
                 } else {
                     state.push_notice("Stopping current turn…", false);
                 }
+                state.last_esc_at = None;
+            } else if state.vim_composer_enabled && !state.composer_vim_normal {
+                state.composer_vim_normal = true;
+                state.composer_vim_pending_d = false;
                 state.last_esc_at = None;
             } else if !state.composer.text.is_empty() {
                 state.composer.clear();
@@ -935,9 +1045,21 @@ pub(crate) fn handle_key_event(
             state.on_composer_edited();
         }
         KeyCode::Left => state.composer.move_left(),
-        KeyCode::Right => state.composer.move_right(),
+        KeyCode::Right => {
+            if !state.composer.accept_history_ghost() {
+                state.composer.move_right();
+            } else {
+                state.on_composer_edited();
+            }
+        }
         KeyCode::Home => state.composer.move_home(),
-        KeyCode::End => state.composer.move_end(),
+        KeyCode::End => {
+            if !state.composer.accept_history_ghost() {
+                state.composer.move_end();
+            } else {
+                state.on_composer_edited();
+            }
+        }
         KeyCode::Up => {
             if has_slash_suggestions {
                 if state.move_slash_selection(-1) {

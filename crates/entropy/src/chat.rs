@@ -135,6 +135,11 @@ pub struct Compaction {
     /// never drift or vanish in lossy summaries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_user_prompt: Option<String>,
+    /// Explicit user corrections and mid-session constraints extracted from compacted user turns
+    /// (e.g. "don't use regex", "keep X unchanged") so local models never revert user overrides
+    /// after compaction.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_constraints: Vec<String>,
 }
 
 /// Status of one item in a session's shared task checklist.
@@ -382,6 +387,14 @@ pub struct Chat {
     /// Persistent Stage 1 pruning epoch state so KV-cache prefixes stay stable across turns.
     #[serde(default, skip_serializing_if = "PruneState::is_empty")]
     pub prune_state: PruneState,
+    /// Step-0 system prompt frozen at the start of the active KV-cache epoch so mid-session
+    /// mode/tool toggles emit append-only deltas instead of invalidating the cached prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen_system_prompt: Option<String>,
+    /// Most recent full system prompt already communicated to the model (either via
+    /// `frozen_system_prompt` or via append-only `<runtime_update>` deltas).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_system_prompt: Option<String>,
     /// Whether the user archived this thread from the multi-thread overview.
     #[serde(default, skip_serializing_if = "is_false")]
     pub archived: bool,
@@ -1276,6 +1289,8 @@ impl Chat {
             compaction: None,
             clear_before_index: None,
             prune_state: PruneState::default(),
+            frozen_system_prompt: None,
+            last_system_prompt: None,
             parent_id: None,
             forked_at: None,
             subagent: None,
@@ -1345,6 +1360,10 @@ impl Chat {
         forked
             .prune_state
             .retain_existing_calls(&forked.messages[active_start..]);
+        if keep > active_start {
+            forked.frozen_system_prompt = self.frozen_system_prompt.clone();
+            forked.last_system_prompt = self.last_system_prompt.clone();
+        }
         forked.tasks = self.tasks.clone();
         forked.goal = self.goal.clone();
         if self.title != "New chat" {
@@ -1366,6 +1385,56 @@ impl Chat {
             self.compaction = None;
         }
         self.prune_state.reset();
+        self.frozen_system_prompt = None;
+        self.last_system_prompt = None;
+    }
+
+    /// Resolves the wire system prompt for the upcoming turn while keeping Message 0 byte-for-byte
+    /// frozen across mid-session mode/tool changes (emitting an append-only `<runtime_update>`
+    /// delta on the latest user message instead of invalidating local/cloud prompt caches).
+    pub fn sync_system_prompt_for_turn(&mut self, current_system_prompt: &str) -> String {
+        let active_start = self.active_start_index();
+        let has_prior_assistant = self.messages[active_start..]
+            .iter()
+            .any(|m| m["role"].as_str() == Some("assistant"));
+
+        if !has_prior_assistant || self.frozen_system_prompt.is_none() {
+            self.frozen_system_prompt = Some(current_system_prompt.to_string());
+            self.last_system_prompt = Some(current_system_prompt.to_string());
+            return current_system_prompt.to_string();
+        }
+
+        let frozen = self
+            .frozen_system_prompt
+            .as_deref()
+            .unwrap_or(current_system_prompt);
+        let prev = self.last_system_prompt.as_deref().unwrap_or(frozen);
+        if prev == current_system_prompt {
+            return frozen.to_string();
+        }
+
+        if let Some(delta) = crate::prompt::compute_prompt_delta(prev, current_system_prompt)
+            && let Some(user_msg) = self.messages[active_start..]
+                .iter_mut()
+                .rev()
+                .find(|m| m["role"].as_str() == Some("user"))
+            && let Some(obj) = user_msg.as_object_mut()
+        {
+            let merged = match obj.get("entropy_runtime_delta").and_then(Value::as_str) {
+                Some(existing) if !existing.trim().is_empty() => format!("{existing}\n\n{delta}"),
+                _ => delta,
+            };
+            obj.insert("entropy_runtime_delta".into(), Value::String(merged));
+            let frozen_owned = frozen.to_string();
+            self.last_system_prompt = Some(current_system_prompt.to_string());
+            return frozen_owned;
+        }
+
+        // Change was too large (e.g., switching to/from `--minimal` or replacing SYSTEM.md)
+        // or no user message exists to carry a delta: refresh the frozen prefix cleanly.
+        self.frozen_system_prompt = Some(current_system_prompt.to_string());
+        self.last_system_prompt = Some(current_system_prompt.to_string());
+        current_system_prompt.to_string()
     }
 
     /// Lowest message index visible to the model (respecting both `/clear` and compaction).
@@ -1402,8 +1471,20 @@ impl Chat {
             .as_ref()
             .filter(|c| self.clear_before_index.is_none() || c.before_index > clear_start)
             .and_then(|c| c.pinned_user_prompt.as_deref());
+        let prev_constraints: &[String] = self
+            .compaction
+            .as_ref()
+            .filter(|c| self.clear_before_index.is_none() || c.before_index > clear_start)
+            .map_or(&[], |c| c.user_constraints.as_slice());
         let pinned_user_prompt =
             extract_pinned_user_prompt(&self.messages, clear_start, clamped, prev_pinned);
+        let user_constraints = extract_user_constraints(
+            &self.messages,
+            clear_start,
+            clamped,
+            pinned_user_prompt.as_deref(),
+            prev_constraints,
+        );
         self.compaction = Some(Compaction {
             before_index: clamped,
             summary,
@@ -1412,6 +1493,7 @@ impl Chat {
             modified_files,
             tasks: self.tasks.clone(),
             pinned_user_prompt,
+            user_constraints,
         });
         // Preserve already-pruned call IDs still present in the retained tail so compaction never
         // un-prunes large tool outputs; reset cleanly when no pruned calls remain in the tail.
@@ -1420,6 +1502,10 @@ impl Chat {
         if self.prune_state.pruned_count() == 0 {
             self.prune_state.reset();
         }
+        // Stage 2 compaction already resets the KV-cache prefix, so allow the next turn to
+        // refresh the frozen system prompt cleanly without carrying stale deltas.
+        self.frozen_system_prompt = None;
+        self.last_system_prompt = None;
     }
 
     /// Inspects `self.messages` for any assistant `tool_calls` that are missing matching
@@ -2328,6 +2414,118 @@ fn extract_pinned_user_prompt(
     })
 }
 
+const MAX_USER_CONSTRAINTS: usize = 8;
+const MAX_SINGLE_CONSTRAINT_CHARS: usize = 200;
+const MAX_TOTAL_CONSTRAINTS_CHARS: usize = 1_200;
+
+/// Returns `true` when a user turn contains explicit correction or constraint phrasing worth
+/// pinning verbatim across compactions so local models do not revert user overrides.
+fn looks_like_user_constraint(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "don't ",
+        "dont ",
+        "do not ",
+        "never ",
+        "avoid ",
+        "instead",
+        "actually,",
+        "actually ",
+        "no, ",
+        "nope,",
+        "stop ",
+        "must ",
+        "always ",
+        "only use ",
+        "keep ",
+        "without ",
+        "make sure ",
+        "please don't",
+        "not ",
+        "revert ",
+        "prefer ",
+    ];
+    MARKERS.iter().any(|m| lower.contains(m))
+}
+
+/// Extracts concise, deduplicated user corrections/constraints from compacted user turns
+/// (preserving prior constraints and skipping the already-pinned originating prompt).
+fn extract_user_constraints(
+    messages: &[Value],
+    clear_start: usize,
+    clamped: usize,
+    pinned_prompt: Option<&str>,
+    previous: &[String],
+) -> Vec<String> {
+    let end = clamped.min(messages.len());
+    let start = clear_start.min(end);
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut total_chars = 0usize;
+
+    let mut push_item = |raw: &str| {
+        if out.len() >= MAX_USER_CONSTRAINTS || total_chars >= MAX_TOTAL_CONSTRAINTS_CHARS {
+            return;
+        }
+        let cleaned = raw
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if cleaned.is_empty() {
+            return;
+        }
+        let clipped = crate::tools::clip(&cleaned, MAX_SINGLE_CONSTRAINT_CHARS);
+        let key = clipped.to_ascii_lowercase();
+        if seen.insert(key) {
+            total_chars += clipped.len();
+            out.push(clipped);
+        }
+    };
+
+    for prev in previous {
+        push_item(prev);
+    }
+
+    let pinned_norm = pinned_prompt.map(|s| s.trim().to_ascii_lowercase());
+    let mut saw_first_real_user = false;
+    for msg in &messages[start..end] {
+        if msg["role"].as_str() != Some("user") {
+            continue;
+        }
+        let text = match &msg["content"] {
+            Value::String(s) => s.trim().to_string(),
+            Value::Array(parts) => parts
+                .iter()
+                .filter(|p| {
+                    !p.get("entropy_meta").and_then(Value::as_bool).unwrap_or(false)
+                        && !p.get("superviser_meta").and_then(Value::as_bool).unwrap_or(false)
+                        && matches!(p.get("type").and_then(Value::as_str), Some("text" | "input_text"))
+                })
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        if text.is_empty() || is_synthetic_harness_user_message(&text) {
+            continue;
+        }
+        if !saw_first_real_user {
+            saw_first_real_user = true;
+            if pinned_norm.as_deref() == Some(text.to_ascii_lowercase().as_str()) {
+                continue;
+            }
+        }
+        if looks_like_user_constraint(&text) {
+            push_item(&text);
+        }
+    }
+    out
+}
+
 /// Extracts the human-readable title seed from a user message's `content` (string or multimodal array).
 pub fn user_message_title_source(content: &Value) -> Option<String> {
     match content {
@@ -2771,6 +2969,7 @@ mod tests {
             modified_files: Vec::new(),
             tasks: Vec::new(),
             pinned_user_prompt: None,
+            user_constraints: Vec::new(),
         });
         store.save(&mut c3).unwrap();
 
@@ -3520,5 +3719,66 @@ mod tests {
             2,
             "export_markdown must include input_image and image parts:\n{md}"
         );
+    }
+
+    #[test]
+    fn sync_system_prompt_freezes_prefix_and_emits_append_only_deltas() {
+        let mut chat = Chat::new("proj");
+        let build_prompt = "You are Entropy.\nTools: read, write, edit, bash.\nWorkspace: /repo.";
+        let plan_prompt = "You are Entropy.\nTools: read.\nRead-only / Plan mode: file edits and shell commands are disabled.\nWorkspace: /repo.";
+
+        // Turn 1: freezes the Build prompt with zero delta overhead.
+        chat.messages.push(json!({"role": "user", "content": "Inspect lib.rs"}));
+        let sys1 = chat.sync_system_prompt_for_turn(build_prompt);
+        assert_eq!(sys1, build_prompt);
+        assert!(chat.messages[0].get("entropy_runtime_delta").is_none());
+
+        // Assistant responds on Turn 1.
+        chat.messages.push(json!({"role": "assistant", "content": "Done."}));
+
+        // Turn 2: user switches to Plan mode. Message 0 stays frozen; Turn 2 user carries delta.
+        chat.messages.push(json!({"role": "user", "content": "Plan the refactor"}));
+        let sys2 = chat.sync_system_prompt_for_turn(plan_prompt);
+        assert_eq!(sys2, build_prompt, "Step-0 system prompt must stay byte-for-byte frozen");
+        let wire2 = crate::context::active_messages(&chat);
+        let u2_wire = wire2[2]["content"].as_str().unwrap();
+        assert!(u2_wire.contains("<runtime_update>"), "{u2_wire}");
+        assert!(u2_wire.contains("Read-only / Plan mode"), "{u2_wire}");
+        assert!(u2_wire.ends_with("Plan the refactor"), "{u2_wire}");
+        // Stored display content remains untouched for the TUI.
+        assert_eq!(chat.messages[2]["content"], "Plan the refactor");
+
+        // Turn 3: still in Plan mode -> no duplicate delta, prefix stays identical.
+        chat.messages.push(json!({"role": "assistant", "content": "Here is the plan."}));
+        chat.messages.push(json!({"role": "user", "content": "Looks good"}));
+        let sys3 = chat.sync_system_prompt_for_turn(plan_prompt);
+        assert_eq!(sys3, build_prompt);
+        assert!(chat.messages[4].get("entropy_runtime_delta").is_none());
+
+        // /clear resets the frozen prefix so the next turn picks up the current prompt cleanly.
+        chat.clear_context();
+        chat.messages.push(json!({"role": "user", "content": "Fresh task"}));
+        let sys4 = chat.sync_system_prompt_for_turn(plan_prompt);
+        assert_eq!(sys4, plan_prompt);
+    }
+
+    #[test]
+    fn compaction_preserves_user_constraints_in_wire_summary() {
+        let mut chat = Chat::new("proj");
+        chat.messages.push(json!({"role": "user", "content": "Build a parser for log lines"}));
+        chat.messages.push(json!({"role": "assistant", "content": "Using regex..."}));
+        chat.messages.push(json!({"role": "user", "content": "No, don't use regex; keep it zero-alloc instead."}));
+        chat.messages.push(json!({"role": "assistant", "content": "Switched to manual scanner."}));
+        chat.messages.push(json!({"role": "user", "content": "Now add unit tests"}));
+
+        chat.set_compaction_with_files(4, "Built zero-alloc log scanner.".into(), vec![], vec![]);
+        let comp = chat.compaction.as_ref().unwrap();
+        assert_eq!(comp.user_constraints.len(), 1);
+        assert!(comp.user_constraints[0].contains("don't use regex"));
+
+        let wire = crate::context::active_messages(&chat);
+        let summary_text = wire[0]["content"].as_str().unwrap();
+        assert!(summary_text.contains("<user_constraints>"), "{summary_text}");
+        assert!(summary_text.contains("don't use regex"), "{summary_text}");
     }
 }

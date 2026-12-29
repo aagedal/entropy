@@ -178,11 +178,18 @@ max_depth = 1            # 1..=2 (2 allows depth-1 sub-agents to fan out read-on
 plan_profile = "claude"
 build_profile = "local"
 
-# Optional context compaction tuning
+# Optional context compaction tuning (also supported per profile via `[profiles.<name>.compaction]`)
 [compaction]
+auto_compact_at = "75%"  # explicit trigger threshold (overrides buffer when set)
 buffer = "15%"           # headroom reserved before Stage 2 compaction
 max_tokens = 367000      # optional soft compaction token cap (0 disables 1M cloud soft cap)
 background = true        # async pre-compaction between Stage 1 and Stage 2
+
+# Optional fast auxiliary model for AI Guardian approvals (`approvals_reviewer = "guardian"`),
+# commit drafting, and background memory review
+[classifier]
+profile = "local"
+reasoning_effort = "off"
 
 # Optional advisor model for `/oracle <question>`
 [oracle]
@@ -256,6 +263,12 @@ Remote Streamable HTTP MCP servers also support OAuth 2.0 (`client_credentials` 
 | `--tools <SPEC>` | — | Comma-separated tool overrides (e.g. `+web_search,-ask_user`). |
 | `--stream-idle-timeout <SECS>` | `ENTROPY_STREAM_IDLE_TIMEOUT_SECS` | Idle timeout waiting for headers/SSE chunks (`0` disables; default `300`). |
 | `--approvals <POLICY>` | — | `commands`, `everything`, or `never`. |
+| `--approvals-reviewer <REV>` | — | `user` (default) or `guardian` (AI safety reviewer failing closed to user). |
+| `--persistent` | — | Lightweight single-turn Persistent mode (nudges build/test verification after edits). |
+| `--list-automations` / `--automation <NAME>` | — | Validate/list or execute declarative `[[automations]]` routines headlessly. |
+| `--mcp-broker` | — | Run the cross-process shared local MCP broker daemon (`0600` Unix socket). |
+| `--accessible` | `ENTROPY_ACCESSIBLE` | Screen-reader / accessible TUI mode (plain borders, no animations/spinners). |
+| `--ssh <TARGET>` | — | Run shell & file operations on a remote host (`[user@]host[:port]:/remote/path`). |
 | `--sandbox [MODE]` | — | `workspace` (default when passed), `workspace-net`, or `off`. |
 | `--plan` | — | Start in read-only Plan mode. |
 | `--minimal` | — | Bash-only minimal context mode. |

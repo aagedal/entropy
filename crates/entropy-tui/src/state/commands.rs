@@ -679,6 +679,9 @@ impl AppState {
     /// Returns a cached [`ContextBreakdown`] for `/status` Tab 1 so 12.5 Hz redraw ticks never
     /// repeat synchronous disk I/O or full transcript scans when nothing relevant changed.
     pub fn cached_context_breakdown(&self) -> ContextBreakdown {
+        let eff_comp = self
+            .config
+            .effective_compaction(self.connection.profile.as_deref());
         let key = super::StatusBreakdownKey {
             chat_id: self.chat.id.clone(),
             message_count: self.chat.messages.len(),
@@ -706,8 +709,9 @@ impl AppState {
             custom_tools_len: self.config.tools.len(),
             edit_mode: self.config.edit_mode,
             workspace_trusted: self.is_workspace_trusted(),
-            compaction_buffer: self.config.compaction.buffer.clone(),
-            compaction_max_tokens: self.config.compaction.max_tokens,
+            compaction_buffer: eff_comp.buffer,
+            compaction_auto_compact_at: eff_comp.auto_compact_at,
+            compaction_max_tokens: eff_comp.max_tokens,
             clear_before: self.chat.clear_before_index,
             auto_load_skills: self.config.auto_load_skills_enabled(),
         };
@@ -723,11 +727,14 @@ impl AppState {
 
     /// Computes an accurate, zero-LLM-call component breakdown of the active context window.
     pub fn compute_context_breakdown(&self) -> ContextBreakdown {
+        let eff_comp = self
+            .config
+            .effective_compaction(self.connection.profile.as_deref());
         let budget = ContextBudget::for_window_and_wire(
             self.connection.context_window,
             self.connection.wire,
         )
-        .with_compaction_config(&self.config.compaction);
+        .with_compaction_config(&eff_comp);
 
         let effective_ts = self.effective_toolset();
         let minimal =
@@ -835,9 +842,7 @@ impl AppState {
             prune_threshold: budget.prune_threshold(),
             prune_ratio: budget.prune_ratio,
             prune_target_ratio: budget.prune_target_ratio,
-            bg_compact_threshold: self
-                .config
-                .compaction
+            bg_compact_threshold: eff_comp
                 .background_enabled()
                 .then_some(budget.background_compact_threshold()),
             system_prompt_tokens,
@@ -1774,6 +1779,90 @@ impl AppState {
                     CommandAction::SendPrompt(arg.to_string())
                 }
             }
+            "persistent" => {
+                let arg = rest.trim().to_ascii_lowercase();
+                let next = match arg.as_str() {
+                    "" | "toggle" => !self.persistent_mode,
+                    "on" | "true" | "1" | "enable" => true,
+                    "off" | "false" | "0" | "disable" => false,
+                    _ => {
+                        self.push_notice(
+                            "Usage: /persistent [on|off] — verifies file edits before stopping a turn.",
+                            true,
+                        );
+                        return CommandAction::None;
+                    }
+                };
+                self.persistent_mode = next;
+                self.push_notice(
+                    if next {
+                        "Persistent mode ON: edited turns will verify builds/tests before stopping."
+                    } else {
+                        "Persistent mode OFF."
+                    },
+                    false,
+                );
+                CommandAction::None
+            }
+            "automations" | "automation" => {
+                let arg = rest.trim();
+                if let Some(name) = arg
+                    .strip_prefix("run ")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(auto) = self
+                        .config
+                        .automations
+                        .iter()
+                        .find(|a| a.name.eq_ignore_ascii_case(name))
+                    {
+                        let prompt = auto.prompt.clone();
+                        self.push_notice(
+                            format!("Running automation `{}` ({})…", auto.name, auto.schedule),
+                            false,
+                        );
+                        return CommandAction::SendPrompt(prompt);
+                    }
+                    self.push_notice(
+                        format!(
+                            "No configured automation named `{name}`. Define [[automations]] in config.toml."
+                        ),
+                        true,
+                    );
+                    return CommandAction::None;
+                }
+                if self.config.automations.is_empty() {
+                    self.push_notice(
+                        "No [[automations]] configured. Add [[automations]] entries in config.toml (name, schedule, prompt) and run with `/automations run <name>` or `entropy --automation <name>`.",
+                        false,
+                    );
+                } else {
+                    let mut lines = vec!["Configured [[automations]]:".to_string()];
+                    for a in &self.config.automations {
+                        let status = if !a.enabled {
+                            "disabled"
+                        } else if a.validate().is_ok() {
+                            "ready"
+                        } else {
+                            "invalid schedule"
+                        };
+                        lines.push(format!(
+                            "  • {} [{}] ({}) — {}",
+                            a.name,
+                            status,
+                            a.schedule,
+                            entropy::tools::clip(a.prompt.trim(), 60)
+                        ));
+                    }
+                    lines.push(
+                        "Run one now via `/automations run <name>` or `entropy --automation <name>`."
+                            .into(),
+                    );
+                    self.push_notice(lines.join("\n"), false);
+                }
+                CommandAction::None
+            }
             "provider" | "providers" | "profile" | "profiles" => {
                 if rest.is_empty() {
                     self.open_providers_overlay();
@@ -2105,7 +2194,7 @@ impl AppState {
                 self.open_rewind_overlay();
                 CommandAction::None
             }
-            "select" | "vim" => {
+            "select" => {
                 self.enter_transcript_copy_mode();
                 CommandAction::None
             }
@@ -2387,6 +2476,67 @@ impl AppState {
                     None => (rest.trim().to_ascii_lowercase(), ""),
                 };
                 match sub.as_str() {
+                    "review" => {
+                        let mut parts = arg.split_whitespace();
+                        let action = parts.next().unwrap_or("").to_ascii_lowercase();
+                        let id_arg = parts.next().and_then(|s| s.parse::<u64>().ok());
+                        match action.as_str() {
+                            "approve" | "apply" | "accept" => {
+                                let Some(id) = id_arg else {
+                                    self.push_notice("Usage: /memory review approve <id>", true);
+                                    return CommandAction::None;
+                                };
+                                match self.pending_reviews.approve(id, &self.workspace_root) {
+                                    Ok(msg) => self.push_notice(msg, false),
+                                    Err(e) => self.push_notice(format!("{e:#}"), true),
+                                }
+                            }
+                            "dismiss" | "reject" | "drop" => {
+                                let Some(id) = id_arg else {
+                                    self.push_notice("Usage: /memory review dismiss <id>", true);
+                                    return CommandAction::None;
+                                };
+                                if self.pending_reviews.dismiss(id) {
+                                    self.push_notice(format!("Dismissed pending suggestion #{id}."), false);
+                                } else {
+                                    self.push_notice(format!("No pending suggestion #{id}."), true);
+                                }
+                            }
+                            "clear" => {
+                                self.pending_reviews.clear();
+                                self.push_notice("Cleared pending memory/skill suggestions.", false);
+                            }
+                            _ => {
+                                if self.pending_reviews.is_empty() {
+                                    self.push_notice(
+                                        "No pending memory/skill suggestions. Enable `background_review = true` in config.toml or run `/learn` to curate notes.",
+                                        false,
+                                    );
+                                } else {
+                                    let mut lines = vec![format!(
+                                        "Pending memory/skill review ({}):",
+                                        self.pending_reviews.len()
+                                    )];
+                                    for item in self.pending_reviews.items() {
+                                        let kind = match &item.target {
+                                            entropy::SuggestionTarget::ProjectMemory => ".entropy/MEMORY.md".to_string(),
+                                            entropy::SuggestionTarget::Skill { name, .. } => format!(".entropy/skills/{name}/SKILL.md"),
+                                        };
+                                        lines.push(format!(
+                                            "  #{} [{}] {} ({})",
+                                            item.id,
+                                            kind,
+                                            entropy::tools::clip(&item.content, 72),
+                                            item.reason
+                                        ));
+                                    }
+                                    lines.push("Run `/memory review approve <id>` or `/memory review dismiss <id>`.".into());
+                                    self.push_notice(lines.join("\n"), false);
+                                }
+                            }
+                        }
+                        CommandAction::None
+                    }
                     "" | "show" => {
                         if let Some(mem) = load_project_memory(&self.workspace_root) {
                             let raw_len = {
@@ -3178,9 +3328,41 @@ impl AppState {
                 match rest.trim().to_ascii_lowercase().as_str() {
                     "show" | "on" => self.sidebar_hidden = false,
                     "hide" | "off" => self.sidebar_hidden = true,
+                    "files" => {
+                        self.files_sidebar_enabled = !self.files_sidebar_enabled;
+                        if self.files_sidebar_enabled {
+                            self.sidebar_hidden = false;
+                            // Refresh changed files snapshot immediately if in a git repo.
+                            let root = self.workspace_root.clone();
+                            let output = std::process::Command::new("git")
+                                .args(["-C", &root.to_string_lossy(), "status", "--short"])
+                                .output()
+                                .ok()
+                                .filter(|o| o.status.success())
+                                .map(|o| {
+                                    String::from_utf8_lossy(&o.stdout)
+                                        .lines()
+                                        .map(str::to_string)
+                                        .take(40)
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default();
+                            self.git_changed_files = output;
+                        }
+                        self.transcript_selection = None;
+                        self.set_toast(if self.files_sidebar_enabled {
+                            "Changed-Files sidebar ON (/sidebar files to toggle)."
+                        } else {
+                            "Changed-Files sidebar OFF."
+                        });
+                        return CommandAction::None;
+                    }
                     "" | "toggle" => self.sidebar_hidden = !self.sidebar_hidden,
                     _ => {
-                        self.push_notice("Usage: `/sidebar [show | hide | toggle]` (or press `F7`).", true);
+                        self.push_notice(
+                            "Usage: `/sidebar [show | hide | toggle | files]` (or press `F7`).",
+                            true,
+                        );
                         return CommandAction::None;
                     }
                 }
@@ -3190,6 +3372,36 @@ impl AppState {
                 } else {
                     "Docked right-hand sidebars visible."
                 });
+                CommandAction::None
+            }
+            "vim" => {
+                if rest.trim().eq_ignore_ascii_case("copy") {
+                    self.enter_transcript_copy_mode();
+                    return CommandAction::None;
+                }
+                let next = match rest.trim().to_ascii_lowercase().as_str() {
+                    "" | "toggle" => !self.vim_composer_enabled,
+                    "on" | "true" | "1" | "enable" => true,
+                    "off" | "false" | "0" | "disable" => false,
+                    _ => {
+                        self.push_notice(
+                            "Usage: `/vim [on | off | copy]` — modal Vim editing in the prompt composer (`copy` opens Vim transcript copy mode).",
+                            true,
+                        );
+                        return CommandAction::None;
+                    }
+                };
+                self.vim_composer_enabled = next;
+                self.composer_vim_normal = false;
+                self.composer_vim_pending_d = false;
+                self.push_notice(
+                    if next {
+                        "Vim composer mode ON (`Esc` enters Normal mode: hjkl/wb/0$/x/dd/u/Ctrl+R/i/a)."
+                    } else {
+                        "Vim composer mode OFF."
+                    },
+                    false,
+                );
                 CommandAction::None
             }
             "attach" => {

@@ -90,6 +90,11 @@
       "enum": ["commands", "everything", "never"],
       "description": "Interactive tool approval policy."
     },
+    "approvals_reviewer": {
+      "type": "string",
+      "enum": ["user", "guardian"],
+      "description": "Who evaluates borderline tool calls: 'user' (default) or 'guardian' (AI safety reviewer failing closed to user)."
+    },
     "sandbox": {
       "type": "string",
       "enum": ["off", "workspace", "workspace-net"],
@@ -130,6 +135,21 @@
       "default": false,
       "description": "Continuously loop the 3D Braille welcome animation while visible and focused (default false: plays once on launch, toggle via `/entropy loop`)."
     },
+    "vim_composer": {
+      "type": "boolean",
+      "default": false,
+      "description": "Enable modal Vim editing inside the prompt composer (toggle via /vim)."
+    },
+    "screen_reader": {
+      "type": "string",
+      "enum": ["auto", "on", "off"],
+      "description": "Accessible / screen-reader TUI mode (disables decorative animations and spinners)."
+    },
+    "show_files_sidebar": {
+      "type": "boolean",
+      "default": false,
+      "description": "Show the live Changed-Files Git panel in the docked right-hand sidebar (toggle via /sidebar files)."
+    },
     "model_pricing": {
       "type": "object",
       "description": "Optional per-model token cost overrides in USD per 1M tokens (useful for local model power/hardware estimates or custom cloud rates).",
@@ -159,6 +179,10 @@
     "auto_load_skills": {
       "type": "boolean",
       "description": "Automatically include discovered SKILL.md skills in the system prompt index so the agent can proactively use them (default false: skills load on demand via /<skill> with 0 base tokens)."
+    },
+    "background_review": {
+      "type": "boolean",
+      "description": "Opt-in non-blocking post-turn review staging proposed memory/skill updates into the pending review queue."
     },
     "git_checkpoints": {
       "type": "boolean",
@@ -290,6 +314,10 @@
           "type": "string",
           "description": "Compaction headroom buffer (e.g. '12%', '16k', '32768')."
         },
+        "auto_compact_at": {
+          "type": "string",
+          "description": "Explicit auto-compaction trigger threshold (e.g. '65%', '24k', '32768'); overrides buffer when set."
+        },
         "max_tokens": {
           "type": "integer",
           "minimum": 0,
@@ -342,6 +370,19 @@
         "tool_enabled": { "type": "boolean" }
       }
     },
+    "classifier": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional fast auxiliary model role for Guardian approval triage, /commit drafting, and background memory review.",
+      "properties": {
+        "profile": { "type": "string" },
+        "model": { "type": "string" },
+        "reasoning_effort": {
+          "type": "string",
+          "enum": ["auto", "off", "low", "medium", "high", "xhigh", "x-high", "extra-high", "extra_high"]
+        }
+      }
+    },
     "modes": {
       "type": "object",
       "additionalProperties": false,
@@ -392,6 +433,16 @@
             "additionalProperties": { "type": "string" }
           },
           "minimal_context": { "type": "boolean" },
+          "compaction": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "buffer": { "type": "string" },
+              "auto_compact_at": { "type": "string" },
+              "max_tokens": { "type": "integer", "minimum": 0 },
+              "background": { "type": "boolean" }
+            }
+          },
           "toolset": {
             "type": "object",
             "additionalProperties": false,
@@ -431,6 +482,10 @@
           }
         }
       }
+    },
+    "mcp_shared_broker": {
+      "type": "boolean",
+      "description": "Opt-in cross-process shared MCP broker (`entropy --mcp-broker`) to pool stdio MCP connections across terminals/worktrees."
     },
     "mcp": {
       "type": "object",
@@ -524,6 +579,25 @@
           "command": { "type": "string" },
           "tools": { "type": "array", "items": { "type": "string" } },
           "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 120 },
+          "enabled": { "type": "boolean" }
+        }
+      }
+    },
+    "automations": {
+      "type": "array",
+      "description": "Declarative scheduled automation routines (trust-gated in project configs).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "schedule", "prompt"],
+        "properties": {
+          "name": { "type": "string" },
+          "schedule": { "type": "string" },
+          "prompt": { "type": "string" },
+          "profile": { "type": "string" },
+          "sandbox": { "type": "string", "enum": ["off", "workspace", "workspace-net"] },
+          "approvals": { "type": "string", "enum": ["commands", "everything", "never"] },
+          "max_steps": { "type": "integer", "minimum": 1 },
           "enabled": { "type": "boolean" }
         }
       }

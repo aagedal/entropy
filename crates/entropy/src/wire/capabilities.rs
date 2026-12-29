@@ -231,13 +231,343 @@ pub fn record_local_server_n_ctx(url: &str, n_ctx: u64) {
     }
 }
 
-/// Extracts the active runtime per-slot context window (`default_generation_settings.n_ctx` or
+    /// Extracts the active runtime per-slot context window (`default_generation_settings.n_ctx` or
 /// top-level `n_ctx`) from a `llama-server` `GET /props` JSON payload.
 pub fn parse_llama_props_n_ctx(body: &Value) -> Option<u64> {
     body.pointer("/default_generation_settings/n_ctx")
         .or_else(|| body.get("n_ctx"))
         .and_then(Value::as_u64)
         .filter(|&n| n > 0)
+}
+
+/// Live local inference server telemetry discovered from `llama-server` (`/props`, `/slots`),
+/// Ollama (`/api/ps`), or Unsloth Studio (`:8888`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalServerTelemetry {
+    pub backend_kind: Option<String>,
+    pub model_quant: Option<String>,
+    pub parameter_size: Option<String>,
+    pub vram_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
+    pub total_slots: Option<usize>,
+    pub busy_slots: Option<usize>,
+    pub n_ctx: Option<u64>,
+    pub kv_quant: Option<String>,
+}
+
+impl LocalServerTelemetry {
+    pub fn is_empty(&self) -> bool {
+        self.model_quant.is_none()
+            && self.parameter_size.is_none()
+            && self.vram_bytes.is_none()
+            && self.total_bytes.is_none()
+            && self.total_slots.is_none()
+            && self.n_ctx.is_none()
+            && self.kv_quant.is_none()
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        if self.backend_kind.is_none() {
+            self.backend_kind = other.backend_kind;
+        }
+        if other.model_quant.is_some() {
+            self.model_quant = other.model_quant;
+        }
+        if other.parameter_size.is_some() {
+            self.parameter_size = other.parameter_size;
+        }
+        if other.vram_bytes.is_some() {
+            self.vram_bytes = other.vram_bytes;
+        }
+        if other.total_bytes.is_some() {
+            self.total_bytes = other.total_bytes;
+        }
+        if other.total_slots.is_some() {
+            self.total_slots = other.total_slots;
+        }
+        if other.busy_slots.is_some() {
+            self.busy_slots = other.busy_slots;
+        }
+        if other.n_ctx.is_some() {
+            self.n_ctx = other.n_ctx;
+        }
+        if other.kv_quant.is_some() {
+            self.kv_quant = other.kv_quant;
+        }
+    }
+
+    /// Formats a concise single-line telemetry summary for `/status` and `/context`.
+    pub fn summary(&self) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(params) = self.parameter_size.as_deref() {
+            parts.push(params.to_string());
+        }
+        if let Some(quant) = self.model_quant.as_deref() {
+            parts.push(quant.to_string());
+        }
+        if let Some(vram) = self.vram_bytes.filter(|&b| b > 0) {
+            let gib = (vram as f64) / (1024.0 * 1024.0 * 1024.0);
+            parts.push(format!("{gib:.1} GiB VRAM"));
+        } else if let Some(total) = self.total_bytes.filter(|&b| b > 0) {
+            let gib = (total as f64) / (1024.0 * 1024.0 * 1024.0);
+            parts.push(format!("{gib:.1} GiB RAM"));
+        }
+        if let Some(total) = self.total_slots.filter(|&n| n > 0) {
+            if let Some(busy) = self.busy_slots {
+                parts.push(format!("{busy}/{total} slots busy"));
+            } else {
+                parts.push(format!("{total} slot{}", if total == 1 { "" } else { "s" }));
+            }
+        }
+        if let Some(kv) = self.kv_quant.as_deref() {
+            parts.push(format!("KV {kv}"));
+        }
+        if let Some(n_ctx) = self.n_ctx.filter(|&n| n > 0) {
+            if n_ctx >= 1_024 && n_ctx.is_multiple_of(1_024) {
+                parts.push(format!("{}k n_ctx", n_ctx / 1_024));
+            } else {
+                parts.push(format!("{n_ctx} n_ctx"));
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+}
+
+fn infer_quant_tag(text: &str) -> Option<String> {
+    let upper = text.to_ascii_uppercase();
+    for token in upper.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        let is_quant = (token.starts_with("IQ") || token.starts_with('Q'))
+            && token.len() >= 2
+            && token.len() <= 12
+            && token.chars().any(|c| c.is_ascii_digit())
+            && (token.contains('_')
+                || token.ends_with("BIT")
+                || matches!(
+                    token,
+                    "Q4_0" | "Q4_1" | "Q5_0" | "Q5_1" | "Q8_0" | "Q4KM" | "Q8" | "Q4"
+                ));
+        if is_quant
+            || matches!(
+                token,
+                "BF16" | "FP16" | "F16" | "FP8" | "MXFP4" | "NVFP4"
+            )
+        {
+            return Some(token.to_string());
+        }
+    }
+    None
+}
+
+/// Extracts [`LocalServerTelemetry`] from a `llama-server` (or Unsloth Studio) `GET /props` payload.
+pub fn parse_llama_props_telemetry(body: &Value) -> LocalServerTelemetry {
+    let mut out = LocalServerTelemetry {
+        backend_kind: Some("llama-server".into()),
+        n_ctx: parse_llama_props_n_ctx(body),
+        total_slots: body
+            .get("total_slots")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n > 0),
+        ..Default::default()
+    };
+    if let Some(model_path) = body
+        .get("model_path")
+        .or_else(|| body.get("model_alias"))
+        .and_then(Value::as_str)
+    {
+        out.model_quant = infer_quant_tag(model_path);
+    }
+    if let Some(kv) = body
+        .pointer("/default_generation_settings/cache_type_k")
+        .or_else(|| body.get("cache_type_k"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.kv_quant = Some(kv.to_string());
+    }
+    if let Some(vram) = body
+        .get("vram_bytes")
+        .or_else(|| body.pointer("/gpu/vram_used_bytes"))
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0)
+    {
+        out.vram_bytes = Some(vram);
+    }
+    out
+}
+
+/// Parses `llama-server` `GET /slots` JSON array into `(busy_slots, total_slots)`.
+pub fn parse_llama_slots_busy(body: &Value) -> Option<(usize, usize)> {
+    let arr = body.as_array()?;
+    if arr.is_empty() {
+        return None;
+    }
+    let busy = arr
+        .iter()
+        .filter(|s| {
+            s.get("is_processing")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || s.get("state").and_then(Value::as_u64).is_some_and(|st| st > 0)
+        })
+        .count();
+    Some((busy, arr.len()))
+}
+
+/// Extracts [`LocalServerTelemetry`] from an Ollama `GET /api/ps` JSON response for `model`
+/// (falling back to the first running model when `model` is empty or unmatched).
+pub fn parse_ollama_ps_telemetry(body: &Value, model: &str) -> Option<LocalServerTelemetry> {
+    let models = body.get("models").and_then(Value::as_array)?;
+    if models.is_empty() {
+        return None;
+    }
+    let needle = model.trim();
+    let entry = if needle.is_empty() {
+        models.first()?
+    } else {
+        models
+            .iter()
+            .find(|m| {
+                let name = m.get("name").and_then(Value::as_str).unwrap_or("");
+                let mid = m.get("model").and_then(Value::as_str).unwrap_or("");
+                name.eq_ignore_ascii_case(needle)
+                    || mid.eq_ignore_ascii_case(needle)
+                    || name.strip_suffix(":latest").is_some_and(|s| s.eq_ignore_ascii_case(needle))
+            })
+            .or_else(|| models.first())?
+    };
+
+    let mut out = LocalServerTelemetry {
+        backend_kind: Some("ollama".into()),
+        vram_bytes: entry.get("size_vram").and_then(Value::as_u64).filter(|&v| v > 0),
+        total_bytes: entry.get("size").and_then(Value::as_u64).filter(|&v| v > 0),
+        n_ctx: entry
+            .get("context_length")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0),
+        parameter_size: entry
+            .pointer("/details/parameter_size")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        model_quant: entry
+            .pointer("/details/quantization_level")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        ..Default::default()
+    };
+    if out.model_quant.is_none()
+        && let Some(name) = entry.get("name").and_then(Value::as_str)
+    {
+        out.model_quant = infer_quant_tag(name);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn local_telemetry_table() -> &'static Mutex<HashMap<String, (LocalServerTelemetry, Instant)>> {
+    static TABLE: OnceLock<Mutex<HashMap<String, (LocalServerTelemetry, Instant)>>> =
+        OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Returns cached [`LocalServerTelemetry`] for `url`'s local server origin, if known and fresh.
+pub fn cached_local_telemetry(url: &str) -> Option<LocalServerTelemetry> {
+    if !is_local_url(url) {
+        return None;
+    }
+    let key = local_origin_key(url)?;
+    let mut table = local_telemetry_table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    get_cached_ttl(&mut table, &key, Instant::now(), CAPABILITY_CACHE_TTL)
+}
+
+/// Records or merges [`LocalServerTelemetry`] for `url`'s local server origin.
+pub fn record_local_telemetry(url: &str, telemetry: LocalServerTelemetry) {
+    if !is_local_url(url) || telemetry.is_empty() {
+        return;
+    }
+    if let Some(key) = local_origin_key(url) {
+        let mut table = local_telemetry_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let mut merged = get_cached_ttl(&mut table, &key, now, CAPABILITY_CACHE_TTL)
+            .unwrap_or_default();
+        merged.merge(telemetry);
+        insert_cached_ttl(
+            &mut table,
+            key,
+            merged,
+            now,
+            CAPABILITY_CACHE_MAX_ENTRIES,
+            CAPABILITY_CACHE_TTL,
+        );
+    }
+}
+
+/// Best-effort probe of live local server telemetry (`llama-server` `/slots`, Ollama `/api/ps`,
+/// or Unsloth Studio `/props`) with tight 350ms timeouts so startup and turns never stall.
+pub async fn probe_local_telemetry(
+    url: &str,
+    api_key: &str,
+    model: &str,
+) -> Option<LocalServerTelemetry> {
+    if !is_local_url(url) {
+        return None;
+    }
+    let origin = local_origin_key(url)?;
+    let key = api_key.trim();
+
+    let is_ollama = origin.ends_with(":11434");
+    if is_ollama {
+        let ps_url = format!("{origin}/api/ps");
+        let mut req = http_client().get(&ps_url).timeout(Duration::from_millis(350));
+        if !key.is_empty() {
+            req = req.bearer_auth(key);
+        }
+        if let Ok(resp) = req.send().await
+            && resp.status().is_success()
+            && let Ok(body) =
+                read_bounded_json_response(resp, 128 * 1024, Duration::from_millis(350)).await
+            && let Some(tel) = parse_ollama_ps_telemetry(&body, model)
+        {
+            if let Some(n_ctx) = tel.n_ctx {
+                record_local_server_n_ctx(url, n_ctx);
+            }
+            record_local_telemetry(url, tel);
+        }
+    } else {
+        // Probe `/slots` on `llama-server` / Unsloth Studio for live slot occupancy.
+        let slots_url = format!("{origin}/slots");
+        let mut req = http_client()
+            .get(&slots_url)
+            .timeout(Duration::from_millis(350));
+        if !key.is_empty() {
+            req = req.bearer_auth(key);
+        }
+        if let Ok(resp) = req.send().await
+            && resp.status().is_success()
+            && let Ok(body) =
+                read_bounded_json_response(resp, 128 * 1024, Duration::from_millis(350)).await
+            && let Some((busy, total)) = parse_llama_slots_busy(&body)
+        {
+            record_local_total_slots(url, total);
+            record_local_telemetry(
+                url,
+                LocalServerTelemetry {
+                    busy_slots: Some(busy),
+                    total_slots: Some(total),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    cached_local_telemetry(url)
 }
 
 fn local_origin_key(url: &str) -> Option<String> {
@@ -423,6 +753,10 @@ pub async fn probe_local_total_slots(url: &str, api_key: &str) -> Option<usize> 
     if let Some(n_ctx) = parse_llama_props_n_ctx(&body) {
         record_local_server_n_ctx(url, n_ctx);
     }
+    let props_tel = parse_llama_props_telemetry(&body);
+    if !props_tel.is_empty() {
+        record_local_telemetry(url, props_tel);
+    }
     let slots = body
         .get("total_slots")
         .and_then(Value::as_u64)
@@ -530,6 +864,10 @@ pub fn clear_endpoint_capability_caches(url: &str) {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         n_ctx_table.remove(orig);
+        let mut tel_table = local_telemetry_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tel_table.remove(orig);
     }
     {
         let mut table = text_only_endpoints()
@@ -556,5 +894,64 @@ pub fn clear_endpoint_capability_caches(url: &str) {
         table.retain(|k, _| {
             k != url && !(origin.is_some() && local_origin_key(k) == origin)
         });
+    }
+}
+
+#[cfg(test)]
+mod telemetry_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_llama_props_slots_and_ollama_ps_telemetry() {
+        let llama_props = json!({
+            "model_path": "/models/Qwen4-35B-A3B-UD-IQ4_XS.gguf",
+            "total_slots": 2,
+            "default_generation_settings": {
+                "n_ctx": 65536,
+                "cache_type_k": "q8_0"
+            }
+        });
+        let mut tel = parse_llama_props_telemetry(&llama_props);
+        assert_eq!(tel.model_quant.as_deref(), Some("IQ4_XS"));
+        assert_eq!(tel.kv_quant.as_deref(), Some("q8_0"));
+        assert_eq!(tel.n_ctx, Some(65_536));
+        assert_eq!(tel.total_slots, Some(2));
+
+        let slots = json!([
+            { "id": 0, "is_processing": true },
+            { "id": 1, "is_processing": false }
+        ]);
+        let (busy, total) = parse_llama_slots_busy(&slots).unwrap();
+        assert_eq!((busy, total), (1, 2));
+        tel.busy_slots = Some(busy);
+        let summary = tel.summary().unwrap();
+        assert!(summary.contains("IQ4_XS"), "{summary}");
+        assert!(summary.contains("1/2 slots busy"), "{summary}");
+        assert!(summary.contains("KV q8_0"), "{summary}");
+        assert!(summary.contains("64k n_ctx"), "{summary}");
+
+        let ollama_ps = json!({
+            "models": [{
+                "name": "qwen3.5:9b",
+                "model": "qwen3.5:9b",
+                "size": 6_442_450_944u64,
+                "size_vram": 5_905_580_032u64,
+                "context_length": 32768,
+                "details": {
+                    "parameter_size": "9.0B",
+                    "quantization_level": "Q4_K_M"
+                }
+            }]
+        });
+        let ol = parse_ollama_ps_telemetry(&ollama_ps, "qwen3.5:9b").unwrap();
+        assert_eq!(ol.parameter_size.as_deref(), Some("9.0B"));
+        assert_eq!(ol.model_quant.as_deref(), Some("Q4_K_M"));
+        assert_eq!(ol.n_ctx, Some(32_768));
+        let ol_summary = ol.summary().unwrap();
+        assert!(ol_summary.contains("9.0B"), "{ol_summary}");
+        assert!(ol_summary.contains("Q4_K_M"), "{ol_summary}");
+        assert!(ol_summary.contains("5.5 GiB VRAM"), "{ol_summary}");
+        assert!(ol_summary.contains("32k n_ctx"), "{ol_summary}");
     }
 }

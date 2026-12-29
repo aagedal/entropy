@@ -31,10 +31,12 @@ pub use anthropic::{
 };
 pub(crate) use capabilities::is_local_props_probed;
 pub use capabilities::{
-    cached_local_server_n_ctx, cached_local_thinking_levels, cached_local_total_slots,
-    clear_endpoint_capability_caches, latest_endpoint_rate_limit, parse_llama_props_n_ctx,
-    parse_llama_props_thinking_levels, probe_local_total_slots, record_endpoint_rate_limit,
-    record_local_server_n_ctx, record_local_total_slots,
+    LocalServerTelemetry, cached_local_server_n_ctx, cached_local_telemetry,
+    cached_local_thinking_levels, cached_local_total_slots, clear_endpoint_capability_caches,
+    latest_endpoint_rate_limit, parse_llama_props_n_ctx, parse_llama_props_telemetry,
+    parse_llama_props_thinking_levels, parse_llama_slots_busy, parse_ollama_ps_telemetry,
+    probe_local_telemetry, probe_local_total_slots, record_endpoint_rate_limit,
+    record_local_server_n_ctx, record_local_telemetry, record_local_total_slots,
 };
 use capabilities::{
     LocalCacheSupport, is_endpoint_text_only, is_likely_slot_or_field_error,

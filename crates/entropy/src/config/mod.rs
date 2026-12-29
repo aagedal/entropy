@@ -16,9 +16,9 @@ pub use trust::{
     WorkspaceTrustStatus, WorkspaceTrustStore, config_sha256_hex,
 };
 pub use types::{
-    CompactionConfig, CustomModelPricing, CustomToolConfig, DEFAULT_MAX_CONVERSATION_WIDTH,
-    McpOAuthConfig, McpServerConfig, ModesConfig, OracleConfig, ProfileConfig,
-    ResolvedEndpointConfig, SubagentConfig, WebSearchConfig, WebSearchProviderKind,
+    ApprovalsReviewer, ClassifierConfig, CompactionConfig, CustomModelPricing, CustomToolConfig,
+    DEFAULT_MAX_CONVERSATION_WIDTH, McpOAuthConfig, McpServerConfig, ModesConfig, OracleConfig,
+    ProfileConfig, ResolvedEndpointConfig, SubagentConfig, WebSearchConfig, WebSearchProviderKind,
     format_headers_spec, parse_header_entry, parse_headers_spec, validate_profile_name,
 };
 
@@ -136,12 +136,18 @@ pub struct EntropyConfig {
     /// Optional frontier advisor settings (`[oracle]` for `/oracle` consultations).
     #[serde(default, skip_serializing_if = "OracleConfig::is_empty")]
     pub oracle: OracleConfig,
+    /// Optional fast auxiliary model role (`[classifier]`) for Guardian approvals & lightweight helpers.
+    #[serde(default, skip_serializing_if = "ClassifierConfig::is_empty")]
+    pub classifier: ClassifierConfig,
     /// Context compaction settings (`[compaction]`: `buffer`, `max_tokens`, and `background`).
     #[serde(default, skip_serializing_if = "CompactionConfig::is_empty")]
     pub compaction: CompactionConfig,
     /// `"commands"`, `"everything"`, or `"never"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approvals: Option<String>,
+    /// Who evaluates borderline tool calls (`"user"` default, or `"guardian"` AI reviewer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approvals_reviewer: Option<ApprovalsReviewer>,
     /// Granular command/tool allow & deny rules (`[permissions]`).
     #[serde(default, skip_serializing_if = "ApprovalRules::is_default")]
     pub permissions: ApprovalRules,
@@ -168,6 +174,15 @@ pub struct EntropyConfig {
     /// `/entropy loop`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub welcome_animation_loop: Option<bool>,
+    /// Opt-in modal Vim editing inside the prompt composer (`/vim`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vim_composer: Option<bool>,
+    /// Screen-reader / accessible TUI mode (`"auto"`, `"on"`, or `"off"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_reader: Option<String>,
+    /// Show the live Changed-Files Git panel in the docked right-hand sidebar (`/sidebar files`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_files_sidebar: Option<bool>,
     /// Optional user-defined per-model token pricing in USD per 1,000,000 tokens (supports local
     /// models for power/hardware cost estimates as well as custom cloud overrides).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -195,6 +210,10 @@ pub struct EntropyConfig {
     /// skills are loaded on demand via `/<skill>` slash commands with 0 base prompt tokens).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_load_skills: Option<bool>,
+    /// Opt-in non-blocking post-turn review that stages `.entropy/MEMORY.md` / `SKILL.md`
+    /// suggestions into the pending review queue instead of editing files silently.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_review: Option<bool>,
     /// Opt-in deduplicated Git-tree turn checkpoints (`false`/unset by default: uses lightweight
     /// per-file checkpoints capped at 4 MiB per touched file so large monorepos or unignored
     /// binaries never stall turn start/end).
@@ -234,6 +253,9 @@ pub struct EntropyConfig {
     /// Named local or cloud API profiles (`[profiles.<name>]`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub profiles: BTreeMap<String, ProfileConfig>,
+    /// Optional cross-process shared MCP broker (`entropy --mcp-broker`, opt-in).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_shared_broker: Option<bool>,
     /// Named stdio and Streamable HTTP (+ optional OAuth) MCP servers (`[mcp.<name>]`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mcp: BTreeMap<String, McpServerConfig>,
@@ -247,6 +269,9 @@ pub struct EntropyConfig {
     /// `post-tool`, `pre-compact`, `stop`, `post-turn`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hooks: Vec<HookConfig>,
+    /// Declarative scheduled automations (`[[automations]]` in `config.toml`, trust-gated in project configs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub automations: Vec<crate::automations::AutomationConfig>,
     /// Optional dedicated model/profile routing for read-only sub-agents (`[subagent]`).
     #[serde(default, skip_serializing_if = "SubagentConfig::is_empty")]
     pub subagent: SubagentConfig,
@@ -288,8 +313,10 @@ impl std::fmt::Debug for EntropyConfig {
             edit_mode,
             modes,
             oracle,
+            classifier,
             compaction,
             approvals,
+            approvals_reviewer,
             permissions,
             sandbox,
             sandbox_writable_paths,
@@ -298,12 +325,16 @@ impl std::fmt::Debug for EntropyConfig {
             theme,
             max_conversation_width,
             welcome_animation_loop,
+            vim_composer,
+            screen_reader,
+            show_files_sidebar,
             model_pricing,
             macos_option_shortcuts,
             auto_update_check,
             image_auto_resize,
             image_max_dimension,
             auto_load_skills,
+            background_review,
             git_checkpoints,
             post_edit_check,
             post_edit_check_timeout_secs,
@@ -314,10 +345,12 @@ impl std::fmt::Debug for EntropyConfig {
             web_fetch,
             web_search,
             profiles,
+            mcp_shared_broker,
             mcp,
             lsp,
             tools,
             hooks,
+            automations,
             subagent,
             extra_body,
             headers,
@@ -350,8 +383,10 @@ impl std::fmt::Debug for EntropyConfig {
             .field("edit_mode", edit_mode)
             .field("modes", modes)
             .field("oracle", oracle)
+            .field("classifier", classifier)
             .field("compaction", compaction)
             .field("approvals", approvals)
+            .field("approvals_reviewer", approvals_reviewer)
             .field("permissions", permissions)
             .field("sandbox", sandbox)
             .field("sandbox_writable_paths", sandbox_writable_paths)
@@ -360,12 +395,16 @@ impl std::fmt::Debug for EntropyConfig {
             .field("theme", theme)
             .field("max_conversation_width", max_conversation_width)
             .field("welcome_animation_loop", welcome_animation_loop)
+            .field("vim_composer", vim_composer)
+            .field("screen_reader", screen_reader)
+            .field("show_files_sidebar", show_files_sidebar)
             .field("model_pricing", model_pricing)
             .field("macos_option_shortcuts", macos_option_shortcuts)
             .field("auto_update_check", auto_update_check)
             .field("image_auto_resize", image_auto_resize)
             .field("image_max_dimension", image_max_dimension)
             .field("auto_load_skills", auto_load_skills)
+            .field("background_review", background_review)
             .field("git_checkpoints", git_checkpoints)
             .field("post_edit_check", post_edit_check)
             .field("post_edit_check_timeout_secs", post_edit_check_timeout_secs)
@@ -376,10 +415,12 @@ impl std::fmt::Debug for EntropyConfig {
             .field("web_fetch", web_fetch)
             .field("web_search", web_search)
             .field("profiles", profiles)
+            .field("mcp_shared_broker", mcp_shared_broker)
             .field("mcp", mcp)
             .field("lsp", lsp)
             .field("tools", tools)
             .field("hooks", hooks)
+            .field("automations", automations)
             .field("subagent", subagent)
             .field("extra_body", extra_body)
             .field("header_keys", &headers.keys().collect::<Vec<_>>())
@@ -433,8 +474,10 @@ const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "edit_mode",
     "modes",
     "oracle",
+    "classifier",
     "compaction",
     "approvals",
+    "approvals_reviewer",
     "permissions",
     "sandbox",
     "sandbox_writable_paths",
@@ -443,12 +486,16 @@ const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "theme",
     "max_conversation_width",
     "welcome_animation_loop",
+    "vim_composer",
+    "screen_reader",
+    "show_files_sidebar",
     "model_pricing",
     "macos_option_shortcuts",
     "auto_update_check",
     "image_auto_resize",
     "image_max_dimension",
     "auto_load_skills",
+    "background_review",
     "git_checkpoints",
     "post_edit_check",
     "post_edit_check_timeout_secs",
@@ -459,10 +506,12 @@ const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "web_fetch",
     "web_search",
     "profiles",
+    "mcp_shared_broker",
     "mcp",
     "lsp",
     "tools",
     "hooks",
+    "automations",
     "subagent",
     "extra_body",
     "headers",
@@ -610,6 +659,9 @@ impl EntropyConfig {
         safe.theme = self.theme.clone();
         safe.max_conversation_width = self.max_conversation_width;
         safe.welcome_animation_loop = self.welcome_animation_loop;
+        safe.vim_composer = self.vim_composer;
+        safe.screen_reader = self.screen_reader.clone();
+        safe.show_files_sidebar = self.show_files_sidebar;
         safe.model_pricing = self.model_pricing.clone();
         safe.macos_option_shortcuts = self.macos_option_shortcuts;
         match self.auto_update_check {
@@ -641,6 +693,15 @@ impl EntropyConfig {
             .filter(|s| !s.is_empty())
         {
             sensitive.push(format!("compaction.buffer = \"{buf}\""));
+        }
+        if let Some(at) = self
+            .compaction
+            .auto_compact_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            sensitive.push(format!("compaction.auto_compact_at = \"{at}\""));
         }
         if let Some(max_tokens) = self.compaction.max_tokens {
             if max_tokens == 0 {
@@ -779,6 +840,14 @@ impl EntropyConfig {
             Some(false) => safe.auto_load_skills = Some(false),
             None => {}
         }
+        match self.background_review {
+            Some(true) => sensitive.push(
+                "background_review = true (runs post-turn auxiliary model review for memory/skill suggestions)"
+                    .into(),
+            ),
+            Some(false) => safe.background_review = Some(false),
+            None => {}
+        }
         // Enabling `git_checkpoints` runs full-tree `git add -A` + `git write-tree` on every turn,
         // so untrusted project configs may only disable it; enabling requires explicit trust.
         match self.git_checkpoints {
@@ -793,6 +862,20 @@ impl EntropyConfig {
         }
         if !self.oracle.is_empty() {
             sensitive.push("[oracle] (routes `/oracle` consultations to a configured model profile)".into());
+        }
+        if !self.classifier.is_empty() {
+            sensitive.push("[classifier] (routes auxiliary triage & Guardian reviews to a configured model profile)".into());
+        }
+        match self.approvals_reviewer {
+            Some(ApprovalsReviewer::Guardian) => {
+                sensitive.push(
+                    "approvals_reviewer = \"guardian\" (enables automatic AI approval reviews)".into(),
+                );
+            }
+            Some(ApprovalsReviewer::User) => {
+                safe.approvals_reviewer = Some(ApprovalsReviewer::User);
+            }
+            None => {}
         }
 
         // Disabling `web_fetch` is safe; enabling it grants outbound HTTP access.
@@ -994,6 +1077,14 @@ impl EntropyConfig {
             sensitive.push(format!("worktree_setup_command = \"{cmd}\""));
         }
 
+        match self.mcp_shared_broker {
+            Some(true) => sensitive.push(
+                "mcp_shared_broker = true (connects to cross-process local MCP broker socket)".into(),
+            ),
+            Some(false) => safe.mcp_shared_broker = Some(false),
+            None => {}
+        }
+
         // MCP servers (stdio command execution or remote HTTP with headers/bearer/OAuth).
         for (name, srv) in &self.mcp {
             if !srv.enabled {
@@ -1120,6 +1211,13 @@ impl EntropyConfig {
                 "[[hooks]] ({}): `{}`",
                 hook.event.label(),
                 hook.command
+            ));
+        }
+        // Scheduled automations.
+        for auto in &self.automations {
+            sensitive.push(format!(
+                "[[automations]] `{}` ({})",
+                auto.name, auto.schedule
             ));
         }
 
@@ -1644,9 +1742,13 @@ impl EntropyConfig {
         }
         self.modes.merge(other.modes);
         self.oracle.merge(other.oracle);
+        self.classifier.merge(other.classifier);
         self.compaction.merge(other.compaction);
         if other_approvals.is_some() {
             self.approvals = other_approvals;
+        }
+        if other.approvals_reviewer.is_some() {
+            self.approvals_reviewer = other.approvals_reviewer;
         }
         self.permissions.merge(other.permissions);
         if other_sandbox.is_some() {
@@ -1671,6 +1773,15 @@ impl EntropyConfig {
         }
         if other.welcome_animation_loop.is_some() {
             self.welcome_animation_loop = other.welcome_animation_loop;
+        }
+        if other.vim_composer.is_some() {
+            self.vim_composer = other.vim_composer;
+        }
+        if other.screen_reader.is_some() {
+            self.screen_reader = other.screen_reader;
+        }
+        if other.show_files_sidebar.is_some() {
+            self.show_files_sidebar = other.show_files_sidebar;
         }
         for (model, pricing) in other.model_pricing {
             self.model_pricing.insert(model, pricing);
@@ -1707,6 +1818,9 @@ impl EntropyConfig {
         if other.auto_load_skills.is_some() {
             self.auto_load_skills = other.auto_load_skills;
         }
+        if other.background_review.is_some() {
+            self.background_review = other.background_review;
+        }
         if other.git_checkpoints.is_some() {
             self.git_checkpoints = other.git_checkpoints;
         }
@@ -1735,6 +1849,9 @@ impl EntropyConfig {
         for (k, v) in other.profiles {
             self.profiles.insert(k, v);
         }
+        if other.mcp_shared_broker.is_some() {
+            self.mcp_shared_broker = other.mcp_shared_broker;
+        }
         for (k, v) in other.mcp {
             self.mcp.insert(k, v);
         }
@@ -1758,6 +1875,17 @@ impl EntropyConfig {
         for hook in other.hooks {
             if !self.hooks.contains(&hook) {
                 self.hooks.push(hook);
+            }
+        }
+        for auto in other.automations {
+            if let Some(pos) = self
+                .automations
+                .iter()
+                .position(|a| a.name.eq_ignore_ascii_case(&auto.name))
+            {
+                self.automations[pos] = auto;
+            } else {
+                self.automations.push(auto);
             }
         }
         self.subagent.merge(other.subagent);
@@ -1785,6 +1913,23 @@ impl EntropyConfig {
     /// unrelated default profile settings from bleeding into non-profile connections.
     pub fn effective_minimal_context_for_active_profile(&self, active_profile: Option<&str>) -> bool {
         self.effective_toolset(active_profile, None).is_bash_only()
+    }
+
+    /// Resolves effective `[compaction]` settings by layering any active
+    /// `[profiles.<name>.compaction]` overrides on top of global `[compaction]`.
+    pub fn effective_compaction(&self, active_profile: Option<&str>) -> CompactionConfig {
+        let mut merged = self.compaction.clone();
+        let profile_name = active_profile
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.profile.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+        if let Some(name) = profile_name
+            && let Some(prof) = self.profiles.get(name)
+            && !prof.compaction.is_empty()
+        {
+            merged.merge(prof.compaction.clone());
+        }
+        merged
     }
 
     /// Looks up a saved per-model toolset override in `[model_tools."<model>"]` (case-insensitive).
@@ -1960,6 +2105,29 @@ impl EntropyConfig {
     /// while visible and focused (`false` by default — plays once on launch then pauses).
     pub fn welcome_animation_loop_enabled(&self) -> bool {
         self.welcome_animation_loop.unwrap_or(false)
+    }
+
+    pub fn vim_composer_enabled(&self) -> bool {
+        self.vim_composer.unwrap_or(false)
+    }
+
+    pub fn screen_reader_enabled(&self) -> bool {
+        match self
+            .screen_reader
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("on" | "true" | "1") => true,
+            Some("off" | "false" | "0") => false,
+            _ => std::env::var("ENTROPY_ACCESSIBLE")
+                .ok()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on")),
+        }
+    }
+
+    pub fn show_files_sidebar_enabled(&self) -> bool {
+        self.show_files_sidebar.unwrap_or(false)
     }
 
     /// Returns whether macOS Option-composed characters (`π`, `µ`, `®`, `∫`, `ƒ`, `∂`) should

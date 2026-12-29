@@ -16,6 +16,7 @@
 pub mod agents;
 pub mod approval;
 pub mod attachments;
+pub mod automations;
 pub mod chat;
 pub mod checkpoint;
 pub mod config;
@@ -32,6 +33,7 @@ pub mod hooks;
 pub mod import;
 pub mod lsp;
 pub mod mcp;
+pub mod memory_review;
 pub mod mentions;
 pub mod models;
 pub mod path_rules;
@@ -39,7 +41,9 @@ pub mod profile;
 pub mod prompt;
 pub mod sandbox;
 pub mod secrets;
+pub mod session_index;
 pub mod skills;
+pub mod ssh;
 pub mod subagent;
 pub mod tools;
 pub mod update;
@@ -51,7 +55,8 @@ pub use agents::{
     discover_agents, discover_agents_in, format_agent_index, parse_agent_markdown,
 };
 pub use approval::{
-    ApprovalDecision, ApprovalOrigin, ApprovalRules, PolicyCheckReport, extract_bash_command,
+    ApprovalDecision, ApprovalOrigin, ApprovalRules, GuardianVerdict, PolicyCheckReport,
+    extract_bash_command, parse_guardian_verdict, review_tool_call,
     has_shell_metacharacters, is_destructive_infra_or_sql_command, matches_command_prefix,
     session_tool_approval_key, suggest_command_prefix,
 };
@@ -59,6 +64,7 @@ pub use attachments::{
     DEFAULT_IMAGE_MAX_DIMENSION, ImageAttachment, MAX_IMAGES_PER_MESSAGE, ProcessedImage,
     build_tool_message, build_user_message, encode_tool_image_result, maybe_resize_image_bytes,
 };
+pub use automations::{AutomationConfig, CronSchedule, ScheduleSpec};
 pub use chat::{
     Chat, ChatSearchHit, ChatStore, ChatSummary, Compaction, DanglingToolCall, ExportFormat,
     ExternalSessionMeta, ReconcileReport, SubagentMeta, TaskItem, TaskStatus, format_task_list,
@@ -71,7 +77,8 @@ pub use checkpoint::{
 pub use config::{
     CompactionConfig, CustomModelPricing, CustomToolConfig, DEFAULT_MAX_CONVERSATION_WIDTH,
     EntropyConfig, LoadedConfig, McpOAuthConfig,
-    McpServerConfig, ModesConfig, OracleConfig, ProfileConfig, ProjectConfigSplit,
+    ApprovalsReviewer, ClassifierConfig, McpServerConfig, ModesConfig, OracleConfig,
+    ProfileConfig, ProjectConfigSplit,
     ResolvedEndpointConfig, SubagentConfig, TrustedWorkspaceEntry, WORKSPACE_GENERAL_TRUST_DIGEST,
     WebSearchConfig, WebSearchProviderKind, WorkspaceTrustStatus, WorkspaceTrustStore,
     config_sha256_hex, format_headers_spec, parse_header_entry, parse_headers_spec,
@@ -166,12 +173,17 @@ pub use sandbox::{
     build_linux_landlock_policy, build_linux_landlock_policy_with_rules, expand_sandbox_path,
     is_sandbox_denial_output,
 };
+pub use memory_review::{PendingMemorySuggestion, PendingReviewQueue, SuggestionTarget};
 pub use secrets::{
     MIN_MASKABLE_SECRET_LEN, PROVIDER_SECRET_ENV_VARS, SecretMasker, StreamingSecretMasker,
     collect_config_direct_secrets, collect_config_secret_env_vars,
     collect_endpoint_direct_secrets, register_process_stripped_env_vars, strip_provider_env,
 };
-pub use skills::{Skill, SkillScope, format_skill_index, save_edited_skill_in};
+pub use session_index::{SessionSearchHit, SessionSearchProvider, search_sessions_bm25};
+pub use skills::{
+    Skill, SkillScope, SkillStaleness, SkillUsageStore, format_skill_index, save_edited_skill_in,
+};
+pub use ssh::{SshCommandRunner, SshHostFileSystem, SshTarget, posix_single_quote};
 pub use subagent::{
     DEFAULT_CLOUD_SUBAGENT_DURATION_SECS, DEFAULT_LOCAL_SUBAGENT_DURATION_SECS,
     DEFAULT_LOCAL_SUBAGENT_STEPS, DefaultSubagentHandler, MAX_SUBAGENT_STEPS, SubagentBudget,
@@ -194,8 +206,8 @@ pub use wire::{
     visible_stream_prefix, warm_prompt_cache,
 };
 pub use tools::{
-    BackgroundProcessManager, BackgroundProcessSnapshot, BoardEntry, BoardToolProvider,
-    CommandOutput, CommandRunner, CustomToolRegistry, DEFAULT_FOREGROUND_BACKGROUND_SECS,
+    BackgroundProcessManager, BackgroundProcessSnapshot, BatchQueryProvider, BoardEntry,
+    BoardToolProvider, CommandOutput, CommandRunner, CustomToolRegistry, DEFAULT_FOREGROUND_BACKGROUND_SECS,
     DEFAULT_IDLE_BACKGROUND_SECS, DEFAULT_WEB_FETCH_MAX_CHARS, DEFAULT_WEB_SEARCH_MAX_CHARS,
     FileReadTracker, GitReadProvider, HARD_WEB_FETCH_MAX_CHARS, HEADLESS_IDLE_BACKGROUND_SECS,
     HostFileSystem, Kind, LocalShellRunner, MemoryToolProvider, OutputCallback, PathMapper,

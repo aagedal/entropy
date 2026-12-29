@@ -280,6 +280,17 @@ pub(super) fn draw_status_overlay(
                     ));
                 }
             }
+            if state.connection.external_harness.is_none()
+                && let Some(tel) = entropy::wire::cached_local_telemetry(&state.connection.base_url)
+                && let Some(summary) = tel.summary()
+            {
+                lines.push(kv_hint(
+                    "Local runtime",
+                    sanitize_terminal_text(&summary),
+                    c_ok(),
+                    "live llama-server / Ollama / Unsloth Studio probe",
+                ));
+            }
             lines.push(Line::default());
             lines.push(section_hdr("Session, Appearance & Workspace"));
             lines.push(kv_hint(
@@ -398,18 +409,27 @@ pub(super) fn draw_status_overlay(
             ));
             lines.push(kv_hint(
                 "Stage 2 compact",
-                format!(
-                    "{} ({:.0}%) · bg={} ({}) · buffer={}",
-                    fmt_tokens(bd.compact_threshold),
-                    bd.compact_ratio * 100.0,
-                    if bd.bg_compact_threshold.is_some() { "on" } else { "off" },
-                    bd.bg_compact_threshold
-                        .map(fmt_tokens)
-                        .unwrap_or_else(|| "off".into()),
-                    state.config.compaction.buffer.as_deref().unwrap_or("default"),
-                ),
+                {
+                    let eff_comp = state
+                        .config
+                        .effective_compaction(state.connection.profile.as_deref());
+                    let trigger_spec = if let Some(at) = eff_comp.auto_compact_at.as_deref() {
+                        format!("at={at}")
+                    } else {
+                        format!("buffer={}", eff_comp.buffer.as_deref().unwrap_or("default"))
+                    };
+                    format!(
+                        "{} ({:.0}%) · bg={} ({}) · {trigger_spec}",
+                        fmt_tokens(bd.compact_threshold),
+                        bd.compact_ratio * 100.0,
+                        if bd.bg_compact_threshold.is_some() { "on" } else { "off" },
+                        bd.bg_compact_threshold
+                            .map(fmt_tokens)
+                            .unwrap_or_else(|| "off".into()),
+                    )
+                },
                 c_surface_fg(),
-                "config.toml: [compaction] buffer / background ([e])",
+                "config.toml: [compaction] auto_compact_at / buffer / background ([e])",
             ));
             lines.push(Line::default());
             lines.push(section_hdr("Session Token & Cost Telemetry"));

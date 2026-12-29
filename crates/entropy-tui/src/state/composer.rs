@@ -807,6 +807,86 @@ impl Composer {
         self.bump_text_gen();
     }
 
+    /// Fish/Zsh-style inline history ghost-text suffix: when the cursor is at the end of a
+    /// non-empty single-line draft (and not browsing history), returns the trailing suffix of
+    /// the most recent matching prompt history entry.
+    pub fn history_ghost_suffix(&self) -> Option<&str> {
+        if self.history_idx.is_some()
+            || self.text.is_empty()
+            || self.cursor != self.text.len()
+            || self.text.contains('\n')
+        {
+            return None;
+        }
+        let prefix = self.text.as_str();
+        self.history.iter().rev().find_map(|entry| {
+            if entry.contains('\n') || entry.len() <= prefix.len() {
+                return None;
+            }
+            entry.strip_prefix(prefix).filter(|s| !s.is_empty())
+        })
+    }
+
+    /// Accepts the active inline history ghost-text suggestion, moving the cursor to the end.
+    pub fn accept_history_ghost(&mut self) -> bool {
+        let Some(suffix) = self.history_ghost_suffix().map(str::to_string) else {
+            return false;
+        };
+        self.push_undo_snapshot();
+        self.text.push_str(&suffix);
+        self.cursor = self.text.len();
+        self.bump_text_gen();
+        true
+    }
+
+    /// Deletes the current line in the composer (used by Vim composer `dd`).
+    pub fn delete_current_line(&mut self) -> bool {
+        if self.text.is_empty() {
+            return false;
+        }
+        self.push_undo_snapshot();
+        let line_start = self.text[..self.cursor]
+            .rfind('\n')
+            .map_or(0, |i| i + 1);
+        let line_end = self.text[self.cursor..]
+            .find('\n')
+            .map_or(self.text.len(), |rel| self.cursor + rel + 1);
+        let remove_start = if line_end == self.text.len() && line_start > 0 {
+            line_start - 1
+        } else {
+            line_start
+        };
+        self.text.drain(remove_start..line_end);
+        self.cursor = remove_start.min(self.text.len());
+        self.pasted_blocks
+            .retain(|(chip, _)| self.text.contains(chip.as_str()));
+        self.bump_text_gen();
+        true
+    }
+
+    /// Inserts a Markdown blockquote snippet into the composer (used by `Q` in `Alt+V` copy mode).
+    pub fn insert_quote(&mut self, snippet: &str) {
+        let trimmed = snippet.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.push_undo_snapshot();
+        let quoted: String = trimmed
+            .lines()
+            .take(12)
+            .map(|l| format!("> {l}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let insertion = if self.text.is_empty() || self.text.ends_with('\n') {
+            format!("{quoted}\n\n")
+        } else {
+            format!("\n{quoted}\n\n")
+        };
+        self.text.push_str(&insertion);
+        self.cursor = self.text.len();
+        self.bump_text_gen();
+    }
+
     pub fn is_multiline(&self) -> bool {
         self.text.contains('\n')
     }
@@ -1044,6 +1124,9 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("plan", "", "Toggle read-only Plan mode vs Build mode (Shift+Tab)", false),
     ("minimal", "[on|off]", "Toggle minimal context (bash-only) mode with auto-approvals (shows security warning)", false),
     ("goal", "<objective|status|clear>", "Autonomous Goal mode: work thoroughly & verify until complete", true),
+    ("persistent", "[on|off]", "Toggle lightweight Persistent mode (verifies edits with build/test before stopping)", false),
+    ("automations", "[list|run <name>]", "Inspect or trigger configured [[automations]] routines", false),
+    ("vim", "[on|off]", "Toggle modal Vim editing inside the prompt composer", false),
     ("status", "", "Open tabbed live status panel (overview, context/cost, sandbox, tools)", false),
     ("stats", "[csv|json|cost]", "Inspect per-model token usage, API/local costs, and export CSV/JSON", false),
     ("context", "[text|<size>|auto]", "Open visual context breakdown or override context window (e.g. /context 128k)", false),
