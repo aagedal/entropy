@@ -310,17 +310,13 @@ impl CodexClientProcess {
         // matching response arrives and the stream is synchronized again.
         let prev_tainted = self.tainted;
         self.tainted = true;
-        if let Err(e) = self
-            .send_json(&json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": method,
-                "params": params,
-            }))
-            .await
-        {
-            return Err(e);
-        }
+        self.send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }))
+        .await?;
 
         let deadline = tokio::time::Instant::now() + HARNESS_RPC_TIMEOUT;
         loop {

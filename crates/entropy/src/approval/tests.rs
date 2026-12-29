@@ -4728,8 +4728,10 @@ fn unsandboxed_write_protected_paths_protect_exact_strict_ancestors_without_sibl
 #[test]
 fn piped_herestrings_and_windows_shells_enforce_deny_and_path_rules() {
     use base64::Engine as _;
-    let mut rules = ApprovalRules::default();
-    rules.hidden_paths = vec![".env".into()];
+    let rules = ApprovalRules {
+        hidden_paths: vec![".env".into()],
+        ..Default::default()
+    };
 
     // 1. Piped & process-substituted here-strings feeding a shell sink must be caught.
     for cmd in [

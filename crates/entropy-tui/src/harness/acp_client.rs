@@ -474,17 +474,13 @@ impl AcpClientProcess {
         // matching response arrives and the stream is synchronized again.
         let prev_tainted = self.tainted;
         self.tainted = true;
-        if let Err(e) = self
-            .send_json(&json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": method,
-                "params": params,
-            }))
-            .await
-        {
-            return Err(e);
-        }
+        self.send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }))
+        .await?;
 
         let deadline = tokio::time::Instant::now() + HARNESS_RPC_TIMEOUT;
         loop {
@@ -857,36 +853,36 @@ impl AcpClientProcess {
             // 1. Response to our `session/prompt` request -> turn finished (or steer response).
             // Check `method.is_none()` first so a server-initiated reverse request sharing
             // `prompt_id` in its own ID namespace cannot prematurely end the turn.
-            if msg.get("method").is_none() {
-                if let Some(resp_id) = msg.get("id").and_then(Value::as_u64) {
-                    if pending_steer_ids.remove(&resp_id) {
-                        if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
-                            let emsg = err["message"]
-                                .as_str()
-                                .unwrap_or("mid-turn steer rejected");
-                            sink.emit(HarnessEvent::Notice {
-                                chat: chat.id.clone(),
-                                text: format!(
-                                    "External ACP harness rejected mid-turn steer: {emsg}"
-                                ),
-                            });
-                        }
-                        continue;
+            if msg.get("method").is_none()
+                && let Some(resp_id) = msg.get("id").and_then(Value::as_u64)
+            {
+                if pending_steer_ids.remove(&resp_id) {
+                    if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
+                        let emsg = err["message"]
+                            .as_str()
+                            .unwrap_or("mid-turn steer rejected");
+                        sink.emit(HarnessEvent::Notice {
+                            chat: chat.id.clone(),
+                            text: format!(
+                                "External ACP harness rejected mid-turn steer: {emsg}"
+                            ),
+                        });
                     }
-                    if resp_id == prompt_id {
-                        // Any unanswered steer RPC leaves an unread reply on stdout; taint the
-                        // warm process so the pool evicts it instead of desynchronizing next turn.
-                        if !pending_steer_ids.is_empty() {
-                            self.tainted = true;
-                        }
-                        if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
-                            let emsg = err["message"].as_str().unwrap_or("ACP prompt error");
-                            if !cancel_sent {
-                                bail!("ACP prompt failed: {emsg}");
-                            }
-                        }
-                        break;
+                    continue;
+                }
+                if resp_id == prompt_id {
+                    // Any unanswered steer RPC leaves an unread reply on stdout; taint the
+                    // warm process so the pool evicts it instead of desynchronizing next turn.
+                    if !pending_steer_ids.is_empty() {
+                        self.tainted = true;
                     }
+                    if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
+                        let emsg = err["message"].as_str().unwrap_or("ACP prompt error");
+                        if !cancel_sent {
+                            bail!("ACP prompt failed: {emsg}");
+                        }
+                    }
+                    break;
                 }
             }
 

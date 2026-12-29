@@ -325,7 +325,7 @@ impl ExternalHarnessRuntime {
         spec: &ExternalHarnessSpec,
         workspace_root: &Path,
         chat: &Chat,
-        mut stopped: Option<&mut watch::Receiver<bool>>,
+        stopped: Option<&mut watch::Receiver<bool>>,
     ) -> anyhow::Result<String> {
         match spec.kind {
             ExternalHarnessKind::Codex => {
@@ -343,7 +343,7 @@ impl ExternalHarnessRuntime {
                 let (res, still_alive) = {
                     let mut guard = proc.lock().await;
                     let res = guard
-                        .compact_thread(&ext.session_id, workspace_root, stopped.as_deref_mut())
+                        .compact_thread(&ext.session_id, workspace_root, stopped)
                         .await;
                     (res, guard.is_alive())
                 };

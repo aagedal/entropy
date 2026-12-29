@@ -3287,11 +3287,7 @@ fn split_shell_segments_into_inner(
                 } else {
                     pending_piped_heredocs.retain(|(_, pipe_depth)| group_depth > *pipe_depth);
                     pending_group_herestrings.retain(|(_, hs_depth, can_pipe)| {
-                        if *hs_depth >= group_depth && (*can_pipe || *hs_depth == group_depth) {
-                            false
-                        } else {
-                            true
-                        }
+                        !(*hs_depth >= group_depth && (*can_pipe || *hs_depth == group_depth))
                     });
                 }
                 collect_seg_herestrings(
