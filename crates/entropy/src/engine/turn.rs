@@ -784,7 +784,7 @@ async fn run_turn_inner(
     let tools = cfg.tool_definitions();
     let latest_system_prompt = cfg.system_prompt.clone();
     cfg.system_prompt = chat.sync_system_prompt_for_turn(&latest_system_prompt);
-    let system = json!({ "role": "system", "content": cfg.system_prompt });
+    let mut system = json!({ "role": "system", "content": cfg.system_prompt });
     let client = crate::wire::http_client();
     let wire = cfg.endpoint.wire_protocol();
     let endpoint_secrets = crate::secrets::collect_endpoint_direct_secrets(&cfg.endpoint);
@@ -1404,6 +1404,8 @@ async fn run_turn_inner(
                         plan.read_files,
                         plan.modified_files,
                     );
+                    cfg.system_prompt = chat.sync_system_prompt_for_turn(&latest_system_prompt);
+                    system = json!({ "role": "system", "content": cfg.system_prompt });
                     cfg.workspace.clear_read_cache();
                     cfg.workspace.clear_loaded_instructions();
                     if !sessions.is_deleted(&chat.id) {
@@ -1471,6 +1473,8 @@ async fn run_turn_inner(
                 {
                     return Ok(());
                 }
+                cfg.system_prompt = chat.sync_system_prompt_for_turn(&latest_system_prompt);
+                system = json!({ "role": "system", "content": cfg.system_prompt });
                 active = context::active_messages_for_wire(chat, wire);
                 let (_, post_compact_raw) = context::apply_pruning_epoch_with_calibrator(
                     &system,
@@ -1682,6 +1686,9 @@ async fn run_turn_inner(
                                 {
                                     return Ok(());
                                 }
+                                cfg.system_prompt =
+                                    chat.sync_system_prompt_for_turn(&latest_system_prompt);
+                                system = json!({ "role": "system", "content": cfg.system_prompt });
                                 active = context::active_messages_for_wire(chat, wire);
                                 // Re-apply any retained prune stubs (and allow one emergency prune pass
                                 // on the compacted tail if it still overflows).
@@ -2036,10 +2043,23 @@ async fn run_turn_inner(
                                 {
                                     Stage2Outcome::Stopped => return Ok(()),
                                     Stage2Outcome::CompletedWithSteer => {
+                                        cfg.system_prompt = chat
+                                            .sync_system_prompt_for_turn(&latest_system_prompt);
+                                        system = json!({
+                                            "role": "system",
+                                            "content": cfg.system_prompt
+                                        });
                                         recovery.last_reported_prompt_tokens = None;
                                         continue;
                                     }
-                                    Stage2Outcome::Completed => {}
+                                    Stage2Outcome::Completed => {
+                                        cfg.system_prompt = chat
+                                            .sync_system_prompt_for_turn(&latest_system_prompt);
+                                        system = json!({
+                                            "role": "system",
+                                            "content": cfg.system_prompt
+                                        });
+                                    }
                                 }
                                 recovery.last_reported_prompt_tokens = None;
                                 freed_note = Some("compacted earlier turns".to_string());
@@ -2363,9 +2383,17 @@ async fn run_turn_inner(
                         });
                     }
                 }
-            } else if cfg.persistent
+            } else if !stop_hook_failed
+                && cfg.persistent
                 && !*stopped.borrow()
+                && !reply.is_truncated()
+                && !cut_thought
+                && !reply.is_repetition_aborted()
+                && !reply.is_refusal()
                 && mutated_since_last_bash
+                && tools
+                    .iter()
+                    .any(|t| t.pointer("/function/name").and_then(Value::as_str) == Some("bash"))
                 && recovery.goal_continuations < 2
                 && step + 2 < effective_max_steps
             {
@@ -3127,6 +3155,7 @@ async fn run_turn_inner(
                     executed_mutating_tools.insert(call.name.clone());
                 }
                 if matches!(call.name.as_str(), "write" | "edit" | "apply_patch")
+                    || is_lsp_mutating
                     || is_subagent_apply_patch_mutating
                 {
                     mutated_since_last_bash = true;
@@ -3728,6 +3757,7 @@ async fn authorize_call(
         .as_deref()
         .and_then(|p| relative_persisted_bash_cwd(p, cfg.workspace.main()));
 
+    let mut human_only_reason: Option<&'static str> = None;
     let decision = match cfg.approval_rules.evaluate_with_default_cwd(
         &call.name,
         &call.arguments,
@@ -3751,6 +3781,7 @@ async fn authorize_call(
                         persisted_cwd.as_deref(),
                     ) =>
         {
+            human_only_reason = Some("symlink escapes workspace");
             ApprovalDecision::Ask
         }
         other => other,
@@ -3793,7 +3824,24 @@ async fn authorize_call(
             ))
         }
         ApprovalDecision::Ask => {
-            if let Some(guardian_ep) = &cfg.guardian_endpoint {
+            let bypass_reason = human_only_reason.or_else(|| {
+                cfg.approval_rules.requires_human_only_review(
+                    &call.name,
+                    &call.arguments,
+                    default_bash_cwd_owned.as_deref(),
+                )
+            });
+            if let Some(reason) = bypass_reason {
+                if cfg.guardian_endpoint.is_some() {
+                    sink.emit(HarnessEvent::Notice {
+                        chat: chat_id.to_string(),
+                        text: format!(
+                            "Bypassed Guardian for `{}` ({reason}); human approval required.",
+                            call.name
+                        ),
+                    });
+                }
+            } else if let Some(guardian_ep) = &cfg.guardian_endpoint {
                 let sandbox_active = cfg.approval_rules.sandbox_enforces_path_rules;
                 let verdict = tokio::select! {
                     biased;

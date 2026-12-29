@@ -1251,6 +1251,8 @@ impl ChatStore {
         anyhow::ensure!(valid_id(target_project), "bad project id");
         let mut forked = source.fork(source.messages.len());
         forked.project = target_project.to_string();
+        forked.frozen_system_prompt = None;
+        forked.last_system_prompt = None;
         self.save(&mut forked)?;
         Ok(forked)
     }
@@ -1342,7 +1344,10 @@ impl Chat {
         forked
             .prune_state
             .retain_existing_calls(&forked.messages[active_start..]);
-        if keep > active_start {
+        let truncated_had_delta = self.messages[keep..]
+            .iter()
+            .any(|m| m.get("entropy_runtime_delta").is_some());
+        if keep > active_start && !truncated_had_delta {
             forked.frozen_system_prompt = self.frozen_system_prompt.clone();
             forked.last_system_prompt = self.last_system_prompt.clone();
         }
@@ -1395,11 +1400,13 @@ impl Chat {
             return frozen.to_string();
         }
 
+        // Only attach `<runtime_update>` when the newest active message is a fresh user turn;
+        // never retroactively mutate an earlier already-answered user message (e.g. `/continue`
+        // or crash-resume where the tail is an assistant/tool message).
         if let Some(delta) = crate::prompt::compute_prompt_delta(prev, current_system_prompt)
             && let Some(user_msg) = self.messages[active_start..]
-                .iter_mut()
-                .rev()
-                .find(|m| m["role"].as_str() == Some("user"))
+                .last_mut()
+                .filter(|m| m["role"].as_str() == Some("user"))
             && let Some(obj) = user_msg.as_object_mut()
         {
             let merged = match obj.get("entropy_runtime_delta").and_then(Value::as_str) {
@@ -1448,21 +1455,22 @@ impl Chat {
     ) {
         let clamped = before_index.min(self.messages.len());
         let clear_start = self.clear_before_index.unwrap_or(0).min(clamped);
-        let prev_pinned = self
+        let prev_comp = self
             .compaction
             .as_ref()
-            .filter(|c| self.clear_before_index.is_none() || c.before_index > clear_start)
-            .and_then(|c| c.pinned_user_prompt.as_deref());
-        let prev_constraints: &[String] = self
-            .compaction
-            .as_ref()
-            .filter(|c| self.clear_before_index.is_none() || c.before_index > clear_start)
-            .map_or(&[], |c| c.user_constraints.as_slice());
+            .filter(|c| self.clear_before_index.is_none() || c.before_index > clear_start);
+        let prev_pinned = prev_comp.and_then(|c| c.pinned_user_prompt.as_deref());
+        let prev_constraints: &[String] =
+            prev_comp.map_or(&[], |c| c.user_constraints.as_slice());
+        let constraints_scan_start = prev_comp
+            .map(|c| c.before_index.min(clamped))
+            .unwrap_or(clear_start)
+            .max(clear_start);
         let pinned_user_prompt =
             extract_pinned_user_prompt(&self.messages, clear_start, clamped, prev_pinned);
         let user_constraints = extract_user_constraints(
             &self.messages,
-            clear_start,
+            constraints_scan_start,
             clamped,
             pinned_user_prompt.as_deref(),
             prev_constraints,
@@ -2453,39 +2461,62 @@ fn looks_like_user_constraint(text: &str) -> bool {
     MARKERS.iter().any(|m| lower.contains(m))
 }
 
+fn truncate_constraint(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let mut out: String = prefix.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    } else {
+        prefix
+    }
+}
+
+fn normalize_inline(text: &str) -> String {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Extracts concise, deduplicated user corrections/constraints from compacted user turns
-/// (preserving prior constraints and skipping the already-pinned originating prompt).
+/// (preserving prior constraints, keeping the most recent overrides when full, and skipping
+/// the already-pinned originating prompt).
 fn extract_user_constraints(
     messages: &[Value],
-    clear_start: usize,
+    scan_start: usize,
     clamped: usize,
     pinned_prompt: Option<&str>,
     previous: &[String],
 ) -> Vec<String> {
     let end = clamped.min(messages.len());
-    let start = clear_start.min(end);
+    let start = scan_start.min(end);
     let mut out: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut total_chars = 0usize;
 
     let mut push_item = |raw: &str| {
-        if out.len() >= MAX_USER_CONSTRAINTS || total_chars >= MAX_TOTAL_CONSTRAINTS_CHARS {
-            return;
-        }
-        let cleaned = raw
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let cleaned = normalize_inline(raw);
         if cleaned.is_empty() {
             return;
         }
-        let clipped = crate::tools::clip(&cleaned, MAX_SINGLE_CONSTRAINT_CHARS);
+        let clipped = truncate_constraint(&cleaned, MAX_SINGLE_CONSTRAINT_CHARS);
         let key = clipped.to_ascii_lowercase();
-        if seen.insert(key) {
-            total_chars += clipped.len();
-            out.push(clipped);
+        if !seen.insert(key) {
+            return;
+        }
+        let clipped_chars = clipped.chars().count();
+        out.push(clipped);
+        total_chars += clipped_chars;
+        // Evict oldest constraints when full so newer user overrides always win.
+        while (out.len() > MAX_USER_CONSTRAINTS || total_chars > MAX_TOTAL_CONSTRAINTS_CHARS)
+            && out.len() > 1
+        {
+            let removed = out.remove(0);
+            total_chars = total_chars.saturating_sub(removed.chars().count());
+            seen.remove(&removed.to_ascii_lowercase());
         }
     };
 
@@ -2493,8 +2524,9 @@ fn extract_user_constraints(
         push_item(prev);
     }
 
-    let pinned_norm = pinned_prompt.map(|s| s.trim().to_ascii_lowercase());
-    let mut saw_first_real_user = false;
+    let pinned_norm = pinned_prompt
+        .map(|s| normalize_inline(s).to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
     for msg in &messages[start..end] {
         if msg["role"].as_str() != Some("user") {
             continue;
@@ -2518,9 +2550,12 @@ fn extract_user_constraints(
         if text.is_empty() || is_synthetic_harness_user_message(&text) {
             continue;
         }
-        if !saw_first_real_user {
-            saw_first_real_user = true;
-            if pinned_norm.as_deref() == Some(text.to_ascii_lowercase().as_str()) {
+        if let Some(pinned) = pinned_norm.as_deref() {
+            let norm = normalize_inline(&text).to_ascii_lowercase();
+            let norm_clipped =
+                normalize_inline(&crate::tools::clip(&text, MAX_PINNED_USER_PROMPT_CHARS))
+                    .to_ascii_lowercase();
+            if norm == pinned || norm_clipped == pinned {
                 continue;
             }
         }
@@ -3785,6 +3820,41 @@ mod tests {
         let summary_text = wire[0]["content"].as_str().unwrap();
         assert!(summary_text.contains("<user_constraints>"), "{summary_text}");
         assert!(summary_text.contains("don't use regex"), "{summary_text}");
+
+        // Repeated compactions with >200-char constraints must stay idempotent without nesting
+        // omission markers or duplicating entries, and newer constraints evict oldest when full.
+        let mut repeated = Chat::new("proj");
+        let long_constraint = format!("Never use unsafe blocks because {}", "explanation ".repeat(30));
+        repeated.messages.push(json!({"role": "user", "content": "Initial task"}));
+        repeated.messages.push(json!({"role": "assistant", "content": "ok"}));
+        repeated.messages.push(json!({"role": "user", "content": long_constraint}));
+        repeated.messages.push(json!({"role": "assistant", "content": "ok"}));
+        repeated.set_compaction_with_files(4, "s1".into(), vec![], vec![]);
+        let first_pass = repeated.compaction.as_ref().unwrap().user_constraints.clone();
+        assert_eq!(first_pass.len(), 1);
+        assert!(first_pass[0].chars().count() <= 200);
+        assert!(!first_pass[0].contains("omitted"));
+
+        repeated.messages.push(json!({"role": "user", "content": "Always keep CLI flags backwards compatible."}));
+        repeated.messages.push(json!({"role": "assistant", "content": "ok"}));
+        repeated.set_compaction_with_files(6, "s2".into(), vec![], vec![]);
+        let second_pass = repeated.compaction.as_ref().unwrap().user_constraints.clone();
+        assert_eq!(second_pass.len(), 2, "must not duplicate long constraint: {second_pass:?}");
+        assert_eq!(second_pass[0], first_pass[0]);
+
+        // `sync_system_prompt_for_turn` must not retroactively mutate an earlier user turn
+        // when the newest active message is an assistant message (e.g. `/continue`).
+        let mut cont = Chat::new("proj");
+        cont.messages.push(json!({"role": "user", "content": "Start"}));
+        cont.messages.push(json!({"role": "assistant", "content": "Working..."}));
+        cont.frozen_system_prompt = Some("SYS A".into());
+        cont.last_system_prompt = Some("SYS A".into());
+        let resolved = cont.sync_system_prompt_for_turn("SYS B");
+        assert_eq!(resolved, "SYS B");
+        assert!(
+            cont.messages[0].get("entropy_runtime_delta").is_none(),
+            "earlier user message must not be retroactively mutated on /continue"
+        );
     }
 
     #[tokio::test]

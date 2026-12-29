@@ -336,10 +336,13 @@ impl LocalServerTelemetry {
 fn infer_quant_tag(text: &str) -> Option<String> {
     let upper = text.to_ascii_uppercase();
     for token in upper.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
-        let is_quant = (token.starts_with("IQ") || token.starts_with('Q'))
+        let quant_digits_rest = token
+            .strip_prefix("IQ")
+            .or_else(|| token.strip_prefix('Q'));
+        let is_quant = quant_digits_rest
+            .is_some_and(|rest| rest.as_bytes().first().is_some_and(u8::is_ascii_digit))
             && token.len() >= 2
             && token.len() <= 12
-            && token.chars().any(|c| c.is_ascii_digit())
             && (token.contains('_')
                 || token.ends_with("BIT")
                 || matches!(
@@ -536,9 +539,9 @@ pub async fn probe_local_telemetry(
                 read_bounded_json_response(resp, 128 * 1024, Duration::from_millis(350)).await
             && let Some(tel) = parse_ollama_ps_telemetry(&body, model)
         {
-            if let Some(n_ctx) = tel.n_ctx {
-                record_local_server_n_ctx(url, n_ctx);
-            }
+            // Do NOT stamp a single Ollama model's `n_ctx` into the origin-wide
+            // `local_n_ctx_table` — Ollama serves multiple models with distinct context windows
+            // (handled per-model by `probe_ollama_ps_contexts` and `enrich_ollama_model_info`).
             record_local_telemetry(url, tel);
         }
     } else {
@@ -953,5 +956,16 @@ mod telemetry_tests {
         assert!(ol_summary.contains("Q4_K_M"), "{ol_summary}");
         assert!(ol_summary.contains("5.5 GiB VRAM"), "{ol_summary}");
         assert!(ol_summary.contains("32k n_ctx"), "{ol_summary}");
+
+        // Model family tokens like `Qwen3_5` must not be misidentified as quantization tags.
+        assert_eq!(
+            infer_quant_tag("/models/Qwen3_5-35B-Q4_K_M.gguf").as_deref(),
+            Some("Q4_K_M")
+        );
+        assert_eq!(
+            infer_quant_tag("/models/qwen_32b/model-BF16.gguf").as_deref(),
+            Some("BF16")
+        );
+        assert_eq!(infer_quant_tag("/models/Qwen3_5-35B.gguf"), None);
     }
 }

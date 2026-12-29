@@ -203,8 +203,18 @@ impl ContextBudget {
     /// `max_tokens = 0` disables provider soft caps before applying `auto_compact_at`/`buffer`;
     /// `auto_compact_at` overrides `buffer`; any non-zero `max_tokens` sets an explicit ceiling.
     pub fn with_compaction_config(self, cfg: &crate::config::CompactionConfig) -> Self {
+        let valid_auto_at = cfg
+            .auto_compact_at
+            .as_deref()
+            .and_then(|s| parse_auto_compact_at(s, self.context_window));
+        let has_explicit_threshold = valid_auto_at.is_some()
+            || cfg
+                .buffer
+                .as_deref()
+                .and_then(|s| parse_compaction_buffer(s, self.context_window))
+                .is_some();
         let apply_threshold = |b: Self| {
-            if cfg.auto_compact_at.is_some() {
+            if valid_auto_at.is_some() {
                 b.with_auto_compact_at(cfg.auto_compact_at.as_deref())
             } else {
                 b.with_compaction_buffer(cfg.buffer.as_deref())
@@ -212,7 +222,14 @@ impl ContextBudget {
         };
         match cfg.max_tokens {
             Some(0) => apply_threshold(self.with_compaction_max_tokens(Some(0))),
-            Some(cap) => apply_threshold(self).with_compaction_max_tokens(Some(cap)),
+            Some(cap) => {
+                let after = apply_threshold(self);
+                if has_explicit_threshold && after.compact_threshold() <= cap {
+                    after
+                } else {
+                    after.with_compaction_max_tokens(Some(cap))
+                }
+            }
             None => apply_threshold(self),
         }
     }
