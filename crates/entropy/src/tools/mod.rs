@@ -302,6 +302,13 @@ pub trait HostFileSystem: Send + Sync {
         path: &Path,
         content: &str,
     ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + '_>>;
+
+    /// Returns `true` when this host filesystem is an authoritative remote target (e.g. SSH)
+    /// rather than a local editor overlay, so callers never fall back to local disk when a remote
+    /// file is absent or fails to read.
+    fn is_remote(&self) -> bool {
+        false
+    }
 }
 
 /// Dynamic inline tool-output character cap scaled to the model's context window:

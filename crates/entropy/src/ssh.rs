@@ -9,11 +9,11 @@
 //! targets can never inject OpenSSH client options such as `-oProxyCommand=...`.
 
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::time::Duration;
 
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::watch;
 
@@ -21,6 +21,31 @@ use crate::tools::{CommandOutput, CommandRunner, HostFileSystem};
 
 const SSH_CONNECT_TIMEOUT_SECS: &str = "10";
 const MAX_SSH_FILE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SSH_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SSH_STDERR_BYTES: usize = 64 * 1024;
+const SSH_NOT_FOUND_EXIT_CODE: i32 = 44;
+
+fn new_sanitized_ssh_command(args: &[String], remote_cmd: &str) -> Command {
+    let mut cmd = Command::new("ssh");
+    crate::secrets::strip_provider_env(cmd.as_std_mut(), &[]);
+    cmd.env_remove("OSC7577_TOKEN");
+    cmd.args(args).arg(remote_cmd);
+    cmd
+}
+
+async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
+    mut stream: R,
+    max_bytes: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    (&mut stream).take(limit).read_to_end(&mut buf).await?;
+    let truncated = buf.len() > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes);
+    }
+    Ok((buf, truncated))
+}
 
 /// Parsed and validated remote SSH target (`[user@]host[:port]:/remote/path`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,8 +56,9 @@ pub struct SshTarget {
 }
 
 impl SshTarget {
-    /// Parses `[user@]host:/remote/path` or `[user@]host:port:/remote/path`.
-    /// Rejects leading `-`, whitespace, control characters, and empty host or path.
+    /// Parses `[user@]host[:port]:/remote/path` (including bracketed IPv6 hosts like
+    /// `user@[::1]:2222:/srv/repo` and remote paths containing colons).
+    /// Rejects leading `-` on user or host, whitespace, control characters, and empty host or path.
     pub fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -41,41 +67,100 @@ impl SshTarget {
         if trimmed.chars().any(|c| c.is_control() || c == '\0') {
             return Err("SSH target contains invalid control characters.".into());
         }
-        let Some((dest_part, remote_path)) = trimmed.rsplit_once(':') else {
-            return Err(format!(
-                "SSH target `{trimmed}` must include a remote path (`[user@]host:/path`)."
-            ));
+
+        // Split destination from `:port:/remote/path` or `:/remote/path` from the left so
+        // colons inside `remote_path` are preserved intact.
+        let (destination, rest) = if let Some(bracket_end) = trimmed.find(']') {
+            let after_bracket = &trimmed[bracket_end + 1..];
+            let Some(rest) = after_bracket.strip_prefix(':') else {
+                return Err(format!(
+                    "SSH target `{trimmed}` must include a remote path (`[user@][ipv6]:/path`)."
+                ));
+            };
+            (&trimmed[..=bracket_end], rest)
+        } else {
+            let Some((dest, rest)) = trimmed.split_once(':') else {
+                return Err(format!(
+                    "SSH target `{trimmed}` must include a remote path (`[user@]host:/path`)."
+                ));
+            };
+            (dest, rest)
         };
-        let remote_path = remote_path.trim();
+
+        let destination = destination.trim();
+        // Support optional `:port` between destination and remote path (`user@host:2222:/repo`).
+        let (port, remote_path) = if let Some((maybe_port, after_port)) = rest.split_once(':')
+            && !maybe_port.is_empty()
+            && maybe_port.bytes().all(|b| b.is_ascii_digit())
+        {
+            let port_num = maybe_port
+                .parse::<u16>()
+                .map_err(|_| format!("Invalid SSH port `{maybe_port}` (must be 1..=65535)."))?;
+            if port_num == 0 {
+                return Err("SSH port must be in 1..=65535.".into());
+            }
+            (Some(port_num), after_port.trim())
+        } else {
+            (None, rest.trim())
+        };
+
         if remote_path.is_empty() {
             return Err("SSH target remote path cannot be empty.".into());
         }
-        // Support optional `:port` between destination and remote path (`user@host:2222:/repo`).
-        let (destination, port) = if let Some((h, p_str)) = dest_part.rsplit_once(':') {
-            if let Ok(port_num) = p_str.parse::<u16>() {
-                if port_num == 0 {
-                    return Err("SSH port must be in 1..=65535.".into());
-                }
-                (h.trim(), Some(port_num))
-            } else {
-                (dest_part.trim(), None)
-            }
-        } else {
-            (dest_part.trim(), None)
-        };
+        if remote_path == "~" || remote_path.starts_with("~/") {
+            return Err(format!(
+                "SSH remote path `{remote_path}` cannot start with `~`; use an explicit path such as `/home/user/repo`."
+            ));
+        }
 
         if destination.is_empty() {
             return Err("SSH host destination cannot be empty.".into());
         }
-        if destination.starts_with('-') {
-            return Err(format!(
-                "SSH destination `{destination}` cannot start with `-`."
-            ));
+        let (user_opt, host_part) = if let Some((u, h)) = destination.split_once('@') {
+            if h.contains('@') {
+                return Err(format!(
+                    "SSH destination `{destination}` contains multiple `@` characters."
+                ));
+            }
+            if u.is_empty() || h.is_empty() {
+                return Err(format!(
+                    "SSH destination `{destination}` must have non-empty user and host around `@`."
+                ));
+            }
+            (Some(u), h)
+        } else {
+            (None, destination)
+        };
+
+        if let Some(u) = user_opt {
+            if u.starts_with('-') {
+                return Err(format!("SSH username `{u}` cannot start with `-`."));
+            }
+            if !u
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            {
+                return Err(format!("SSH username `{u}` contains disallowed characters."));
+            }
         }
-        if destination
-            .chars()
-            .any(|c| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '$' | '`' | '\'' | '"'))
+        if host_part.starts_with('-') {
+            return Err(format!("SSH host `{host_part}` cannot start with `-`."));
+        }
+        let host_valid = if let Some(inner) = host_part
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
         {
+            !inner.is_empty()
+                && inner
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() || matches!(c, ':' | '.' | '%'))
+        } else {
+            !host_part.is_empty()
+                && host_part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        };
+        if !host_valid {
             return Err(format!(
                 "SSH destination `{destination}` contains disallowed characters."
             ));
@@ -92,10 +177,11 @@ impl SshTarget {
         format!("SSH · {}:{}", self.destination, self.remote_path)
     }
 
-    /// Builds base `ssh` arguments with `BatchMode=yes`, `ConnectTimeout=10`, optional `-p`,
-    /// and `--` option terminator.
+    /// Builds base `ssh` arguments with `-T` (no PTY), `BatchMode=yes`, `ConnectTimeout=10`,
+    /// optional `-p`, and `--` option terminator.
     pub fn base_ssh_args(&self) -> Vec<String> {
         let mut args = vec![
+            "-T".into(),
             "-o".into(),
             "BatchMode=yes".into(),
             "-o".into(),
@@ -162,8 +248,11 @@ impl CommandRunner for SshCommandRunner {
         timeout: Duration,
         mut cancel: watch::Receiver<bool>,
     ) -> Pin<Box<dyn Future<Output = Result<CommandOutput, String>> + Send + '_>> {
+        // Use `cd -- <path> || exit 1\n<command>` rather than `cd && <command>` so a failed
+        // `cd` immediately aborts instead of executing subsequent `;`, `\n`, or `||` segments
+        // inside the remote user's `$HOME`.
         let remote_cmd = format!(
-            "cd -- {} && {}",
+            "cd -- {} || exit 1\n{}",
             posix_single_quote(&self.target.remote_path),
             command
         );
@@ -172,43 +261,71 @@ impl CommandRunner for SshCommandRunner {
             if *cancel.borrow() {
                 return Err("cancelled".into());
             }
-            let mut cmd = Command::new("ssh");
-            cmd.args(&args)
-                .arg(remote_cmd)
-                .stdin(std::process::Stdio::null())
+            let mut cmd = new_sanitized_ssh_command(&args, &remote_cmd);
+            cmd.stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
                 .kill_on_drop(true);
-            let child = cmd
+            let mut child = cmd
                 .spawn()
                 .map_err(|e| format!("failed to spawn `ssh`: {e}"))?;
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
 
-            let output = tokio::select! {
+            let io_and_wait = async move {
+                let out_fut = async {
+                    match stdout {
+                        Some(s) => read_bounded_stream(s, MAX_SSH_OUTPUT_BYTES).await,
+                        None => Ok((Vec::new(), false)),
+                    }
+                };
+                let err_fut = async {
+                    match stderr {
+                        Some(s) => read_bounded_stream(s, MAX_SSH_OUTPUT_BYTES).await,
+                        None => Ok((Vec::new(), false)),
+                    }
+                };
+                let (out_res, err_res, status_res) = tokio::join!(out_fut, err_fut, child.wait());
+                let (out_bytes, out_trunc) =
+                    out_res.map_err(|e| format!("ssh stdout read failed: {e}"))?;
+                let (err_bytes, err_trunc) =
+                    err_res.map_err(|e| format!("ssh stderr read failed: {e}"))?;
+                let status = status_res.map_err(|e| format!("ssh execution failed: {e}"))?;
+                Ok::<_, String>((out_bytes, out_trunc, err_bytes, err_trunc, status))
+            };
+
+            let (out_bytes, out_trunc, err_bytes, err_trunc, status) = tokio::select! {
                 biased;
                 _ = cancel.wait_for(|v| *v) => {
                     return Err("command cancelled".into());
                 }
-                res = tokio::time::timeout(timeout, child.wait_with_output()) => {
+                res = tokio::time::timeout(timeout, io_and_wait) => {
                     match res {
-                        Ok(Ok(out)) => out,
-                        Ok(Err(e)) => return Err(format!("ssh execution failed: {e}")),
+                        Ok(Ok(data)) => data,
+                        Ok(Err(e)) => return Err(e),
                         Err(_) => return Err(format!("ssh command timed out after {}s", timeout.as_secs())),
                     }
                 }
             };
 
-            let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let mut combined = String::from_utf8_lossy(&out_bytes).into_owned();
+            if out_trunc {
+                combined.push_str("\n[ssh stdout truncated at 8 MiB]");
+            }
+            let stderr = String::from_utf8_lossy(&err_bytes);
             if !stderr.is_empty() {
                 if !combined.is_empty() && !combined.ends_with('\n') {
                     combined.push('\n');
                 }
                 combined.push_str(&stderr);
+                if err_trunc {
+                    combined.push_str("\n[ssh stderr truncated at 8 MiB]");
+                }
             }
-            let exit_summary = match output.status.code() {
-                Some(0) => "exit 0".into(),
-                Some(code) => format!("exit {code}"),
-                None => "terminated by signal".into(),
+            let exit_summary = match status.code() {
+                Some(0) => "exit code 0".into(),
+                Some(code) => format!("exit code {code}"),
+                None => "killed by a signal".into(),
             };
             Ok(CommandOutput {
                 output: combined,
@@ -240,16 +357,32 @@ impl SshHostFileSystem {
                 local_path.strip_prefix(&canon_root)
             })
             .map_err(|_| format!("path `{}` is outside workspace root", local_path.display()))?;
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if rel_str.is_empty() || rel_str == "." {
+        let mut clean_parts: Vec<String> = Vec::new();
+        for comp in rel.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(seg) => clean_parts.push(seg.to_string_lossy().into_owned()),
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(format!(
+                        "path `{}` escapes remote workspace root",
+                        local_path.display()
+                    ));
+                }
+            }
+        }
+        if clean_parts.is_empty() {
             return Ok(self.target.remote_path.clone());
         }
         let base = self.target.remote_path.trim_end_matches('/');
-        Ok(format!("{base}/{rel_str}"))
+        Ok(format!("{base}/{}", clean_parts.join("/")))
     }
 }
 
 impl HostFileSystem for SshHostFileSystem {
+    fn is_remote(&self) -> bool {
+        true
+    }
+
     fn read_text_file(
         &self,
         path: &Path,
@@ -258,29 +391,62 @@ impl HostFileSystem for SshHostFileSystem {
         let args = self.target.base_ssh_args();
         Box::pin(async move {
             let remote_path = remote_res?;
-            let remote_cmd = format!("cat -- {}", posix_single_quote(&remote_path));
-            let output = tokio::time::timeout(
-                Duration::from_secs(20),
-                Command::new("ssh")
-                    .args(&args)
-                    .arg(remote_cmd)
-                    .stdin(std::process::Stdio::null())
-                    .output(),
-            )
-            .await
-            .map_err(|_| "ssh read timed out".to_string())?
-            .map_err(|e| format!("ssh read failed: {e}"))?;
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
+            let q = posix_single_quote(&remote_path);
+            let remote_cmd = format!(
+                "if [ ! -e {q} ]; then exit {SSH_NOT_FOUND_EXIT_CODE}; fi\ncat -- {q}"
+            );
+            let mut cmd = new_sanitized_ssh_command(&args, &remote_cmd);
+            cmd.stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("ssh read spawn failed: {e}"))?;
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+
+            let io_and_wait = async move {
+                let out_fut = async {
+                    match stdout {
+                        Some(s) => read_bounded_stream(s, MAX_SSH_FILE_BYTES).await,
+                        None => Ok((Vec::new(), false)),
+                    }
+                };
+                let err_fut = async {
+                    match stderr {
+                        Some(s) => read_bounded_stream(s, MAX_SSH_STDERR_BYTES).await,
+                        None => Ok((Vec::new(), false)),
+                    }
+                };
+                let (out_res, err_res, status_res) = tokio::join!(out_fut, err_fut, child.wait());
+                let (out_bytes, out_trunc) =
+                    out_res.map_err(|e| format!("ssh read stdout failed: {e}"))?;
+                let (err_bytes, _) =
+                    err_res.map_err(|e| format!("ssh read stderr failed: {e}"))?;
+                let status = status_res.map_err(|e| format!("ssh read failed: {e}"))?;
+                Ok::<_, String>((out_bytes, out_trunc, err_bytes, status))
+            };
+
+            let (out_bytes, out_trunc, err_bytes, status) =
+                tokio::time::timeout(Duration::from_secs(20), io_and_wait)
+                    .await
+                    .map_err(|_| "ssh read timed out".to_string())??;
+
+            if status.code() == Some(SSH_NOT_FOUND_EXIT_CODE) {
+                return Ok(None);
+            }
+            if !status.success() {
+                let stderr = String::from_utf8_lossy(&err_bytes);
                 return Err(format!("remote read failed: {}", stderr.trim()));
             }
-            if output.stdout.len() > MAX_SSH_FILE_BYTES {
+            if out_trunc {
                 return Err(format!(
                     "remote file exceeds {} MiB limit",
                     MAX_SSH_FILE_BYTES / (1024 * 1024)
                 ));
             }
-            String::from_utf8(output.stdout)
+            String::from_utf8(out_bytes)
                 .map(Some)
                 .map_err(|_| "remote file is not valid UTF-8 text".into())
         })
@@ -306,36 +472,58 @@ impl HostFileSystem for SshHostFileSystem {
                 .rsplit_once('/')
                 .map(|(dir, _)| if dir.is_empty() { "/" } else { dir })
                 .unwrap_or(".");
+            let q_parent = posix_single_quote(parent_dir);
+            let q_path = posix_single_quote(&remote_path);
+            let tmp_template = posix_single_quote(&format!(
+                "{}/.entropy.XXXXXX",
+                parent_dir.trim_end_matches('/')
+            ));
             let remote_cmd = format!(
-                "mkdir -p -- {} && cat > {}",
-                posix_single_quote(parent_dir),
-                posix_single_quote(&remote_path)
+                "mkdir -p -- {q_parent} || exit 1\n\
+                 tmp=$(mktemp {tmp_template} 2>/dev/null || printf '%s/.entropy-tmp-%s' {q_parent} \"$$\")\n\
+                 trap 'rm -f -- \"$tmp\"' EXIT\n\
+                 cat > \"$tmp\" && mv -f -- \"$tmp\" {q_path}"
             );
-            let mut child = Command::new("ssh")
-                .args(&args)
-                .arg(remote_cmd)
-                .stdin(std::process::Stdio::piped())
+            let mut cmd = new_sanitized_ssh_command(&args, &remote_cmd);
+            cmd.stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::piped())
-                .kill_on_drop(true)
+                .kill_on_drop(true);
+            let mut child = cmd
                 .spawn()
                 .map_err(|e| format!("ssh write spawn failed: {e}"))?;
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin
-                    .write_all(&bytes)
+            let mut stdin = child.stdin.take();
+            let stderr = child.stderr.take();
+
+            let write_and_wait = async move {
+                if let Some(ref mut s) = stdin {
+                    s.write_all(&bytes)
+                        .await
+                        .map_err(|e| format!("ssh write stdin failed: {e}"))?;
+                    s.shutdown()
+                        .await
+                        .map_err(|e| format!("ssh write flush failed: {e}"))?;
+                }
+                drop(stdin);
+                let err_fut = async {
+                    match stderr {
+                        Some(s) => read_bounded_stream(s, MAX_SSH_STDERR_BYTES).await,
+                        None => Ok((Vec::new(), false)),
+                    }
+                };
+                let (err_res, status_res) = tokio::join!(err_fut, child.wait());
+                let (err_bytes, _) =
+                    err_res.map_err(|e| format!("ssh write stderr failed: {e}"))?;
+                let status = status_res.map_err(|e| format!("ssh write wait failed: {e}"))?;
+                Ok::<_, String>((err_bytes, status))
+            };
+
+            let (err_bytes, status) =
+                tokio::time::timeout(Duration::from_secs(20), write_and_wait)
                     .await
-                    .map_err(|e| format!("ssh write stdin failed: {e}"))?;
-                stdin
-                    .shutdown()
-                    .await
-                    .map_err(|e| format!("ssh write flush failed: {e}"))?;
-            }
-            let output = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
-                .await
-                .map_err(|_| "ssh write timed out".to_string())?
-                .map_err(|e| format!("ssh write wait failed: {e}"))?;
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
+                    .map_err(|_| "ssh write timed out".to_string())??;
+            if !status.success() {
+                let stderr = String::from_utf8_lossy(&err_bytes);
                 return Err(format!("remote write failed: {}", stderr.trim()));
             }
             Ok(true)
@@ -360,14 +548,39 @@ mod tests {
         assert_eq!(t2.port, Some(2222));
         assert_eq!(t2.remote_path, "/home/alice/repo");
         let args = t2.base_ssh_args();
+        assert!(args.iter().any(|a| a == "-T"));
         assert!(args.windows(2).any(|w| w == ["-p", "2222"]));
         assert!(args.windows(2).any(|w| w == ["--", "alice@10.0.0.5"]));
 
-        // Reject option injection & shell metacharacters.
+        // Colons in remote paths and bracketed IPv6 hosts parse cleanly.
+        let t3 = SshTarget::parse("dev@host:/srv/a:b:c").unwrap();
+        assert_eq!(t3.destination, "dev@host");
+        assert_eq!(t3.port, None);
+        assert_eq!(t3.remote_path, "/srv/a:b:c");
+
+        let t4 = SshTarget::parse("dev@[::1]:2222:/srv/repo").unwrap();
+        assert_eq!(t4.destination, "dev@[::1]");
+        assert_eq!(t4.port, Some(2222));
+        assert_eq!(t4.remote_path, "/srv/repo");
+
+        // Reject option injection, malformed user@host, tilde paths, and shell metacharacters.
         assert!(SshTarget::parse("-oProxyCommand=id:/tmp").is_err());
+        assert!(SshTarget::parse("alice@-oProxyCommand=id:/tmp").is_err());
+        assert!(SshTarget::parse("@host:/tmp").is_err());
+        assert!(SshTarget::parse("user@:/tmp").is_err());
+        assert!(SshTarget::parse("a@b@c:/tmp").is_err());
+        assert!(SshTarget::parse("user@host:~/repo").is_err());
         assert!(SshTarget::parse("host;rm -rf /:/tmp").is_err());
         assert!(SshTarget::parse("host_without_path").is_err());
         assert!(SshTarget::parse("host:").is_err());
+
+        // map_to_remote_path rejects `..` components.
+        let fs = SshHostFileSystem::new(t1, PathBuf::from("/local/ws"));
+        assert_eq!(
+            fs.map_to_remote_path(Path::new("/local/ws/src/main.rs")).unwrap(),
+            "/srv/entropy/src/main.rs"
+        );
+        assert!(fs.map_to_remote_path(Path::new("/local/ws/../etc/passwd")).is_err());
 
         // Single-quoting handles embedded single quotes safely.
         assert_eq!(posix_single_quote("it's ok"), "'it'\\''s ok'");
