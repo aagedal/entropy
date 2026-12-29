@@ -221,8 +221,10 @@ impl CronSchedule {
         let doms = parse_cron_field(fields[2], 1, 31, false)? as u32;
         let months = parse_cron_field(fields[3], 1, 12, false)? as u16;
         let dows = parse_cron_field(fields[4], 0, 7, true)? as u8;
-        let dom_wildcard = fields[2].trim() == "*";
-        let dow_wildcard = fields[4].trim() == "*";
+        // Vixie/cronie treat any DOM/DOW field starting with `*` (including `*/2`) as
+        // unrestricted for the OR rule below, so `0 0 */2 * 1` means odd days that are Mondays.
+        let dom_wildcard = fields[2].trim().starts_with('*');
+        let dow_wildcard = fields[4].trim().starts_with('*');
         Ok(Self {
             minutes,
             hours,
@@ -419,6 +421,11 @@ mod tests {
         assert!(dom_or_dow.matches_utc(0, 0, 15, 3, 4)); // DOM matches
         assert!(dom_or_dow.matches_utc(0, 0, 3, 3, 1)); // DOW matches
         assert!(!dom_or_dow.matches_utc(0, 0, 3, 3, 4)); // neither matches
+        // A stepped `*/N` DOM still counts as a wildcard, so DOM and DOW are ANDed.
+        let stepped_dom = CronSchedule::parse("0 0 */2 * 1").unwrap();
+        assert!(stepped_dom.matches_utc(0, 0, 3, 3, 1)); // odd day and Monday
+        assert!(!stepped_dom.matches_utc(0, 0, 3, 3, 4)); // odd day, not Monday
+        assert!(!stepped_dom.matches_utc(0, 0, 2, 3, 1)); // Monday, even day
 
         // Out-of-range fields return false instead of overflowing shift bit-widths.
         let any_cron = CronSchedule::parse("* * * * *").unwrap();

@@ -84,6 +84,8 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
                 return;
             }
             if mcp.tab == 0 {
+                // Like Up/Down, moving the selection cancels a pending "press x again" removal.
+                mcp.confirm_delete = None;
                 if up {
                     mcp.selected = mcp.selected.saturating_sub(1);
                 } else if mcp_total > 0 {

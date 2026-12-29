@@ -159,7 +159,11 @@ pub fn search_sessions_bm25(
     if raw_terms.is_empty() {
         return Vec::new();
     }
-    let phrase = trimmed.to_lowercase();
+    // Strip surrounding quotes so `"exact phrase"` queries can earn the phrase boost below.
+    let phrase = trimmed
+        .trim_matches(|c| c == '"' || c == '\'')
+        .trim()
+        .to_lowercase();
 
     let summaries = store.list(project);
     let mut docs: Vec<IndexedDoc> = Vec::new();
@@ -492,6 +496,13 @@ mod tests {
         let unicode_hits = search_sessions_bm25(&store, "proj", "Chat::fork ÜBER", 5, None);
         assert_eq!(unicode_hits.len(), 1);
         assert_eq!(unicode_hits[0].chat_id, c3.id);
+
+        // A quoted exact-phrase query earns the same phrase boost as the unquoted phrase.
+        let unquoted = search_sessions_bm25(&store, "proj", "globstar rule", 5, None);
+        let quoted = search_sessions_bm25(&store, "proj", "\"globstar rule\"", 5, None);
+        assert_eq!(quoted.len(), 1);
+        assert_eq!(quoted[0].chat_id, c1.id);
+        assert!((quoted[0].score - unquoted[0].score).abs() < 1e-9, "{quoted:?} vs {unquoted:?}");
 
         let masker = Arc::new(SecretMasker::from_provider_env(
             &[],

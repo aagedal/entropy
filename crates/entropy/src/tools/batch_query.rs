@@ -215,13 +215,17 @@ impl BatchQueryProvider {
                 if let Some(fo) = step.get("files_only").and_then(Value::as_bool) {
                     args.insert("files_only".into(), Value::Bool(fo));
                 }
+                // Forward `offset` so following grep's own "pass offset=N" hint pages forward.
+                if let Some(off) = step.get("offset").and_then(Value::as_u64) {
+                    args.insert("offset".into(), json!(off));
+                }
                 let raw = serde_json::to_string(&Value::Object(args)).unwrap_or_default();
                 self.workspace.run("grep", &raw, cancel).await
             }
             "read" | "outline" => {
                 let mut args = serde_json::Map::new();
-                if let Some(p) = override_path.or_else(|| step.get("path").and_then(Value::as_str))
-                {
+                let path = override_path.or_else(|| step.get("path").and_then(Value::as_str));
+                if let Some(p) = path {
                     args.insert("path".into(), Value::String(p.to_string()));
                 }
                 if op == "outline" {
@@ -248,6 +252,13 @@ impl BatchQueryProvider {
                 }
                 let raw = serde_json::to_string(&Value::Object(args)).unwrap_or_default();
                 let res = self.workspace.run("read", &raw, cancel).await;
+                if op == "read"
+                    && let Some(p) = path
+                {
+                    // The workspace recorded the full delivered range, but batch output is
+                    // filtered (`filter`/`head`/`tail`) and clipped before the model sees it.
+                    self.workspace.forget_read_ranges(p);
+                }
                 if crate::attachments::is_encoded_tool_image(&res) {
                     "[image file — call `read` directly to inspect image contents]".to_string()
                 } else {
@@ -488,6 +499,56 @@ mod tests {
         assert!(out.contains("pub fn beta"), "{out}");
         assert!(!out.contains("fn internal"), "filter should strip non-matching lines: {out}");
         assert!(!out.contains("TOP_SECRET_VALUE"), "hidden_paths must be enforced: {out}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn batch_read_does_not_dedup_later_reads_and_grep_honors_offset() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-batch-query-dedup-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let body: String = (1..=300).map(|i| format!("line {i} needle\n")).collect();
+        std::fs::write(dir.join("src/big.rs"), &body).unwrap();
+
+        let rules = PathBoundaryRules::default();
+        let ws = Arc::new(
+            Workspace::new(
+                &[WorkspaceFolder {
+                    path: dir.clone(),
+                    writable: false,
+                }],
+                None,
+                false,
+            )
+            .unwrap()
+            .with_path_rules(rules.clone())
+            .with_read_tracker(Arc::new(crate::tools::FileReadTracker::new())),
+        );
+        let git_read = GitReadProvider::new(dir.clone(), rules);
+        let provider = BatchQueryProvider::new(ws.clone(), git_read);
+        let (_tx, rx) = watch::channel(false);
+
+        // The batch step only shows the first 5 lines to the model.
+        let args = json!({ "queries": [ { "op": "read", "path": "src/big.rs", "head": 5 } ] });
+        let out = provider.run("batch", &args.to_string(), rx.clone(), None).await;
+        assert!(out.contains("line 1 needle") && !out.contains("line 150 needle"), "{out}");
+
+        // A later direct read of lines the model never saw must return them, not a dedup stub.
+        let direct = ws
+            .run("read", r#"{"path":"src/big.rs","offset":120,"limit":60}"#, rx.clone())
+            .await;
+        assert!(direct.contains("line 150 needle"), "{direct}");
+        assert!(!direct.contains("unchanged since earlier read"), "{direct}");
+
+        // grep pagination through batch must forward `offset`.
+        let page2 = json!({ "queries": [ { "op": "grep", "pattern": "needle", "offset": 60 } ] });
+        let out = provider.run("batch", &page2.to_string(), rx, None).await;
+        assert!(out.contains("line 61 needle"), "{out}");
+        assert!(!out.contains("src/big.rs:1: line 1 needle"), "{out}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

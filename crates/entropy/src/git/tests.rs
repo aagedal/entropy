@@ -661,6 +661,21 @@ fn filter_git_diff_and_stat_handles_a_b_dirs_quoted_paths_and_stat_preamble() {
     assert!(!filtered.contains("my secrets/key.pem"), "{filtered}");
     assert!(filtered.contains("src/lib.rs"), "{filtered}");
     assert!(filtered.contains("pub fn ok()"), "{filtered}");
+    // `git show --stat --patch` puts a blank line after the totals line; it must still go.
+    assert!(!filtered.contains("3 files changed"), "{filtered}");
+
+    // Summary detection must not drop indented commit-message lines that look like totals.
+    let stat = concat!(
+        "commit 123456\n\n",
+        "    2 files changed, as requested\n\n",
+        " .env       | 1 +\n",
+        " src/lib.rs | 1 +\n",
+        " 2 files changed, 2 insertions(+)\n\n",
+    );
+    let filtered_stat = filter_git_stat_hidden_paths(stat, &rules, None);
+    assert!(filtered_stat.contains("    2 files changed, as requested"), "{filtered_stat}");
+    assert!(!filtered_stat.contains(" 2 files changed, 2 insertions"), "{filtered_stat}");
+    assert!(!filtered_stat.contains(".env"), "{filtered_stat}");
 
     // Subdirectory workspace prefix matches workspace-relative rule `config/secret.json`.
     let sub_rules =
@@ -1579,6 +1594,10 @@ diff --git a/src/lib.rs b/src/lib.rs
     assert!(
         !filtered.contains(".env") && !filtered.contains("SECRET"),
         "hidden .env stat/diff lines must be stripped across all commits:\n{filtered}"
+    );
+    assert!(
+        !filtered.contains("1 file changed") && !filtered.contains("2 files changed"),
+        "stat totals that include hidden files must be stripped:\n{filtered}"
     );
 }
 

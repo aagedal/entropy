@@ -116,7 +116,8 @@ fn find_enclosing_git_root(start: &Path) -> Option<PathBuf> {
 /// Builds a hardened `tokio::process::Command` for host-side `git` checkpointing calls so an
 /// untrusted or sandbox-modified `.git/config` (e.g. `core.fsmonitor`, hooks, LFS filters,
 /// external diff) can never execute arbitrary commands outside the OS sandbox or inherit
-/// provider API keys / terminal tokens.
+/// provider API keys / terminal tokens, and custom diff prefixes or forced `color.*=always`
+/// output never defeat hidden-path filtering of the parsed output.
 pub(crate) fn hardened_git_tokio_command(git_root: &Path) -> tokio::process::Command {
     #[cfg(windows)]
     let dev_null = "NUL";
@@ -144,6 +145,18 @@ pub(crate) fn hardened_git_tokio_command(git_root: &Path) -> tokio::process::Com
         "diff.noprefix=false",
         "-c",
         "diff.mnemonicPrefix=false",
+        "-c",
+        "diff.srcPrefix=a/",
+        "-c",
+        "diff.dstPrefix=b/",
+        "-c",
+        "color.ui=false",
+        "-c",
+        "color.diff=false",
+        "-c",
+        "color.status=false",
+        "-c",
+        "color.branch=false",
         "-c",
         "protocol.ext.allow=never",
     ])

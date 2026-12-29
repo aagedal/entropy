@@ -101,7 +101,9 @@ pub(super) async fn run_cmd_with_limit(
 
 /// Hardens an automated host-side `git` invocation against untrusted or sandbox-modified
 /// `.git/config`, hooks, LFS filters, external diff helpers, custom diff prefix settings
-/// (`diff.noprefix` / `diff.mnemonicPrefix`), and provider/terminal secret leakage.
+/// (`diff.noprefix` / `diff.mnemonicPrefix` / `diff.srcPrefix` / `diff.dstPrefix`), forced
+/// `color.*=always` output (which would defeat hidden-path filtering of parsed output), and
+/// provider/terminal secret leakage.
 pub(crate) fn apply_hardened_git_config(cmd: &mut std::process::Command) {
     #[cfg(windows)]
     const DEV_NULL: &str = "NUL";
@@ -129,6 +131,18 @@ pub(crate) fn apply_hardened_git_config(cmd: &mut std::process::Command) {
         "diff.noprefix=false",
         "-c",
         "diff.mnemonicPrefix=false",
+        "-c",
+        "diff.srcPrefix=a/",
+        "-c",
+        "diff.dstPrefix=b/",
+        "-c",
+        "color.ui=false",
+        "-c",
+        "color.diff=false",
+        "-c",
+        "color.status=false",
+        "-c",
+        "color.branch=false",
         "-c",
         "protocol.ext.allow=never",
     ])

@@ -240,7 +240,7 @@ impl McpTransportClient {
 
     async fn protocol_version(&self) -> String {
         match self {
-            Self::Stdio(_) => MCP_PROTOCOL_VERSION.to_string(),
+            Self::Stdio(c) => c.protocol_version().await,
             Self::Http(c) => c.protocol_version().await,
         }
     }

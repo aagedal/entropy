@@ -61,10 +61,11 @@ pub fn parse_context_window_arg(raw: &str) -> Option<u64> {
 pub fn fmt_duration_ms(ms: u64) -> String {
     if ms < 1_000 {
         format!("{ms}ms")
-    } else if ms < 60_000 {
+    } else if ms < 59_950 {
+        // Below 59.95s so one-decimal rounding never prints `60.0s` instead of `1m 00s`.
         format!("{:.1}s", ms as f64 / 1_000.0)
     } else {
-        let total_secs = ms / 1_000;
+        let total_secs = (ms / 1_000).max(60);
         let mins = total_secs / 60;
         let secs = total_secs % 60;
         format!("{mins}m {secs:02}s")
@@ -231,41 +232,61 @@ pub(super) fn rewrite_profile_references(cfg: &mut EntropyConfig, old_name: &str
 }
 
 /// Splits a stdio MCP command line into `(command, args)`, respecting single/double quotes.
+///
+/// Backslash only escapes a quote character (and, outside quotes, whitespace), so Windows paths
+/// such as `C:\tools\mcp.exe` or `"C:\Program Files\node.exe"` keep their separators. Explicit
+/// empty arguments (`""` / `''`) are preserved; an empty command is rejected.
 pub(crate) fn parse_mcp_command_line(raw: &str) -> Option<(String, Vec<String>)> {
     let mut parts: Vec<String> = Vec::new();
     let mut cur = String::new();
+    let mut in_token = false;
     let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for ch in raw.trim().chars() {
-        if escaped {
-            cur.push(ch);
-            escaped = false;
-        } else if ch == '\\' && quote != Some('\'') {
-            escaped = true;
-        } else if let Some(q) = quote {
-            if ch == q {
-                quote = None;
-            } else {
-                cur.push(ch);
+    let mut chars = raw.trim().chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
             }
-        } else if ch == '"' || ch == '\'' {
-            quote = Some(ch);
-        } else if ch.is_whitespace() {
-            if !cur.is_empty() {
-                parts.push(std::mem::take(&mut cur));
+            Some(q) => {
+                if ch == '\\' && chars.peek() == Some(&q) {
+                    cur.push(q);
+                    chars.next();
+                } else if ch == q {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
             }
-        } else {
-            cur.push(ch);
+            None => {
+                if ch == '\\'
+                    && let Some(next) = chars.next_if(|&n| n == '"' || n == '\'' || n.is_whitespace())
+                {
+                    cur.push(next);
+                    in_token = true;
+                } else if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                    in_token = true;
+                } else if ch.is_whitespace() {
+                    if in_token {
+                        parts.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                } else {
+                    cur.push(ch);
+                    in_token = true;
+                }
+            }
         }
     }
-    if escaped {
-        cur.push('\\');
-    }
-    if !cur.is_empty() {
+    if in_token {
         parts.push(cur);
     }
     let mut iter = parts.into_iter();
-    let cmd = iter.next()?;
+    let cmd = iter.next().filter(|c| !c.is_empty())?;
     Some((cmd, iter.collect()))
 }
 
