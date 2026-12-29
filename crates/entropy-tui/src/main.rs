@@ -1997,7 +1997,7 @@ pub(crate) fn build_turn_config_with_host(
         subagents,
         extra_tools,
         hooks,
-        compaction: config.compaction.clone(),
+        compaction: config.effective_compaction(connection.profile.as_deref()),
         minimal_context,
         resource_meter: config.resource_meter_enabled(),
         tasks_enabled: effective_toolset.tasks,
@@ -3159,7 +3159,11 @@ async fn tui_event_loop<W: io::Write>(
                             ep.context_window,
                             entropy::WireProtocol::AnthropicMessages,
                         )
-                        .with_compaction_config(&state.config.compaction);
+                        .with_compaction_config(
+                            &state
+                                .config
+                                .effective_compaction(state.connection.profile.as_deref()),
+                        );
                         let _ = entropy::context::reapply_existing_pruning_stubs(
                             &mut active,
                             &warm_budget,

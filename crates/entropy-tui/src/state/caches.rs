@@ -39,6 +39,7 @@ pub struct StatusBreakdownKey {
     pub edit_mode: Option<entropy::EditMode>,
     pub workspace_trusted: bool,
     pub compaction_buffer: Option<String>,
+    pub compaction_auto_compact_at: Option<String>,
     pub compaction_max_tokens: Option<u64>,
     pub clear_before: Option<usize>,
     pub auto_load_skills: bool,

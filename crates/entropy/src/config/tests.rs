@@ -1787,6 +1787,54 @@ unknown_typo_key = true
 }
 
 #[test]
+fn per_profile_compaction_auto_compact_at_and_trust_gating() {
+    let cfg: EntropyConfig = toml::from_str(
+        r#"
+[compaction]
+buffer = "15%"
+background = true
+
+[profiles.small9b]
+provider = "ollama"
+model = "qwen3.5:9b"
+
+[profiles.small9b.compaction]
+auto_compact_at = "60%"
+background = false
+"#,
+    )
+    .unwrap();
+
+    // Global profile uses buffer = 15% (~85% compact ratio).
+    let global_eff = cfg.effective_compaction(None);
+    assert_eq!(global_eff.buffer.as_deref(), Some("15%"));
+    assert!(global_eff.auto_compact_at.is_none());
+    let global_budget =
+        crate::context::ContextBudget::for_window(65_536).with_compaction_config(&global_eff);
+    assert!((global_budget.compact_ratio - 0.85).abs() < 0.01);
+
+    // Small profile overrides trigger directly to 60% and disables background compaction.
+    let small_eff = cfg.effective_compaction(Some("small9b"));
+    assert_eq!(small_eff.auto_compact_at.as_deref(), Some("60%"));
+    assert!(!small_eff.background_enabled());
+    let small_budget =
+        crate::context::ContextBudget::for_window(65_536).with_compaction_config(&small_eff);
+    assert!((small_budget.compact_ratio - 0.60).abs() < 0.01);
+    assert!(small_budget.prune_ratio < small_budget.compact_ratio);
+
+    // Trust gating withholds project-level `compaction.auto_compact_at`.
+    let proj: EntropyConfig = toml::from_str("[compaction]\nauto_compact_at = \"50%\"\n").unwrap();
+    let split = proj.split_safe_and_sensitive();
+    assert!(split.safe.compaction.auto_compact_at.is_none());
+    assert!(
+        split
+            .sensitive_items
+            .iter()
+            .any(|r| r.contains("compaction.auto_compact_at"))
+    );
+}
+
+#[test]
 fn remote_switched_endpoint_with_unknown_model_does_not_leak_parent_context_window() {
     let cfg: EntropyConfig = toml::from_str(
         r#"

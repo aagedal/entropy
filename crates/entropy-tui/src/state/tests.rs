@@ -1731,6 +1731,7 @@ fn review_regressions_metrics_preserves_disk_compaction_history_redacts_provider
         modified_files: vec!["src/main.rs".into()],
         tasks: Vec::new(),
         pinned_user_prompt: None,
+        user_constraints: Vec::new(),
     });
     state.store.save(&mut on_disk).unwrap();
 

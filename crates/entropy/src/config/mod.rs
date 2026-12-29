@@ -642,6 +642,15 @@ impl EntropyConfig {
         {
             sensitive.push(format!("compaction.buffer = \"{buf}\""));
         }
+        if let Some(at) = self
+            .compaction
+            .auto_compact_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            sensitive.push(format!("compaction.auto_compact_at = \"{at}\""));
+        }
         if let Some(max_tokens) = self.compaction.max_tokens {
             if max_tokens == 0 {
                 sensitive.push(
@@ -1785,6 +1794,23 @@ impl EntropyConfig {
     /// unrelated default profile settings from bleeding into non-profile connections.
     pub fn effective_minimal_context_for_active_profile(&self, active_profile: Option<&str>) -> bool {
         self.effective_toolset(active_profile, None).is_bash_only()
+    }
+
+    /// Resolves effective `[compaction]` settings by layering any active
+    /// `[profiles.<name>.compaction]` overrides on top of global `[compaction]`.
+    pub fn effective_compaction(&self, active_profile: Option<&str>) -> CompactionConfig {
+        let mut merged = self.compaction.clone();
+        let profile_name = active_profile
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.profile.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+        if let Some(name) = profile_name
+            && let Some(prof) = self.profiles.get(name)
+            && !prof.compaction.is_empty()
+        {
+            merged.merge(prof.compaction.clone());
+        }
+        merged
     }
 
     /// Looks up a saved per-model toolset override in `[model_tools."<model>"]` (case-insensitive).

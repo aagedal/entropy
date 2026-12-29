@@ -1420,7 +1420,9 @@ pub(crate) fn start_compact_task(
         state.external_harness.clone(),
         state.workspace_root.clone(),
         state.connection.clone(),
-        state.config.compaction.clone(),
+        state
+            .config
+            .effective_compaction(state.connection.profile.as_deref()),
         chat,
         focus,
         seq,
@@ -1471,8 +1473,10 @@ pub(crate) fn start_background_compact_task(
         sessions,
         state.external_harness.clone(),
         state.workspace_root.clone(),
-        conn,
-        state.config.compaction.clone(),
+        conn.clone(),
+        state
+            .config
+            .effective_compaction(conn.profile.as_deref()),
         chat,
         focus,
         seq,

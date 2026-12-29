@@ -3941,6 +3941,7 @@ async fn session_start_hook_does_not_refire_after_compaction_but_fires_after_cle
         modified_files: Vec::new(),
         tasks: Vec::new(),
         pinned_user_prompt: None,
+        user_constraints: Vec::new(),
     });
     chat.messages.push(json!({"role": "user", "content": "turn 3 after compact"}));
     store.save(&mut chat).unwrap();

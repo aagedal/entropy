@@ -290,6 +290,10 @@
           "type": "string",
           "description": "Compaction headroom buffer (e.g. '12%', '16k', '32768')."
         },
+        "auto_compact_at": {
+          "type": "string",
+          "description": "Explicit auto-compaction trigger threshold (e.g. '65%', '24k', '32768'); overrides buffer when set."
+        },
         "max_tokens": {
           "type": "integer",
           "minimum": 0,
@@ -392,6 +396,16 @@
             "additionalProperties": { "type": "string" }
           },
           "minimal_context": { "type": "boolean" },
+          "compaction": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "buffer": { "type": "string" },
+              "auto_compact_at": { "type": "string" },
+              "max_tokens": { "type": "integer", "minimum": 0 },
+              "background": { "type": "boolean" }
+            }
+          },
           "toolset": {
             "type": "object",
             "additionalProperties": false,

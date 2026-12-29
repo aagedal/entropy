@@ -679,6 +679,9 @@ impl AppState {
     /// Returns a cached [`ContextBreakdown`] for `/status` Tab 1 so 12.5 Hz redraw ticks never
     /// repeat synchronous disk I/O or full transcript scans when nothing relevant changed.
     pub fn cached_context_breakdown(&self) -> ContextBreakdown {
+        let eff_comp = self
+            .config
+            .effective_compaction(self.connection.profile.as_deref());
         let key = super::StatusBreakdownKey {
             chat_id: self.chat.id.clone(),
             message_count: self.chat.messages.len(),
@@ -706,8 +709,9 @@ impl AppState {
             custom_tools_len: self.config.tools.len(),
             edit_mode: self.config.edit_mode,
             workspace_trusted: self.is_workspace_trusted(),
-            compaction_buffer: self.config.compaction.buffer.clone(),
-            compaction_max_tokens: self.config.compaction.max_tokens,
+            compaction_buffer: eff_comp.buffer,
+            compaction_auto_compact_at: eff_comp.auto_compact_at,
+            compaction_max_tokens: eff_comp.max_tokens,
             clear_before: self.chat.clear_before_index,
             auto_load_skills: self.config.auto_load_skills_enabled(),
         };
@@ -723,11 +727,14 @@ impl AppState {
 
     /// Computes an accurate, zero-LLM-call component breakdown of the active context window.
     pub fn compute_context_breakdown(&self) -> ContextBreakdown {
+        let eff_comp = self
+            .config
+            .effective_compaction(self.connection.profile.as_deref());
         let budget = ContextBudget::for_window_and_wire(
             self.connection.context_window,
             self.connection.wire,
         )
-        .with_compaction_config(&self.config.compaction);
+        .with_compaction_config(&eff_comp);
 
         let effective_ts = self.effective_toolset();
         let minimal =
@@ -835,9 +842,7 @@ impl AppState {
             prune_threshold: budget.prune_threshold(),
             prune_ratio: budget.prune_ratio,
             prune_target_ratio: budget.prune_target_ratio,
-            bg_compact_threshold: self
-                .config
-                .compaction
+            bg_compact_threshold: eff_comp
                 .background_enabled()
                 .then_some(budget.background_compact_threshold()),
             system_prompt_tokens,

@@ -167,6 +167,10 @@ pub struct ProfileConfig {
     /// Optional per-profile toolset preset and per-tool overrides (`[profiles.<name>.toolset]`).
     #[serde(default, skip_serializing_if = "crate::tools::ToolSetConfig::is_empty")]
     pub toolset: crate::tools::ToolSetConfig,
+    /// Optional per-profile compaction thresholds (`[profiles.<name>.compaction]`), allowing
+    /// tighter `auto_compact_at` / `buffer` / `max_tokens` limits on smaller local models.
+    #[serde(default, skip_serializing_if = "CompactionConfig::is_empty")]
+    pub compaction: CompactionConfig,
     /// Optional external CLI harness backend (`"acp"`, `"claude-code"`, `"codex"`).
     /// When set (or when `provider` names a built-in external harness preset), Entropy delegates
     /// turns to the external CLI subprocess instead of running its native HTTP LLM loop.
@@ -385,6 +389,10 @@ pub struct CompactionConfig {
     /// Reserved headroom buffer before automatic compaction (e.g. `"20%"`, `"15%"`, `"32k"`, `"16384"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub buffer: Option<String>,
+    /// Optional explicit auto-compaction trigger threshold (e.g. `"65%"`, `"24k"`, `"32768"`),
+    /// specifying when Stage 2 compaction fires directly instead of computing `window - buffer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_at: Option<String>,
     /// Optional explicit token ceiling for automatic compaction (e.g. `367000` on 1M cloud
     /// windows to prevent steep API cost cliffs; `0` disables provider soft ceilings).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -397,7 +405,10 @@ pub struct CompactionConfig {
 
 impl CompactionConfig {
     pub fn is_empty(&self) -> bool {
-        self.buffer.is_none() && self.max_tokens.is_none() && self.background.is_none()
+        self.buffer.is_none()
+            && self.auto_compact_at.is_none()
+            && self.max_tokens.is_none()
+            && self.background.is_none()
     }
 
     /// Returns `true` when background pre-compaction is enabled (defaults to `true`).
@@ -408,6 +419,9 @@ impl CompactionConfig {
     pub fn merge(&mut self, other: Self) {
         if let Some(buf) = other.buffer.filter(|s| !s.trim().is_empty()) {
             self.buffer = Some(buf);
+        }
+        if let Some(at) = other.auto_compact_at.filter(|s| !s.trim().is_empty()) {
+            self.auto_compact_at = Some(at);
         }
         if other.max_tokens.is_some() {
             self.max_tokens = other.max_tokens;
@@ -440,6 +454,7 @@ impl std::fmt::Debug for ProfileConfig {
             .field("header_keys", &self.headers.keys().collect::<Vec<_>>())
             .field("minimal_context", &self.minimal_context)
             .field("toolset", &self.toolset)
+            .field("compaction", &self.compaction)
             .field("harness", &self.harness)
             .field("command", &self.command)
             .field("args", &self.args)

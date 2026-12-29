@@ -135,6 +135,11 @@ pub struct Compaction {
     /// never drift or vanish in lossy summaries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_user_prompt: Option<String>,
+    /// Explicit user corrections and mid-session constraints extracted from compacted user turns
+    /// (e.g. "don't use regex", "keep X unchanged") so local models never revert user overrides
+    /// after compaction.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_constraints: Vec<String>,
 }
 
 /// Status of one item in a session's shared task checklist.
@@ -1466,8 +1471,20 @@ impl Chat {
             .as_ref()
             .filter(|c| self.clear_before_index.is_none() || c.before_index > clear_start)
             .and_then(|c| c.pinned_user_prompt.as_deref());
+        let prev_constraints: &[String] = self
+            .compaction
+            .as_ref()
+            .filter(|c| self.clear_before_index.is_none() || c.before_index > clear_start)
+            .map_or(&[], |c| c.user_constraints.as_slice());
         let pinned_user_prompt =
             extract_pinned_user_prompt(&self.messages, clear_start, clamped, prev_pinned);
+        let user_constraints = extract_user_constraints(
+            &self.messages,
+            clear_start,
+            clamped,
+            pinned_user_prompt.as_deref(),
+            prev_constraints,
+        );
         self.compaction = Some(Compaction {
             before_index: clamped,
             summary,
@@ -1476,6 +1493,7 @@ impl Chat {
             modified_files,
             tasks: self.tasks.clone(),
             pinned_user_prompt,
+            user_constraints,
         });
         // Preserve already-pruned call IDs still present in the retained tail so compaction never
         // un-prunes large tool outputs; reset cleanly when no pruned calls remain in the tail.
@@ -2396,6 +2414,118 @@ fn extract_pinned_user_prompt(
     })
 }
 
+const MAX_USER_CONSTRAINTS: usize = 8;
+const MAX_SINGLE_CONSTRAINT_CHARS: usize = 200;
+const MAX_TOTAL_CONSTRAINTS_CHARS: usize = 1_200;
+
+/// Returns `true` when a user turn contains explicit correction or constraint phrasing worth
+/// pinning verbatim across compactions so local models do not revert user overrides.
+fn looks_like_user_constraint(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "don't ",
+        "dont ",
+        "do not ",
+        "never ",
+        "avoid ",
+        "instead",
+        "actually,",
+        "actually ",
+        "no, ",
+        "nope,",
+        "stop ",
+        "must ",
+        "always ",
+        "only use ",
+        "keep ",
+        "without ",
+        "make sure ",
+        "please don't",
+        "not ",
+        "revert ",
+        "prefer ",
+    ];
+    MARKERS.iter().any(|m| lower.contains(m))
+}
+
+/// Extracts concise, deduplicated user corrections/constraints from compacted user turns
+/// (preserving prior constraints and skipping the already-pinned originating prompt).
+fn extract_user_constraints(
+    messages: &[Value],
+    clear_start: usize,
+    clamped: usize,
+    pinned_prompt: Option<&str>,
+    previous: &[String],
+) -> Vec<String> {
+    let end = clamped.min(messages.len());
+    let start = clear_start.min(end);
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut total_chars = 0usize;
+
+    let mut push_item = |raw: &str| {
+        if out.len() >= MAX_USER_CONSTRAINTS || total_chars >= MAX_TOTAL_CONSTRAINTS_CHARS {
+            return;
+        }
+        let cleaned = raw
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if cleaned.is_empty() {
+            return;
+        }
+        let clipped = crate::tools::clip(&cleaned, MAX_SINGLE_CONSTRAINT_CHARS);
+        let key = clipped.to_ascii_lowercase();
+        if seen.insert(key) {
+            total_chars += clipped.len();
+            out.push(clipped);
+        }
+    };
+
+    for prev in previous {
+        push_item(prev);
+    }
+
+    let pinned_norm = pinned_prompt.map(|s| s.trim().to_ascii_lowercase());
+    let mut saw_first_real_user = false;
+    for msg in &messages[start..end] {
+        if msg["role"].as_str() != Some("user") {
+            continue;
+        }
+        let text = match &msg["content"] {
+            Value::String(s) => s.trim().to_string(),
+            Value::Array(parts) => parts
+                .iter()
+                .filter(|p| {
+                    !p.get("entropy_meta").and_then(Value::as_bool).unwrap_or(false)
+                        && !p.get("superviser_meta").and_then(Value::as_bool).unwrap_or(false)
+                        && matches!(p.get("type").and_then(Value::as_str), Some("text" | "input_text"))
+                })
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        if text.is_empty() || is_synthetic_harness_user_message(&text) {
+            continue;
+        }
+        if !saw_first_real_user {
+            saw_first_real_user = true;
+            if pinned_norm.as_deref() == Some(text.to_ascii_lowercase().as_str()) {
+                continue;
+            }
+        }
+        if looks_like_user_constraint(&text) {
+            push_item(&text);
+        }
+    }
+    out
+}
+
 /// Extracts the human-readable title seed from a user message's `content` (string or multimodal array).
 pub fn user_message_title_source(content: &Value) -> Option<String> {
     match content {
@@ -2839,6 +2969,7 @@ mod tests {
             modified_files: Vec::new(),
             tasks: Vec::new(),
             pinned_user_prompt: None,
+            user_constraints: Vec::new(),
         });
         store.save(&mut c3).unwrap();
 
@@ -3629,5 +3760,25 @@ mod tests {
         chat.messages.push(json!({"role": "user", "content": "Fresh task"}));
         let sys4 = chat.sync_system_prompt_for_turn(plan_prompt);
         assert_eq!(sys4, plan_prompt);
+    }
+
+    #[test]
+    fn compaction_preserves_user_constraints_in_wire_summary() {
+        let mut chat = Chat::new("proj");
+        chat.messages.push(json!({"role": "user", "content": "Build a parser for log lines"}));
+        chat.messages.push(json!({"role": "assistant", "content": "Using regex..."}));
+        chat.messages.push(json!({"role": "user", "content": "No, don't use regex; keep it zero-alloc instead."}));
+        chat.messages.push(json!({"role": "assistant", "content": "Switched to manual scanner."}));
+        chat.messages.push(json!({"role": "user", "content": "Now add unit tests"}));
+
+        chat.set_compaction_with_files(4, "Built zero-alloc log scanner.".into(), vec![], vec![]);
+        let comp = chat.compaction.as_ref().unwrap();
+        assert_eq!(comp.user_constraints.len(), 1);
+        assert!(comp.user_constraints[0].contains("don't use regex"));
+
+        let wire = crate::context::active_messages(&chat);
+        let summary_text = wire[0]["content"].as_str().unwrap();
+        assert!(summary_text.contains("<user_constraints>"), "{summary_text}");
+        assert!(summary_text.contains("don't use regex"), "{summary_text}");
     }
 }
