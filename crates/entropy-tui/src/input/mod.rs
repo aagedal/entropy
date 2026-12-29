@@ -606,7 +606,7 @@ pub(crate) fn handle_key_event(
                 spawn_worktrees_refresh(state, tx);
                 return LoopEffect::None;
             }
-            KeyCode::Char('r') => {
+            KeyCode::Char('r') if !(state.vim_composer_enabled && state.composer_vim_normal) => {
                 if state.composer.history.is_empty() {
                     state.set_toast("No prompt history yet.");
                 } else {
@@ -796,7 +796,32 @@ pub(crate) fn handle_key_event(
                 // Fall through to normal Enter submission below.
             }
             KeyCode::Esc => {
-                // Fall through to normal Esc (double-Esc rewind when idle).
+                if pending_d {
+                    state.last_esc_at = None;
+                    return LoopEffect::None;
+                }
+                // In Vim Normal mode, never wipe out the composer draft on `Esc`; allow
+                // cancelling busy turns / queued prompts or double-Esc rewind when idle.
+                if state.busy
+                    || has_slash_suggestions
+                    || has_at_suggestions
+                    || state.queued_prompt.is_some()
+                    || state
+                        .transcript_selection
+                        .is_some_and(|sel| !sel.is_empty())
+                {
+                    // Fall through to normal Esc cancellation below.
+                } else {
+                    if let Some(prev) = state.last_esc_at
+                        && prev.elapsed() <= std::time::Duration::from_millis(800)
+                    {
+                        state.last_esc_at = None;
+                        state.open_rewind_overlay();
+                    } else {
+                        state.last_esc_at = Some(std::time::Instant::now());
+                    }
+                    return LoopEffect::None;
+                }
             }
             _ => return LoopEffect::None,
         }
@@ -1023,6 +1048,7 @@ pub(crate) fn handle_key_event(
                         state.config.sandbox_writable_paths.clone(),
                         entropy::collect_config_secret_env_vars(&state.config),
                         state.config.permissions.path_boundary_rules(),
+                        state.ssh_target.clone(),
                         cmd,
                         tx,
                     );
@@ -1046,7 +1072,10 @@ pub(crate) fn handle_key_event(
         }
         KeyCode::Left => state.composer.move_left(),
         KeyCode::Right => {
-            if !state.composer.accept_history_ghost() {
+            let single_row = state
+                .composer
+                .with_wrapped_layout(state.composer_width.get().max(1), |rows, _| rows.len() == 1);
+            if !(single_row && state.composer.accept_history_ghost()) {
                 state.composer.move_right();
             } else {
                 state.on_composer_edited();
@@ -1054,7 +1083,10 @@ pub(crate) fn handle_key_event(
         }
         KeyCode::Home => state.composer.move_home(),
         KeyCode::End => {
-            if !state.composer.accept_history_ghost() {
+            let single_row = state
+                .composer
+                .with_wrapped_layout(state.composer_width.get().max(1), |rows, _| rows.len() == 1);
+            if !(single_row && state.composer.accept_history_ghost()) {
                 state.composer.move_end();
             } else {
                 state.on_composer_edited();

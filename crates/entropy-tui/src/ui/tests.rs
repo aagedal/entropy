@@ -4532,7 +4532,7 @@ fn header_and_slash_popup_sanitize_escapes_and_md_link_is_linear_on_whitespace()
             width: area.width,
             height: 4,
         };
-        draw_slash_popup(f, area, composer_area, &items, 0);
+        draw_slash_popup(f, area, composer_area, &items, 0, false);
     })
     .unwrap();
     for cell in term.backend().buffer().content() {

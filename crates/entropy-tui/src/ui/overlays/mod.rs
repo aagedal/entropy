@@ -1362,7 +1362,9 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 help_row("/plan · /build", "Toggle read-only Plan mode vs Build mode"),
                 help_row("/minimal [on|off]", "Minimal context (bash-only) mode with auto-approvals (security warning)"),
                 help_row("/goal <objective|clear>", "Autonomous Goal mode: work & verify until complete"),
-                help_row("/status", "Open tabbed status & settings panel (with quick-edit hotkeys)"),
+                help_row("/persistent [on|off]", "Verify edited turns with build/test checks before stopping"),
+                help_row("/automations [run <name>]", "List or trigger configured [[automations]] routines"),
+                help_row("/status · /doctor", "Tabbed status/settings panel · project setup audit"),
                 help_row("/stats [csv|json|cost]", "Per-model token usage, API/local costs, and CSV/JSON export"),
                 help_row("/sandbox [mode]", "OS shell sandbox: workspace | workspace-net | off"),
                 help_row("/approvals <mode>", "Approval policy: commands | everything | never"),
@@ -1374,15 +1376,14 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 help_row("/sessions", "Browse & filter hierarchical session tree"),
                 help_row("/threads", "Overview of open & archived threads (Opt+T / Alt+T)"),
                 help_row("/search [query]", "Full-text search across saved project sessions"),
-                help_row("/continue", "Resume an interrupted turn (replays safe read-only calls)"),
+                help_row("/continue · /handoff", "Resume interrupted turn · distill into fresh linked chat"),
                 help_row("/tasks [clear]", "Show or clear the active session task checklist"),
-                help_row("/memory · /learn [focus]", "Manage or distill .entropy/MEMORY.md"),
-                help_row("/new · /fork", "Start a fresh session or branch current chat"),
+                help_row("/memory [add|review|edit]", "Manage or review .entropy/MEMORY.md · /learn [focus]"),
+                help_row("/new · /clear · /fork", "Fresh session · reset context in-thread · branch chat"),
                 help_row("/undo · /redo · /rewind", "Revert/re-apply turn edits · rewind/fork any turn"),
                 help_row("/context · /compact", "Inspect token budget · compact earlier turns (queues if busy)"),
                 help_row("/export [md|json] [path]", "Export full session transcript to Markdown or JSON"),
-                help_row("/agents", "Inspect, navigate, or cancel sub-agents (x one · X all)"),
-                help_row("/commands · /bash", "Inspect ongoing & recent bash commands and live output (Ctrl+B / F6)"),
+                help_row("/agents · /commands", "Inspect sub-agents · inspect ongoing/recent bash (Ctrl+B / F6)"),
                 Line::default(),
                 Line::from(Span::styled("Git, Tools & Utilities", Style::default().fg(c_accent()).add_modifier(Modifier::BOLD))),
                 help_row("/diff [args] · /git", "Colored working-tree diff · status & open PR"),
@@ -1391,12 +1392,15 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 help_row("/push · /pr [--draft]", "Push branch · open/view GitHub PR"),
                 help_row("/check [cmd|off]", "Run post-edit checker (e.g. cargo check or lsp)"),
                 help_row("/web-search [on|off]", "Enable, disable, or inspect opt-in web search"),
-                help_row("/copy [bash|out|last|#]", "Pick & copy bash commands, outputs, code, or last reply"),
+                help_row("/copy · /select · /vim", "Copy picker · Vim transcript copy (Q quote) · Vim composer"),
+                help_row("/sidebar [show|hide|files]", "Toggle sub-agents, commands, or changed-files sidebar (F7)"),
+                help_row("/fold · /stash · /width", "Fold turns · stash composer draft · max column width"),
                 help_row("/attach · /detach", "Attach image to next message (or Ctrl+V) · clear"),
                 help_row("/think [level]", "Set reasoning budget: auto | off | low | medium | high"),
                 help_row("/tools · /thinking", "Manage or inspect tools (read-only on external harnesses) · reasoning"),
                 help_row("/mcp [auth] · /skills", "Manage/toggle/add/OAuth MCP servers · browse SKILL.md"),
                 help_row("/import [skills] [src]", "Migrate MCP servers or skills (--apply / --adapt)"),
+                help_row("/cd [path] · /update", "Switch workspace directory · check/install Entropy updates"),
                 help_row("/entropy [full|loop|stop]", "Replay 3D animation, `full` hi-res loop, or toggle `loop`"),
                 help_row("/keys · /quit", "Open keyboard shortcuts viewer · exit Entropy"),
             ];
@@ -1404,7 +1408,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 .title(Span::styled(" Slash Commands ", Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)))
                 .title_bottom(Span::styled(" ↑↓ scroll · ? keyboard shortcuts · Esc close ", Style::default().fg(c_muted())))
                 .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
+                .border_type(super::border_type(state))
                 .border_style(Style::default().fg(c_border_focus()))
                 .style(surface_style());
             render_scrollable_modal_lines(frame, popup, state, block, lines);

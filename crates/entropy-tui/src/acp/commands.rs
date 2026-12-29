@@ -550,7 +550,9 @@ pub(super) async fn try_handle_acp_slash_command(
             });
             let mut chat_clone = sess.chat.clone();
             let endpoint = sess.connection.endpoint();
-            let compaction_cfg = sess.config.compaction.clone();
+            let compaction_cfg = sess
+                .config
+                .effective_compaction(sess.connection.profile.as_deref());
             let store = cfg.store.clone();
             let focus = (!rest.is_empty()).then(|| rest.to_string());
             let sid = session_id.to_string();
@@ -973,11 +975,14 @@ pub(super) async fn try_handle_acp_slash_command(
 }
 
 fn format_acp_context_breakdown(sess: &AcpSession) -> String {
+    let eff_comp = sess
+        .config
+        .effective_compaction(sess.connection.profile.as_deref());
     let budget = ContextBudget::for_window_and_wire(
         sess.connection.context_window,
         sess.connection.wire,
     )
-    .with_compaction_config(&sess.config.compaction);
+    .with_compaction_config(&eff_comp);
     let mut active = context::active_messages(&sess.chat);
     context::reapply_existing_pruning_stubs(&mut active, &budget, &sess.chat.prune_state);
     let eff_toolset = super::acp_effective_toolset(

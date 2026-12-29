@@ -1134,7 +1134,7 @@ async fn resolve_http_connection_spec(spec: ConnectionSpec) -> Connection {
         .filter(|s| !s.trim().is_empty())
         .or_else(read_superviser_local_key)
         .unwrap_or_default();
-    let unsloth_key = spec
+    let unsloth_fallback_key = spec
         .api_key
         .clone()
         .filter(|s| !s.trim().is_empty())
@@ -1142,22 +1142,27 @@ async fn resolve_http_connection_spec(spec: ConnectionSpec) -> Connection {
         .unwrap_or_default();
     let generic_key = spec.api_key.unwrap_or_default();
 
-    let candidates: Vec<(&'static str, &'static str, String, &'static str)> = vec![
+    let mut candidates: Vec<(&'static str, &'static str, String, &'static str)> = vec![
         ("superviser", "http://127.0.0.1:8787/v1", superviser_key.clone(), "Agent Superviser"),
         ("llama-server", "http://127.0.0.1:8080/v1", generic_key.clone(), "llama-server"),
         ("lmstudio", "http://127.0.0.1:1234/v1", generic_key.clone(), "LM Studio"),
         ("ollama", "http://127.0.0.1:11434/v1", generic_key.clone(), "Ollama"),
-        ("omlx", "http://127.0.0.1:8000/v1", generic_key, "oMLX"),
-        ("unsloth", "http://127.0.0.1:8888/v1", unsloth_key, "Unsloth Studio"),
+        ("omlx", "http://127.0.0.1:8000/v1", generic_key.clone(), "oMLX"),
+        // Probe :8888 unauthenticated first so we never send UNSLOTH_API_KEY to unrelated
+        // local services (e.g. Jupyter Notebook) on port 8888.
+        ("unsloth", "http://127.0.0.1:8888/v1", generic_key, "Unsloth Studio"),
     ];
 
     let total = candidates.len();
     let probe_headers = spec.request_overrides.headers.clone();
-    let mut probes: tokio::task::JoinSet<(usize, anyhow::Result<Vec<ModelInfo>>)> =
+    let mut probes: tokio::task::JoinSet<(usize, anyhow::Result<Vec<ModelInfo>>, Option<String>)> =
         tokio::task::JoinSet::new();
-    for (idx, (_, base, key, _)) in candidates.iter().enumerate() {
+    for (idx, (prov_id, base, key, _)) in candidates.iter().enumerate() {
+        let prov_id = *prov_id;
         let base = (*base).to_string();
         let key = key.clone();
+        let fallback_key = (prov_id == "unsloth" && key.is_empty() && !unsloth_fallback_key.is_empty())
+            .then(|| unsloth_fallback_key.clone());
         let headers = probe_headers.clone();
         probes.spawn(async move {
             let res = models::fetch_models_for_wire_with_headers_and_timeout(
@@ -1168,16 +1173,33 @@ async fn resolve_http_connection_spec(spec: ConnectionSpec) -> Connection {
                 probe_timeout,
             )
             .await;
-            (idx, res)
+            if let Err(ref err) = res
+                && let Some(ref auth_key) = fallback_key
+                && format!("{err:#}").contains("401")
+            {
+                let retry = models::fetch_models_for_wire_with_headers_and_timeout(
+                    &base,
+                    auth_key,
+                    Some(WireProtocol::OpenAiCompletions),
+                    &headers,
+                    probe_timeout,
+                )
+                .await;
+                return (idx, retry, Some(auth_key.clone()));
+            }
+            (idx, res, None)
         });
     }
 
     let mut settled: Vec<Option<anyhow::Result<Vec<ModelInfo>>>> = (0..total).map(|_| None).collect();
 
     while let Some(joined) = probes.join_next().await {
-        let Ok((idx, res)) = joined else {
+        let Ok((idx, res, used_key)) = joined else {
             continue;
         };
+        if let Some(auth_key) = used_key {
+            candidates[idx].2 = auth_key;
+        }
         settled[idx] = Some(res);
 
         // Check if the highest-priority prefix has a winner with at least one model!
@@ -1616,20 +1638,39 @@ fn read_unsloth_env_key() -> Option<String> {
     if let Some(val) = std::env::var("UNSLOTH_API_KEY")
         .ok()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
     {
         return Some(val);
     }
-    // Opportunistically read a local Unsloth Studio session key file when present.
+    // Opportunistically read a local Unsloth Studio session key file when present,
+    // refusing symlinks and bounding file size.
     let base = directories::BaseDirs::new()?;
     for candidate in [
         base.home_dir().join(".unsloth").join("api_key"),
         base.config_dir().join("unsloth").join("api_key"),
     ] {
-        if let Ok(raw) = std::fs::read_to_string(&candidate) {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+        let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if !meta.file_type().is_file() || meta.len() > 4096 {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(&candidate) else {
+            continue;
+        };
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let val = trimmed
+                .strip_prefix("UNSLOTH_API_KEY=")
+                .unwrap_or(trimmed)
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'');
+            if !val.is_empty() && !val.chars().any(char::is_control) {
+                return Some(val.to_string());
             }
         }
     }

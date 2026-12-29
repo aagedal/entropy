@@ -489,7 +489,7 @@ struct Cli {
     list_automations: bool,
 
     /// Run a named `[[automations]]` routine headlessly and exit.
-    #[arg(long = "automation", value_name = "NAME")]
+    #[arg(long = "automation", value_name = "NAME", conflicts_with_all = ["prompt", "rpc", "acp"])]
     automation: Option<String>,
 
     /// Run the cross-process shared local MCP broker daemon (`0600` Unix socket) and exit on signal.
@@ -806,24 +806,50 @@ async fn main() -> anyhow::Result<()> {
             cli.trust_workspace,
         );
         if loaded.config.automations.is_empty() {
-            println!("No [[automations]] configured.");
+            if cli.output == OutputFormat::Text {
+                println!("No [[automations]] configured.");
+            }
         } else {
             let now_secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
             for a in &loaded.config.automations {
-                let sched_info = match a.validate() {
-                    Ok(spec) => match spec.next_run_after(now_secs) {
-                        Some(next) => format!("ok (next in {}m)", next.saturating_sub(now_secs) / 60),
-                        None => "ok".into(),
-                    },
-                    Err(e) => format!("invalid: {e}"),
+                let (valid, next_epoch, err_msg) = match a.validate() {
+                    Ok(spec) => (true, spec.next_run_after(now_secs), None),
+                    Err(e) => (false, None, Some(e)),
                 };
-                println!(
-                    "{}\tenabled={}\tschedule={}\tstatus={}",
-                    a.name, a.enabled, a.schedule, sched_info
-                );
+                if cli.output == OutputFormat::Jsonl {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "name": a.name,
+                            "enabled": a.enabled,
+                            "schedule": a.schedule,
+                            "valid": valid,
+                            "next_run_epoch": next_epoch,
+                            "error": err_msg,
+                        })
+                    );
+                } else {
+                    let sched_info = match (valid, next_epoch, err_msg) {
+                        (true, Some(next), _) => {
+                            let delta = next.saturating_sub(now_secs);
+                            if delta < 60 {
+                                "ok (next in <1m)".into()
+                            } else {
+                                format!("ok (next in {}m)", delta / 60)
+                            }
+                        }
+                        (true, None, _) => "ok".into(),
+                        (false, _, Some(e)) => format!("invalid: {e}"),
+                        (false, _, None) => "invalid".into(),
+                    };
+                    println!(
+                        "{}\tenabled={}\tschedule={}\tstatus={}",
+                        a.name, a.enabled, a.schedule, sched_info
+                    );
+                }
             }
         }
         return Ok(());
@@ -858,24 +884,30 @@ async fn main() -> anyhow::Result<()> {
             cli.max_steps = Some(auto.max_steps.unwrap_or(40));
         }
         if cli.approvals.is_none()
-            && let Some(app) = auto.approvals.as_deref()
+            && let Some(app) = auto.approvals.as_deref().map(str::trim).filter(|s| !s.is_empty())
         {
-            cli.approvals = match app.trim().to_ascii_lowercase().as_str() {
-                "commands" => Some(ApprovalArg::Commands),
-                "everything" => Some(ApprovalArg::Everything),
-                "never" => Some(ApprovalArg::Never),
-                _ => None,
-            };
+            cli.approvals = Some(match app.to_ascii_lowercase().as_str() {
+                "commands" => ApprovalArg::Commands,
+                "everything" => ApprovalArg::Everything,
+                "never" => ApprovalArg::Never,
+                other => anyhow::bail!(
+                    "Automation `{}` has invalid approvals policy `{other}`.",
+                    auto.name
+                ),
+            });
         }
         if cli.sandbox.is_none()
-            && let Some(sb) = auto.sandbox.as_deref()
+            && let Some(sb) = auto.sandbox.as_deref().map(str::trim).filter(|s| !s.is_empty())
         {
-            cli.sandbox = match sb.trim().to_ascii_lowercase().as_str() {
-                "off" => Some(SandboxArg::Off),
-                "workspace" => Some(SandboxArg::Workspace),
-                "workspace-net" => Some(SandboxArg::WorkspaceNet),
-                _ => None,
-            };
+            cli.sandbox = Some(match sb.to_ascii_lowercase().as_str() {
+                "off" => SandboxArg::Off,
+                "workspace" => SandboxArg::Workspace,
+                "workspace-net" => SandboxArg::WorkspaceNet,
+                other => anyhow::bail!(
+                    "Automation `{}` has invalid sandbox mode `{other}`.",
+                    auto.name
+                ),
+            });
         }
     }
 
@@ -1258,6 +1290,14 @@ async fn main() -> anyhow::Result<()> {
         Some(raw) => Some(entropy::SshTarget::parse(raw).map_err(|e| anyhow::anyhow!(e))?),
         None => None,
     };
+    let parsed_approvals_reviewer = match cli.approvals_reviewer.as_deref() {
+        Some(raw_rev) => Some(entropy::ApprovalsReviewer::parse(raw_rev).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Invalid --approvals-reviewer `{raw_rev}` (expected `user` or `guardian`)."
+            )
+        })?),
+        None => None,
+    };
 
     let cli_overrides = CliConfigOverrides {
         profile: cli.profile.clone(),
@@ -1274,6 +1314,7 @@ async fn main() -> anyhow::Result<()> {
         verbosity: cli.verbosity.map(Into::into),
         stream_idle_timeout_secs: cli.stream_idle_timeout,
         approvals: cli.approvals.map(Into::into),
+        approvals_reviewer: parsed_approvals_reviewer,
         sandbox: cli.sandbox.map(Into::into),
         check: cli.check.clone(),
         web_fetch: cli.web_fetch,
@@ -1310,14 +1351,6 @@ async fn main() -> anyhow::Result<()> {
         .map(Into::into)
         .or_else(|| config.approval_policy())
         .unwrap_or(ApprovalPolicy::Commands);
-    if let Some(raw_rev) = cli.approvals_reviewer.as_deref() {
-        let parsed = entropy::ApprovalsReviewer::parse(raw_rev).ok_or_else(|| {
-            anyhow::anyhow!(
-                "Invalid --approvals-reviewer `{raw_rev}` (expected `user` or `guardian`)."
-            )
-        })?;
-        config.approvals_reviewer = Some(parsed);
-    }
     let approvals: ApprovalPolicy = if minimal_active
         && cli.approvals.is_none()
         && (cli.minimal || cli_toolset.is_some_and(|t| t.is_bash_only()) || !untrusted_pending)
@@ -1499,6 +1532,11 @@ async fn main() -> anyhow::Result<()> {
     };
 
     if cli.acp {
+        if cli_overrides.ssh_target.is_some() {
+            anyhow::bail!(
+                "`--ssh` is not supported with `--acp` (ACP delegates file and terminal access to the editor host)."
+            );
+        }
         warn_untrusted_non_interactive(&loaded.trust);
         let connection = resolve_connection_spec(spec).await;
         if connection.is_external_harness() {
@@ -1545,6 +1583,8 @@ async fn main() -> anyhow::Result<()> {
             max_steps,
             include_deltas: true,
             workspace_trusted,
+            persistent: cli_overrides.persistent,
+            ssh_target: cli_overrides.ssh_target.clone(),
         })
         .await;
     }
@@ -1573,6 +1613,8 @@ async fn main() -> anyhow::Result<()> {
             cli.output,
             max_steps,
             workspace_trusted,
+            cli_overrides.persistent,
+            cli_overrides.ssh_target.clone(),
         )
         .await;
         if let Some(wt) = worktree_info
@@ -1760,7 +1802,7 @@ pub(crate) fn build_turn_config_with_host(
     let (shell_runner, shell_label): (Arc<dyn CommandRunner>, String) = if let Some(host_runner) =
         host.runner
     {
-        if sandbox.is_enabled() && !host_runner.is_sandboxed() {
+        if !has_external_runner && sandbox.is_enabled() && !host_runner.is_sandboxed() {
             let sb = Arc::new(
                 SandboxedShellRunner::new(workspace_root, sandbox)
                     .with_extra_writable_paths(extra_sandbox_paths.clone())
@@ -1972,7 +2014,7 @@ pub(crate) fn build_turn_config_with_host(
             max_steps: config.subagent.max_steps,
             max_tokens: config.subagent.max_tokens,
             max_duration_secs: config.subagent.max_duration_secs,
-            lsp: effective_lsp,
+            lsp: effective_lsp.clone(),
             capabilities: entropy::SubagentCapabilities {
                 runner: runner.filter(|_| effective_toolset.bash),
                 sandbox,
@@ -2038,9 +2080,13 @@ pub(crate) fn build_turn_config_with_host(
     if effective_toolset.batch {
         let mut batch_ws = Workspace::new(&folders, None, false)?
             .with_path_rules(config.permissions.path_boundary_rules())
+            .with_edit_mode(config.edit_mode.unwrap_or_default())
             .with_image_max_dimension(config.effective_image_max_dimension());
         if let Some(host_fs) = batch_host_fs {
             batch_ws = batch_ws.with_host_fs(host_fs);
+        }
+        if let Some(lsp_mgr) = &effective_lsp {
+            batch_ws = batch_ws.with_lsp(lsp_mgr.clone());
         }
         if !discovered_skills.is_empty() {
             batch_ws = batch_ws
@@ -3740,6 +3786,7 @@ pub(crate) fn spawn_quick_shell(
     sandbox_writable_paths: Vec<String>,
     stripped_env: Vec<String>,
     path_rules: entropy::PathBoundaryRules,
+    ssh_target: Option<entropy::SshTarget>,
     command: String,
     tx: &mpsc::UnboundedSender<TuiEvent>,
 ) {
@@ -3747,7 +3794,11 @@ pub(crate) fn spawn_quick_shell(
     let tx = tx.clone();
     tokio::spawn(async move {
         let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-        let result = if sandbox.is_enabled() {
+        let result = if let Some(target) = ssh_target {
+            entropy::SshCommandRunner::new(target)
+                .run(&command, Duration::from_secs(60), cancel_rx)
+                .await
+        } else if sandbox.is_enabled() {
             let extra: Vec<PathBuf> = sandbox_writable_paths
                 .iter()
                 .filter_map(|raw| entropy::expand_sandbox_path(raw, &root))
@@ -3795,8 +3846,15 @@ pub(crate) fn spawn_git_probe(
     let root = workspace_root.to_path_buf();
     let tx = tx.clone();
     tokio::task::spawn_blocking(move || {
-        let summary = git::probe_summary(&root);
-        let _ = tx.send(TuiEvent::GitUpdated { seq, summary });
+        let (summary, changed_files) = match git::probe_summary_with_files(&root) {
+            Some((s, files)) => (Some(s), files),
+            None => (None, Vec::new()),
+        };
+        let _ = tx.send(TuiEvent::GitUpdated {
+            seq,
+            summary,
+            changed_files,
+        });
     });
 }
 
@@ -4413,10 +4471,10 @@ fn launch_background_turn_task(
     tx: &mpsc::UnboundedSender<TuiEvent>,
     save_before_run: bool,
 ) -> bool {
-    let Some((bg_conn, bg_chat)) = state
+    let Some((bg_conn, bg_chat, bg_persistent_mode)) = state
         .background_threads
         .get(chat_id)
-        .map(|bg| (bg.connection.clone(), bg.chat.clone()))
+        .map(|bg| (bg.connection.clone(), bg.chat.clone(), bg.persistent_mode))
     else {
         state.sessions.end_turn(chat_id);
         return false;
@@ -4479,15 +4537,28 @@ fn launch_background_turn_task(
     }
 
     let workspace_trusted = state.is_workspace_trusted();
-    let runner = state
-        .persistent_shell
-        .then(|| state.persistent_shell_runner_for_chat(chat_id));
+    let (ssh_runner, ssh_fs) = match state.ssh_target.clone() {
+        Some(target) => (
+            Some(Arc::new(entropy::SshCommandRunner::new(target.clone()))
+                as Arc<dyn entropy::CommandRunner>),
+            Some(Arc::new(entropy::SshHostFileSystem::new(
+                target,
+                state.workspace_root.clone(),
+            )) as Arc<dyn entropy::HostFileSystem>),
+        ),
+        None => (None, None),
+    };
+    let runner = ssh_runner.clone().or_else(|| {
+        state
+            .persistent_shell
+            .then(|| state.persistent_shell_runner_for_chat(chat_id))
+    });
     let (bg_toolset, bg_minimal_context, bg_approvals) =
         state.resolved_turn_policy_for_connection(&bg_conn);
     let host = TurnHostOverrides {
-        host_fs: None,
+        host_fs: ssh_fs,
         runner,
-        external_runner: false,
+        external_runner: ssh_runner.is_some(),
         workspace_trusted,
         goal: bg_chat.goal.clone(),
         pending_mcp: state.mcp_pending.clone(),
@@ -4526,7 +4597,7 @@ fn launch_background_turn_task(
     };
     cfg.max_steps = state.max_steps;
     cfg.ask_user = bg_toolset.ask_user && !bg_minimal_context;
-    cfg.persistent = state.persistent_mode;
+    cfg.persistent = bg_persistent_mode;
 
     let turn_id = state.next_unique_turn_id();
     if let Some(bg) = state.background_threads.get_mut(chat_id) {

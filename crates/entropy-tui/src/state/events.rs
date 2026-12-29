@@ -673,9 +673,14 @@ impl AppState {
                     self.skills = skills;
                 }
             }
-            TuiEvent::GitUpdated { seq, summary } => {
+            TuiEvent::GitUpdated {
+                seq,
+                summary,
+                changed_files,
+            } => {
                 if seq == self.workspace_seq {
                     self.git = summary;
+                    self.git_changed_files = changed_files;
                 }
             }
             TuiEvent::CommitDraftReady {

@@ -41,6 +41,7 @@ pub struct StatusBreakdownKey {
     pub compaction_buffer: Option<String>,
     pub compaction_auto_compact_at: Option<String>,
     pub compaction_max_tokens: Option<u64>,
+    pub compaction_background: bool,
     pub clear_before: Option<usize>,
     pub auto_load_skills: bool,
 }

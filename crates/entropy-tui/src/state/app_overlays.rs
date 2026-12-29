@@ -252,6 +252,8 @@ impl AppState {
             }
             self.chat.messages.truncate(msg_idx);
             self.chat.prune_state = Default::default();
+            self.chat.frozen_system_prompt = None;
+            self.chat.last_system_prompt = None;
             let had_external_session = self.chat.external_session.take().is_some();
             if had_external_session || self.connection.is_external_harness() {
                 let cid = self.chat.id.clone();

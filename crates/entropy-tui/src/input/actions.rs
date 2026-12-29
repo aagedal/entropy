@@ -701,10 +701,14 @@ pub(crate) fn dispatch_action(
             let ws_seq = state.workspace_seq;
             let tx = tx.clone();
             tokio::spawn(async move {
-                let summary = git::status_summary(&root).await;
+                let (summary, changed_files) = match git::status_summary_with_files(&root).await {
+                    Some((s, files)) => (Some(s), files),
+                    None => (None, Vec::new()),
+                };
                 let _ = tx.send(TuiEvent::GitUpdated {
                     seq: ws_seq,
                     summary: summary.clone(),
+                    changed_files,
                 });
                 let Some(st) = summary else {
                     let _ = tx.send(TuiEvent::GitActionFinished {
@@ -794,9 +798,15 @@ pub(crate) fn dispatch_action(
                     }
                     Some(msg) => match git::commit(&root, &msg, effective_stage_all).await {
                         Ok(res) => {
+                            let (summary, changed_files) =
+                                match git::status_summary_with_files(&root).await {
+                                    Some((s, files)) => (Some(s), files),
+                                    None => (None, Vec::new()),
+                                };
                             let _ = tx.send(TuiEvent::GitUpdated {
                                 seq: ws_seq,
-                                summary: git::status_summary(&root).await,
+                                summary,
+                                changed_files,
                             });
                             let _ = tx.send(TuiEvent::GitActionFinished {
                                 seq: ws_seq,
@@ -822,9 +832,15 @@ pub(crate) fn dispatch_action(
             tokio::spawn(async move {
                 match git::push(&root).await {
                     Ok(res) => {
+                        let (summary, changed_files) =
+                            match git::status_summary_with_files(&root).await {
+                                Some((s, files)) => (Some(s), files),
+                                None => (None, Vec::new()),
+                            };
                         let _ = tx.send(TuiEvent::GitUpdated {
                             seq: ws_seq,
-                            summary: git::status_summary(&root).await,
+                            summary,
+                            changed_files,
                         });
                         let upstream_note = if res.set_upstream {
                             format!(" (set upstream to {}/{})", res.remote, res.branch)
@@ -881,9 +897,15 @@ pub(crate) fn dispatch_action(
                 let final_title = title.unwrap_or(pr_draft.title);
                 match git::create_pr(&root, &final_title, &pr_draft.body, draft).await {
                     Ok(pr) => {
+                        let (summary, changed_files) =
+                            match git::status_summary_with_files(&root).await {
+                                Some((s, files)) => (Some(s), files),
+                                None => (None, Vec::new()),
+                            };
                         let _ = tx.send(TuiEvent::GitUpdated {
                             seq: ws_seq,
-                            summary: git::status_summary(&root).await,
+                            summary,
+                            changed_files,
                         });
                         let _ = tx.send(TuiEvent::GitActionFinished {
                             seq: ws_seq,

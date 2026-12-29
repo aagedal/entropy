@@ -5835,3 +5835,116 @@ fn multithread_startup_broadcast_minimal_auto_allow_external_followup_and_endpoi
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+#[test]
+fn vim_composer_esc_ctrl_r_thread_isolation_and_porcelain_files() {
+    let mut state = test_state();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    state.vim_composer_enabled = true;
+    state.composer_vim_normal = false;
+    state.composer.history.push("previous command".into());
+    state.composer.history_prev();
+    assert!(state.composer.history_idx.is_some());
+    state.composer.insert_quote("quoted line");
+    assert!(state.composer.history_idx.is_none());
+
+    state.composer.clear();
+    state.composer.insert_str("hello world");
+    // Enter Normal mode via Esc, delete one char (`x`), undo (`u`), then redo (`Ctrl+R`).
+    crate::input::handle_key_event(
+        &mut state,
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        ),
+        &tx,
+    );
+    assert!(state.composer_vim_normal);
+    assert_eq!(state.composer.text, "hello world");
+    // A second Esc in Normal mode must NOT clear the composer draft.
+    state.composer_vim_pending_d = true;
+    crate::input::handle_key_event(
+        &mut state,
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        ),
+        &tx,
+    );
+    assert!(!state.composer_vim_pending_d);
+    assert_eq!(state.composer.text, "hello world");
+    // Delete line (`dd`), undo (`u`), redo (`Ctrl+R`) must reach redo instead of HistorySearch.
+    crate::input::handle_key_event(
+        &mut state,
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('d'),
+            crossterm::event::KeyModifiers::NONE,
+        ),
+        &tx,
+    );
+    crate::input::handle_key_event(
+        &mut state,
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('d'),
+            crossterm::event::KeyModifiers::NONE,
+        ),
+        &tx,
+    );
+    assert!(state.composer.text.is_empty());
+    crate::input::handle_key_event(
+        &mut state,
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('u'),
+            crossterm::event::KeyModifiers::NONE,
+        ),
+        &tx,
+    );
+    assert_eq!(state.composer.text, "hello world");
+    crate::input::handle_key_event(
+        &mut state,
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('r'),
+            crossterm::event::KeyModifiers::CONTROL,
+        ),
+        &tx,
+    );
+    assert!(
+        state.overlay.is_none(),
+        "Ctrl+R in Vim Normal mode must redo instead of opening HistorySearch"
+    );
+    assert!(state.composer.text.is_empty());
+
+    // Thread parking isolates `persistent_mode` and resets Vim Normal state.
+    state.persistent_mode = true;
+    state.composer_vim_normal = true;
+    state.composer_vim_pending_d = true;
+    state.park_active_thread();
+    assert!(!state.persistent_mode);
+    assert!(!state.composer_vim_normal);
+    assert!(!state.composer_vim_pending_d);
+
+    // `CliConfigOverrides` persists `approvals_reviewer`.
+    let mut cfg_rev = EntropyConfig::default();
+    let ov = CliConfigOverrides {
+        approvals_reviewer: Some(entropy::ApprovalsReviewer::Guardian),
+        ..Default::default()
+    };
+    ov.apply(&mut cfg_rev);
+    assert_eq!(
+        cfg_rev.approvals_reviewer,
+        Some(entropy::ApprovalsReviewer::Guardian)
+    );
+
+    // Accessible mode suppresses welcome animation.
+    state.accessible_mode = true;
+    assert!(!state.can_animate_welcome_card());
+
+    // `parse_porcelain_v2_with_files` extracts short changed-file entries.
+    let raw_porcelain = "# branch.head main\n# branch.oid 1234567\n1 .M N... 100644 100644 100644 abc def src/lib.rs\n? untracked.txt\n";
+    let (summary, files) = entropy::git::parse_porcelain_v2_with_files(raw_porcelain).unwrap();
+    assert_eq!(summary.branch, "main");
+    assert_eq!(summary.dirty, 2);
+    assert_eq!(files, vec![" M src/lib.rs", "?? untracked.txt"]);
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}

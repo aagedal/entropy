@@ -459,6 +459,8 @@ async fn headless_jsonl_emits_terminal_summary_on_early_config_error() {
         Some(sink),
         4,
         false,
+        false,
+        None,
     )
     .await;
     assert!(res.is_err());
