@@ -740,6 +740,12 @@ async fn read_image_returns_multimodal_tool_message_for_all_wire_adapters() {
     assert_eq!(parts.len(), 2);
     assert_eq!(parts[0]["text"], "[Image: shot.png (image/png, 12 bytes)]");
     assert!(parts[1]["image_url"]["url"].as_str().unwrap().starts_with("data:image/png;base64,"));
+    assert_eq!(parts[1]["entropy_image_name"], "shot.png");
+
+    // Names containing ` (` keep their full text.
+    let paren_raw = raw.replacen("shot.png", "Screenshot (2).png", 1);
+    let paren_msg = crate::attachments::build_tool_message("c_img2", &paren_raw);
+    assert_eq!(paren_msg["content"][1]["entropy_image_name"], "Screenshot (2).png");
 
     let history = vec![
         json!({"role": "user", "content": "Inspect shot.png"}),

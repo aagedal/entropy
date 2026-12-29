@@ -650,13 +650,7 @@ fn compact_rust_symbols(text: &str) -> (Vec<String>, Vec<String>) {
             continue;
         }
         let is_crate_pub = t.starts_with("pub ") && !t.starts_with("pub(");
-        let rest = strip_rust_vis(t);
-        let rest = rest.strip_prefix("default ").unwrap_or(rest);
-        let rest = rest.strip_prefix("async ").unwrap_or(rest);
-        let rest = rest.strip_prefix("unsafe ").unwrap_or(rest);
-        let rest = rest
-            .strip_prefix("const ")
-            .map_or(rest, |after| if after.starts_with("fn ") { after } else { rest });
+        let rest = strip_rust_item_qualifiers(strip_rust_vis(t));
 
         let (is_type, label) = if let Some(after) = rest.strip_prefix("struct ") {
             (true, format!("struct {}", extract_ident(after)))
@@ -856,19 +850,7 @@ fn outline_rust(text: &str) -> Vec<(usize, usize, String)> {
         if t.is_empty() || t.starts_with("//") || t.starts_with("/*") || t.starts_with('*') || t.starts_with('#') {
             continue;
         }
-        let rest = strip_rust_vis(t);
-        let rest = rest
-            .strip_prefix("default ")
-            .unwrap_or(rest);
-        let rest = rest
-            .strip_prefix("async ")
-            .unwrap_or(rest);
-        let rest = rest
-            .strip_prefix("unsafe ")
-            .unwrap_or(rest);
-        let rest = rest
-            .strip_prefix("const ")
-            .map_or(rest, |after| if after.starts_with("fn ") { after } else { rest });
+        let rest = strip_rust_item_qualifiers(strip_rust_vis(t));
 
         let is_decl = rest.starts_with("fn ")
             || rest.starts_with("struct ")
@@ -902,6 +884,39 @@ fn strip_rust_vis(s: &str) -> &str {
     s
 }
 
+/// Strips Rust item qualifiers (`default`, `const`, `async`, `unsafe`, `extern "abi"`) in any
+/// order when they precede `fn`, so `const unsafe fn x` resolves to `fn x`. `const`/`extern` are
+/// only stripped before `fn` (keeping `const X: T` and `extern crate` intact), while a leading
+/// `unsafe`/`async` is always stripped (e.g. `unsafe impl`).
+fn strip_rust_item_qualifiers(s: &str) -> &str {
+    let s = s.strip_prefix("default ").unwrap_or(s);
+    let mut cur = s;
+    loop {
+        let next = cur
+            .strip_prefix("const ")
+            .or_else(|| cur.strip_prefix("async "))
+            .or_else(|| cur.strip_prefix("unsafe "))
+            .or_else(|| {
+                let after = cur.strip_prefix("extern ")?.trim_start();
+                if let Some(quoted) = after.strip_prefix('"') {
+                    let (_, rest) = quoted.split_once('"')?;
+                    Some(rest.trim_start())
+                } else {
+                    Some(after)
+                }
+            });
+        match next {
+            Some(n) => cur = n,
+            None => break,
+        }
+    }
+    if cur.starts_with("fn ") {
+        return cur;
+    }
+    let s = s.strip_prefix("async ").unwrap_or(s);
+    s.strip_prefix("unsafe ").unwrap_or(s)
+}
+
 fn outline_js_ts(text: &str) -> Vec<(usize, usize, String)> {
     let mut out = Vec::new();
     for (idx, line) in text.lines().enumerate() {
@@ -932,6 +947,7 @@ fn outline_js_ts(text: &str) -> Vec<(usize, usize, String)> {
                 && (rest.starts_with("const ") || rest.starts_with("let ") || rest.starts_with("var ")));
 
         let is_method = spaces >= 2
+            && !t.starts_with('}')
             && !t.starts_with("if ")
             && !t.starts_with("if(")
             && !t.starts_with("for ")
@@ -1030,6 +1046,23 @@ fn outline_markdown(text: &str) -> Vec<(usize, usize, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rust_qualifiers_strip_in_any_order_and_js_closing_brace_branches_are_not_methods() {
+        assert_eq!(strip_rust_item_qualifiers("const unsafe fn get(x: u8)"), "fn get(x: u8)");
+        assert_eq!(strip_rust_item_qualifiers("unsafe extern \"C\" fn cb()"), "fn cb()");
+        assert_eq!(strip_rust_item_qualifiers("const MAX: usize = 3;"), "const MAX: usize = 3;");
+        assert_eq!(strip_rust_item_qualifiers("unsafe impl Send for X {}"), "impl Send for X {}");
+        assert_eq!(strip_rust_item_qualifiers("extern crate foo;"), "extern crate foo;");
+
+        let rust = "impl X {\n    pub const unsafe fn get_unchecked(&self) -> u8 {\n        0\n    }\n}\n";
+        let out = outline_rust(rust);
+        assert!(out.iter().any(|(line, _, s)| *line == 2 && s.contains("get_unchecked")), "{out:?}");
+
+        let js = "function f() {\n  if (a) {\n  } else if (b) {\n  } catch (e) {\n  }\n}\n";
+        let out = outline_js_ts(js);
+        assert!(out.iter().all(|(_, _, s)| !s.starts_with('}')), "{out:?}");
+    }
 
     #[test]
     fn push_unique_preserves_insertion_order_and_deduplicates_linearly() {

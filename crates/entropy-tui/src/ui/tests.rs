@@ -2620,6 +2620,18 @@ fn grapheme_truncate_and_exact_small_width_wrap() {
     // `wrap_plain_exact` honors widths < 8 (matching Paragraph::wrap on narrow modals).
     let wrapped = super::format::wrap_plain_exact("abcdefgh", 4);
     assert_eq!(wrapped, vec!["abcd", "efgh"]);
+
+    // A word ending exactly at the margin stays on the line; its trailing space is not counted.
+    assert_eq!(super::format::wrap_plain_exact("ab cde f", 6), vec!["ab cde", "f"]);
+
+    // Token formatting picks the bucket after rounding.
+    assert_eq!(super::format::fmt_tokens_detailed(9_994), "9.99k");
+    assert_eq!(super::format::fmt_tokens_detailed(9_999), "10.0k");
+    assert_eq!(super::format::fmt_tokens_detailed(99_999), "100k");
+    assert_eq!(super::format::fmt_tokens_detailed(999_999), "1.00M");
+    assert_eq!(super::format::fmt_tokens_detailed(9_999_999), "10.0M");
+    assert_eq!(super::format::fmt_tokens(999_999), "1.00M");
+    assert_eq!(super::format::fmt_tokens(999_949), "999.9k");
 }
 
 #[test]

@@ -1213,7 +1213,7 @@ impl AppState {
                 } else if first == "cost" || first == "price" || first == "rate" {
                     let Some(model_name) = parts.next() else {
                         self.push_notice(
-                            "Usage: `/stats cost <model> <$/1M>` (or `<in> <out>`, or `clear`).",
+                            "Usage: `/stats cost <model> <$/1M>` (or `<in> <out>`, or `clear`); `0.05` and `0,05` both work.",
                             true,
                         );
                         return CommandAction::None;
