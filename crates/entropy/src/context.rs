@@ -675,6 +675,22 @@ fn for_model_with_wire_options(
             object.remove("reasoning_blocks");
         }
         object.remove("entropy_display");
+        if let Some(delta) = object
+            .remove("entropy_runtime_delta")
+            .and_then(|v| v.as_str().map(str::to_string))
+            .filter(|s| !s.trim().is_empty())
+            && object.get("role").and_then(Value::as_str) == Some("user")
+        {
+            match object.get_mut("content") {
+                Some(Value::String(text)) => {
+                    *text = format!("{delta}\n\n{text}");
+                }
+                Some(Value::Array(parts)) => {
+                    parts.insert(0, json!({ "type": "text", "text": delta }));
+                }
+                _ => {}
+            }
+        }
         if let Some(parts) = object.get_mut("content").and_then(Value::as_array_mut) {
             for part in parts {
                 if let Some(part_obj) = part.as_object_mut() {

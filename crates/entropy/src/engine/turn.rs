@@ -547,6 +547,8 @@ pub(super) fn build_bg_compaction_chat(
         compaction: bg_compaction,
         clear_before_index: None,
         prune_state: chat.prune_state.clone(),
+        frozen_system_prompt: chat.frozen_system_prompt.clone(),
+        last_system_prompt: chat.last_system_prompt.clone(),
         archived: false,
     };
     let bg_plan = context::CompactionPlan {
@@ -780,6 +782,8 @@ async fn run_turn_inner(
         }
     }
     let tools = cfg.tool_definitions();
+    let latest_system_prompt = cfg.system_prompt.clone();
+    cfg.system_prompt = chat.sync_system_prompt_for_turn(&latest_system_prompt);
     let system = json!({ "role": "system", "content": cfg.system_prompt });
     let client = crate::wire::http_client();
     let wire = cfg.endpoint.wire_protocol();

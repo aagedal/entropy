@@ -1318,6 +1318,92 @@ pub fn build(cfg: &PromptConfig) -> String {
     build_breakdown(cfg).combined()
 }
 
+/// Computes a compact, cache-safe `<runtime_update>` delta when the system prompt changes
+/// mid-session (e.g., Plan ↔ Build toggle, `/tools` change, or updated memory/skills).
+///
+/// Returns `None` when the two prompts are identical or when more than 60% of the prompt
+/// changed (or the delta exceeds 2,400 chars), signaling the caller to refresh the frozen
+/// system prompt outright rather than emitting a large delta.
+pub fn compute_prompt_delta(previous: &str, current: &str) -> Option<String> {
+    if previous == current {
+        return None;
+    }
+    let prev_lines: Vec<&str> = previous
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let curr_lines: Vec<&str> = current
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+
+    let prev_set: std::collections::HashSet<&str> = prev_lines.iter().copied().collect();
+    let curr_set: std::collections::HashSet<&str> = curr_lines.iter().copied().collect();
+
+    let removed: Vec<&str> = prev_lines
+        .iter()
+        .copied()
+        .filter(|l| !curr_set.contains(l))
+        .collect();
+    let added: Vec<&str> = curr_lines
+        .iter()
+        .copied()
+        .filter(|l| !prev_set.contains(l))
+        .collect();
+
+    if removed.is_empty() && added.is_empty() {
+        return None;
+    }
+
+    // Only refresh the frozen prompt outright when the prompts share almost nothing in common
+    // (e.g., replacing `.entropy/SYSTEM.md` wholesale or switching into/out of `--minimal`),
+    // because even a moderate prompt delta is vastly cheaper than re-prefilling tens of thousands
+    // of cached conversation tokens.
+    let shared_bytes: usize = curr_lines
+        .iter()
+        .copied()
+        .filter(|l| prev_set.contains(l))
+        .map(str::len)
+        .sum();
+    let min_bytes = prev_lines
+        .iter()
+        .map(|l| l.len())
+        .sum::<usize>()
+        .min(curr_lines.iter().map(|l| l.len()).sum::<usize>())
+        .max(1);
+    if shared_bytes * 4 < min_bytes {
+        return None;
+    }
+
+    let mut out = String::from(
+        "<runtime_update>\nSession instructions changed (supersedes earlier system prompt where conflicting):\n",
+    );
+    if !removed.is_empty() {
+        out.push_str("Removed:\n");
+        for line in &removed {
+            out.push_str("- ");
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !added.is_empty() {
+        out.push_str("Added:\n");
+        for line in &added {
+            out.push_str("+ ");
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push_str("</runtime_update>");
+
+    if out.len() > 2_400 {
+        return None;
+    }
+    Some(out)
+}
+
 fn format_goal_section(goal: &str, include_tasks_tool: bool) -> String {
     let tasks_line = if include_tasks_tool {
         format!("{GOAL_TASKS_PROMPT_LINE}\n")
@@ -2265,5 +2351,29 @@ mod tests {
         assert!(!built2.contains("SECRET_SYS_OVERRIDE"), "{built2}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compute_prompt_delta_tracks_plan_build_and_skips_wholesale_rewrites() {
+        let mut build_cfg = PromptConfig::local("demo", PathBuf::from("/tmp/demo"), "bash");
+        build_cfg.include_global_memory = false;
+        let build_prompt = build(&build_cfg);
+
+        let mut plan_cfg = build_cfg.clone();
+        plan_cfg.edits = false;
+        plan_cfg.commands = false;
+        let plan_prompt = build(&plan_cfg);
+
+        assert!(compute_prompt_delta(&build_prompt, &build_prompt).is_none());
+
+        let delta = compute_prompt_delta(&build_prompt, &plan_prompt)
+            .expect("Plan toggle should emit a compact delta");
+        assert!(delta.contains("<runtime_update>"));
+        assert!(delta.contains("read-only (Plan mode)"), "{delta}");
+        assert!(delta.len() < 1_000, "delta should stay compact: {}", delta.len());
+
+        // Wholesale prompt replacement (>60% changed) returns None to trigger a clean refresh.
+        let minimal = "Minimal bash-only mode. Workspace: /tmp/demo.";
+        assert!(compute_prompt_delta(&build_prompt, minimal).is_none());
     }
 }

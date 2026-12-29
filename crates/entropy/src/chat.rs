@@ -382,6 +382,14 @@ pub struct Chat {
     /// Persistent Stage 1 pruning epoch state so KV-cache prefixes stay stable across turns.
     #[serde(default, skip_serializing_if = "PruneState::is_empty")]
     pub prune_state: PruneState,
+    /// Step-0 system prompt frozen at the start of the active KV-cache epoch so mid-session
+    /// mode/tool toggles emit append-only deltas instead of invalidating the cached prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen_system_prompt: Option<String>,
+    /// Most recent full system prompt already communicated to the model (either via
+    /// `frozen_system_prompt` or via append-only `<runtime_update>` deltas).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_system_prompt: Option<String>,
     /// Whether the user archived this thread from the multi-thread overview.
     #[serde(default, skip_serializing_if = "is_false")]
     pub archived: bool,
@@ -1276,6 +1284,8 @@ impl Chat {
             compaction: None,
             clear_before_index: None,
             prune_state: PruneState::default(),
+            frozen_system_prompt: None,
+            last_system_prompt: None,
             parent_id: None,
             forked_at: None,
             subagent: None,
@@ -1345,6 +1355,10 @@ impl Chat {
         forked
             .prune_state
             .retain_existing_calls(&forked.messages[active_start..]);
+        if keep > active_start {
+            forked.frozen_system_prompt = self.frozen_system_prompt.clone();
+            forked.last_system_prompt = self.last_system_prompt.clone();
+        }
         forked.tasks = self.tasks.clone();
         forked.goal = self.goal.clone();
         if self.title != "New chat" {
@@ -1366,6 +1380,56 @@ impl Chat {
             self.compaction = None;
         }
         self.prune_state.reset();
+        self.frozen_system_prompt = None;
+        self.last_system_prompt = None;
+    }
+
+    /// Resolves the wire system prompt for the upcoming turn while keeping Message 0 byte-for-byte
+    /// frozen across mid-session mode/tool changes (emitting an append-only `<runtime_update>`
+    /// delta on the latest user message instead of invalidating local/cloud prompt caches).
+    pub fn sync_system_prompt_for_turn(&mut self, current_system_prompt: &str) -> String {
+        let active_start = self.active_start_index();
+        let has_prior_assistant = self.messages[active_start..]
+            .iter()
+            .any(|m| m["role"].as_str() == Some("assistant"));
+
+        if !has_prior_assistant || self.frozen_system_prompt.is_none() {
+            self.frozen_system_prompt = Some(current_system_prompt.to_string());
+            self.last_system_prompt = Some(current_system_prompt.to_string());
+            return current_system_prompt.to_string();
+        }
+
+        let frozen = self
+            .frozen_system_prompt
+            .as_deref()
+            .unwrap_or(current_system_prompt);
+        let prev = self.last_system_prompt.as_deref().unwrap_or(frozen);
+        if prev == current_system_prompt {
+            return frozen.to_string();
+        }
+
+        if let Some(delta) = crate::prompt::compute_prompt_delta(prev, current_system_prompt)
+            && let Some(user_msg) = self.messages[active_start..]
+                .iter_mut()
+                .rev()
+                .find(|m| m["role"].as_str() == Some("user"))
+            && let Some(obj) = user_msg.as_object_mut()
+        {
+            let merged = match obj.get("entropy_runtime_delta").and_then(Value::as_str) {
+                Some(existing) if !existing.trim().is_empty() => format!("{existing}\n\n{delta}"),
+                _ => delta,
+            };
+            obj.insert("entropy_runtime_delta".into(), Value::String(merged));
+            let frozen_owned = frozen.to_string();
+            self.last_system_prompt = Some(current_system_prompt.to_string());
+            return frozen_owned;
+        }
+
+        // Change was too large (e.g., switching to/from `--minimal` or replacing SYSTEM.md)
+        // or no user message exists to carry a delta: refresh the frozen prefix cleanly.
+        self.frozen_system_prompt = Some(current_system_prompt.to_string());
+        self.last_system_prompt = Some(current_system_prompt.to_string());
+        current_system_prompt.to_string()
     }
 
     /// Lowest message index visible to the model (respecting both `/clear` and compaction).
@@ -1420,6 +1484,10 @@ impl Chat {
         if self.prune_state.pruned_count() == 0 {
             self.prune_state.reset();
         }
+        // Stage 2 compaction already resets the KV-cache prefix, so allow the next turn to
+        // refresh the frozen system prompt cleanly without carrying stale deltas.
+        self.frozen_system_prompt = None;
+        self.last_system_prompt = None;
     }
 
     /// Inspects `self.messages` for any assistant `tool_calls` that are missing matching
@@ -3520,5 +3588,46 @@ mod tests {
             2,
             "export_markdown must include input_image and image parts:\n{md}"
         );
+    }
+
+    #[test]
+    fn sync_system_prompt_freezes_prefix_and_emits_append_only_deltas() {
+        let mut chat = Chat::new("proj");
+        let build_prompt = "You are Entropy.\nTools: read, write, edit, bash.\nWorkspace: /repo.";
+        let plan_prompt = "You are Entropy.\nTools: read.\nRead-only / Plan mode: file edits and shell commands are disabled.\nWorkspace: /repo.";
+
+        // Turn 1: freezes the Build prompt with zero delta overhead.
+        chat.messages.push(json!({"role": "user", "content": "Inspect lib.rs"}));
+        let sys1 = chat.sync_system_prompt_for_turn(build_prompt);
+        assert_eq!(sys1, build_prompt);
+        assert!(chat.messages[0].get("entropy_runtime_delta").is_none());
+
+        // Assistant responds on Turn 1.
+        chat.messages.push(json!({"role": "assistant", "content": "Done."}));
+
+        // Turn 2: user switches to Plan mode. Message 0 stays frozen; Turn 2 user carries delta.
+        chat.messages.push(json!({"role": "user", "content": "Plan the refactor"}));
+        let sys2 = chat.sync_system_prompt_for_turn(plan_prompt);
+        assert_eq!(sys2, build_prompt, "Step-0 system prompt must stay byte-for-byte frozen");
+        let wire2 = crate::context::active_messages(&chat);
+        let u2_wire = wire2[2]["content"].as_str().unwrap();
+        assert!(u2_wire.contains("<runtime_update>"), "{u2_wire}");
+        assert!(u2_wire.contains("Read-only / Plan mode"), "{u2_wire}");
+        assert!(u2_wire.ends_with("Plan the refactor"), "{u2_wire}");
+        // Stored display content remains untouched for the TUI.
+        assert_eq!(chat.messages[2]["content"], "Plan the refactor");
+
+        // Turn 3: still in Plan mode -> no duplicate delta, prefix stays identical.
+        chat.messages.push(json!({"role": "assistant", "content": "Here is the plan."}));
+        chat.messages.push(json!({"role": "user", "content": "Looks good"}));
+        let sys3 = chat.sync_system_prompt_for_turn(plan_prompt);
+        assert_eq!(sys3, build_prompt);
+        assert!(chat.messages[4].get("entropy_runtime_delta").is_none());
+
+        // /clear resets the frozen prefix so the next turn picks up the current prompt cleanly.
+        chat.clear_context();
+        chat.messages.push(json!({"role": "user", "content": "Fresh task"}));
+        let sys4 = chat.sync_system_prompt_for_turn(plan_prompt);
+        assert_eq!(sys4, plan_prompt);
     }
 }
