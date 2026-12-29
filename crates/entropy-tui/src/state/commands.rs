@@ -1606,7 +1606,32 @@ impl AppState {
                 self.overlay = Some(Overlay::Shortcuts { scroll: 0 });
                 CommandAction::None
             }
-            "plan" => self.toggle_plan_mode(),
+            "plan" => {
+                let arg = rest.trim().to_ascii_lowercase();
+                match arg.as_str() {
+                    "" | "toggle" => self.toggle_plan_mode(),
+                    "on" | "true" | "enable" => {
+                        if self.plan_mode {
+                            self.push_notice("Already in Plan mode.", false);
+                            CommandAction::None
+                        } else {
+                            self.toggle_plan_mode()
+                        }
+                    }
+                    "off" | "false" | "disable" => {
+                        if !self.plan_mode {
+                            self.push_notice("Already in Build mode.", false);
+                            CommandAction::None
+                        } else {
+                            self.toggle_plan_mode()
+                        }
+                    }
+                    _ => {
+                        self.push_notice("Usage: /plan [on|off]", true);
+                        CommandAction::None
+                    }
+                }
+            }
             "minimal" | "minimal-context" => {
                 if self.connection.is_external_harness() {
                     self.push_notice(
@@ -3887,8 +3912,12 @@ impl AppState {
                 CommandAction::PerformUpdate(opts)
             }
             other => {
-                // Check connected MCP prompts (`/<server>:<prompt> [args]`) before skills.
-                if let Some((srv_raw, prompt_raw)) = other.split_once(':')
+                // Check connected MCP prompts (`/<server>:<prompt> [args]` or `/mcp:<server>:<prompt> [args]`) before skills.
+                let mcp_target = other
+                    .strip_prefix("mcp:")
+                    .filter(|r| r.contains(':'))
+                    .unwrap_or(other);
+                if let Some((srv_raw, prompt_raw)) = mcp_target.split_once(':')
                     && let Some((server, name)) = self.mcp_manager.as_ref().and_then(|mcp| {
                         mcp.live_prompts()
                             .into_iter()

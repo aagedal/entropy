@@ -5948,3 +5948,116 @@ fn vim_composer_esc_ctrl_r_thread_isolation_and_porcelain_files() {
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+#[test]
+fn plan_explicit_args_vim_normal_global_keys_empty_ask_user_custom_and_stats_altgr() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let mut state = test_state();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // 1. `/plan on` and `/plan off` are idempotent; invalid args do not silently toggle.
+    assert!(!state.plan_mode);
+    let _ = state.handle_slash_command("/plan off");
+    assert!(!state.plan_mode, "/plan off in Build mode must not enable Plan mode");
+    let _ = state.handle_slash_command("/plan on");
+    assert!(state.plan_mode, "/plan on must enable Plan mode");
+    let _ = state.handle_slash_command("/plan on");
+    assert!(state.plan_mode, "/plan on in Plan mode must stay in Plan mode");
+    let _ = state.handle_slash_command("/plan bogus");
+    assert!(state.plan_mode, "unknown /plan arg must not toggle mode");
+    let _ = state.handle_slash_command("/plan off");
+    assert!(!state.plan_mode, "/plan off must disable Plan mode");
+
+    // 2. Vim Normal mode lets Shift+Tab, F1, F7, PageUp/PageDown, and empty-composer `?` through.
+    state.vim_composer_enabled = true;
+    state.composer_vim_normal = true;
+    state.composer.clear();
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+        &tx,
+    );
+    assert!(state.plan_mode, "Shift+Tab in Vim Normal mode must toggle Plan mode");
+    let _ = state.handle_slash_command("/plan off");
+
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::F(7), KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(state.sidebar_hidden, "F7 in Vim Normal mode must toggle docked sidebars");
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::F(7), KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(!state.sidebar_hidden);
+
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(
+        matches!(state.overlay, Some(Overlay::Shortcuts { .. })),
+        "? on empty composer in Vim Normal mode must open Shortcuts"
+    );
+    state.overlay = None;
+
+    // 3. Single-question `ask_user` card does not submit an empty custom "Other…" answer.
+    state.pending_question = Some(PendingQuestionState::new(
+        state.chat.id.clone(),
+        "req-empty-custom".into(),
+        vec![entropy::UserQuestionItem {
+            question: "Pick one".into(),
+            options: vec!["A".into(), "B".into()],
+            multi_select: false,
+        }],
+    ));
+    if let Some(q) = state.pending_question.as_mut() {
+        q.option_cursor = 2; // "Other…"
+        q.editing_custom = true;
+        q.custom_answers[0] = "   ".into();
+    }
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(
+        state.pending_question.is_some(),
+        "Enter on blank custom answer must keep single-question card open"
+    );
+    state.pending_question = None;
+
+    // 4. `Overlay::Stats` custom pricing prompt accepts AltGr (`CONTROL | ALT`) input on Windows only;
+    // elsewhere that combination is a shortcut and must not insert text.
+    state.overlay = Some(Overlay::Stats {
+        summary: Box::new(entropy::UsageStatsSummary::default()),
+        selected: 0,
+        cost_prompt: Some(StatsCostPrompt {
+            model: "test-model".into(),
+            is_local: false,
+            input: "0.05 ".into(),
+            error: None,
+        }),
+    });
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('/'), KeyModifiers::CONTROL | KeyModifiers::ALT),
+        &tx,
+    );
+    if let Some(Overlay::Stats {
+        cost_prompt: Some(ref p),
+        ..
+    }) = state.overlay
+    {
+        let expected = if cfg!(windows) { "0.05 /" } else { "0.05 " };
+        assert_eq!(p.input, expected);
+    } else {
+        panic!("expected Stats overlay with active cost_prompt");
+    }
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}

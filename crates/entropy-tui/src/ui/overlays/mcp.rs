@@ -1133,7 +1133,7 @@ fn draw_mcp_server_detail(
                 lines.push(Line::from(vec![
                     Span::styled("  ▸ ", Style::default().fg(c_accent_alt())),
                     Span::styled(
-                        format!("/mcp:{}:{}", sanitize_terminal_text(srv_name), sanitize_terminal_text(&p.name)),
+                        format!("/{}:{}", sanitize_terminal_text(srv_name), sanitize_terminal_text(&p.name)),
                         Style::default().fg(c_surface_fg()).add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(arg_sig, Style::default().fg(c_accent())),

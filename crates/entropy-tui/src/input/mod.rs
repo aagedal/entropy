@@ -715,11 +715,19 @@ pub(crate) fn handle_key_event(
                 state.composer.move_right();
                 return LoopEffect::None;
             }
-            KeyCode::Char('k') | KeyCode::Up => {
+            KeyCode::Char('k') => {
                 state.composer.move_visual_up(state.composer_width.get());
                 return LoopEffect::None;
             }
-            KeyCode::Char('j') | KeyCode::Down => {
+            KeyCode::Up if !key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
+                state.composer.move_visual_up(state.composer_width.get());
+                return LoopEffect::None;
+            }
+            KeyCode::Char('j') => {
+                state.composer.move_visual_down(state.composer_width.get());
+                return LoopEffect::None;
+            }
+            KeyCode::Down if !key.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT) => {
                 state.composer.move_visual_down(state.composer_width.get());
                 return LoopEffect::None;
             }
@@ -790,6 +798,26 @@ pub(crate) fn handle_key_event(
                 state.on_composer_edited();
                 state.composer_vim_normal = false;
                 return LoopEffect::None;
+            }
+            KeyCode::BackTab
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::F(1)
+            | KeyCode::F(6)
+            | KeyCode::F(7) => {
+                // Fall through to global navigation/mode/overlay bindings below.
+            }
+            KeyCode::Up | KeyCode::Down => {
+                // Modified Up/Down (`Shift`/`Alt`) falls through to transcript scrolling /
+                // user-message jumps / popping queued prompts below.
+            }
+            KeyCode::Char('?')
+                if state.composer.text.is_empty()
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                // Fall through to open Shortcuts overlay below.
             }
             KeyCode::Enter => {
                 state.composer_vim_normal = false;
@@ -1181,7 +1209,11 @@ fn advance_or_submit_pending_question(state: &mut AppState) {
             q.current_q = next_idx;
             q.option_cursor = 0;
         }
-    } else {
+    } else if state
+        .pending_question
+        .as_ref()
+        .is_some_and(|q| (0..q.questions.len()).all(|i| q.question_has_answer(i)))
+    {
         state.submit_pending_question();
     }
 }

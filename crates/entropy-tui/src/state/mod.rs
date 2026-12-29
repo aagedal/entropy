@@ -1368,7 +1368,12 @@ impl AppState {
                     | "automation"
             )
             || self.skills.iter().any(|s| s.name.eq_ignore_ascii_case(&lower))
-            || lower.split_once(':').is_some_and(|(srv, name)| {
+            || lower
+                .strip_prefix("mcp:")
+                .filter(|r| r.contains(':'))
+                .unwrap_or(&lower)
+                .split_once(':')
+                .is_some_and(|(srv, name)| {
                 self.mcp_manager.as_ref().is_some_and(|mcp| {
                     mcp.live_prompts().iter().any(|p| {
                         p.server.eq_ignore_ascii_case(srv) && p.name.eq_ignore_ascii_case(name)
