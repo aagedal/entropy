@@ -4809,3 +4809,52 @@ fn piped_herestrings_and_windows_shells_enforce_deny_and_path_rules() {
         "cmd /c touching hidden path must be caught"
     );
 }
+
+#[test]
+fn requires_human_only_review_blocks_guardian_bypass_and_apply_patch_dry_run_is_read_only() {
+    let rules = ApprovalRules {
+        hidden_paths: vec![".env".into()],
+        write_protected_paths: vec!["Cargo.lock".into()],
+        ask_on_recursive_rm: true,
+        ..Default::default()
+    };
+
+    assert!(rules
+        .requires_human_only_review("bash", r#"{"command":"cat .env"}"#, None)
+        .is_some());
+    assert!(rules
+        .requires_human_only_review("bash", r#"{"command":"echo x > Cargo.lock"}"#, None)
+        .is_some());
+    assert!(rules
+        .requires_human_only_review("bash", r#"{"command":"terraform destroy"}"#, None)
+        .is_some());
+    assert!(rules
+        .requires_human_only_review("bash", r#"{"command":"rm -rf target"}"#, None)
+        .is_some());
+    assert!(rules
+        .requires_human_only_review("bash", r#"{"command":"ls","cwd":"../outside"}"#, None)
+        .is_some());
+    assert!(rules
+        .requires_human_only_review("bash", "{unparseable", None)
+        .is_some());
+    assert!(
+        rules
+            .requires_human_only_review("bash", r#"{"command":"cargo test"}"#, None)
+            .is_none(),
+        "routine workspace command should remain eligible for Guardian review"
+    );
+
+    assert_eq!(
+        rules.evaluate(
+            "apply_patch",
+            r#"{"patch":"...","dry_run":true}"#,
+            ApprovalPolicy::Everything,
+            None,
+            &[],
+            &[],
+            false,
+        ),
+        ApprovalDecision::Allow,
+        "apply_patch dry_run=true is read-only"
+    );
+}

@@ -28,9 +28,11 @@ use super::oauth::sha256;
 use super::stdio::StdioMcpClient;
 
 const BROKER_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
-const BROKER_CALL_TIMEOUT: Duration = Duration::from_secs(60);
+const BROKER_CALL_TIMEOUT: Duration = Duration::from_secs(300);
 #[cfg(unix)]
 const MAX_BROKER_LINE_BYTES: usize = 8 * 1024 * 1024;
+#[cfg(unix)]
+const MAX_TOOLS_LIST_PAGES: usize = 64;
 
 /// Returns the default local socket path for the shared MCP broker.
 /// Respects `ENTROPY_MCP_BROKER_SOCK` when set.
@@ -56,6 +58,8 @@ pub fn broker_server_key(workspace_root: &Path, name: &str, cfg: &McpServerConfi
     payload.push_str(name);
     payload.push('\0');
     payload.push_str(&cfg.command);
+    payload.push('\0');
+    payload.push_str(cfg.protocol.as_deref().unwrap_or(""));
     payload.push('\0');
     for arg in &cfg.args {
         payload.push_str(arg);
@@ -134,6 +138,30 @@ pub struct BrokerServerSummary {
     pub workspace: String,
 }
 
+#[cfg(unix)]
+struct BrokerState {
+    pool: Mutex<HashMap<String, PooledEntry>>,
+    connect_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+}
+
+#[cfg(unix)]
+impl BrokerState {
+    fn new() -> Self {
+        Self {
+            pool: Mutex::new(HashMap::new()),
+            connect_locks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn connect_lock(&self, key: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.connect_locks.lock().await;
+        locks
+            .entry(key.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+}
+
 /// Runs the shared MCP broker daemon listening on `socket_path` until a `shutdown` request or
 /// `shutdown_rx` signal arrives.
 #[cfg(unix)]
@@ -141,17 +169,43 @@ pub async fn run_mcp_broker(
     socket_path: PathBuf,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::UnixListener;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use tokio::io::{AsyncWriteExt, BufReader};
+    use tokio::net::{UnixListener, UnixStream};
+    use tokio::task::JoinSet;
 
     if let Some(parent) = socket_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating broker dir {}", parent.display()))?;
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        crate::fs_util::create_private_dir_all(parent)
+            .with_context(|| format!("creating private broker dir {}", parent.display()))?;
+        let meta = std::fs::symlink_metadata(parent)
+            .with_context(|| format!("inspecting broker dir {}", parent.display()))?;
+        let mode = meta.permissions().mode() & 0o777;
+        let my_uid = unsafe { libc::geteuid() };
+        if meta.uid() != my_uid {
+            bail!(
+                "refusing to bind MCP broker socket in directory owned by another user: {}",
+                parent.display()
+            );
+        }
+        if mode & 0o077 != 0 {
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                .with_context(|| format!("hardening broker dir {} to 0700", parent.display()))?;
+        }
     }
-    if socket_path.exists() {
-        let _ = std::fs::remove_file(&socket_path);
+
+    // Refuse to clobber a live broker; otherwise clean up stale socket or dangling symlink.
+    if std::fs::symlink_metadata(&socket_path).is_ok() {
+        if tokio::time::timeout(BROKER_CONNECT_TIMEOUT, UnixStream::connect(&socket_path))
+            .await
+            .is_ok_and(|res| res.is_ok())
+        {
+            bail!(
+                "MCP broker is already running at {}",
+                socket_path.display()
+            );
+        }
+        std::fs::remove_file(&socket_path)
+            .with_context(|| format!("removing stale broker socket {}", socket_path.display()))?;
     }
 
     let listener = UnixListener::bind(&socket_path)
@@ -159,14 +213,17 @@ pub async fn run_mcp_broker(
     std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
         .with_context(|| format!("chmod 0600 {}", socket_path.display()))?;
 
-    let pool: Arc<Mutex<HashMap<String, PooledEntry>>> = Arc::new(Mutex::new(HashMap::new()));
+    let my_uid = unsafe { libc::geteuid() };
+    let state = Arc::new(BrokerState::new());
     let (local_stop_tx, mut local_stop_rx) = tokio::sync::watch::channel(false);
+    let mut conns: JoinSet<()> = JoinSet::new();
 
     loop {
         tokio::select! {
             biased;
             _ = shutdown_rx.wait_for(|v| *v) => break,
             _ = local_stop_rx.wait_for(|v| *v) => break,
+            Some(_) = conns.join_next(), if !conns.is_empty() => {}
             accepted = listener.accept() => {
                 let (stream, _) = match accepted {
                     Ok(pair) => pair,
@@ -175,27 +232,46 @@ pub async fn run_mcp_broker(
                         continue;
                     }
                 };
-                let pool = pool.clone();
+                match stream.peer_cred() {
+                    Ok(cred) if cred.uid() == my_uid => {}
+                    Ok(cred) => {
+                        tracing::warn!(
+                            peer_uid = cred.uid(),
+                            expected_uid = my_uid,
+                            "MCP broker rejected connection from unexpected UID"
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "MCP broker failed to read peer credentials");
+                        continue;
+                    }
+                }
+                let state = state.clone();
                 let stop_tx = local_stop_tx.clone();
-                tokio::spawn(async move {
+                conns.spawn(async move {
                     let (rd, mut wr) = stream.into_split();
                     let mut reader = BufReader::new(rd);
-                    let mut line = String::new();
                     loop {
-                        line.clear();
-                        match reader.read_line(&mut line).await {
-                            Ok(0) => break,
-                            Ok(n) if n > MAX_BROKER_LINE_BYTES => {
+                        let line = match super::stdio::read_bounded_stdio_line(
+                            &mut reader,
+                            MAX_BROKER_LINE_BYTES,
+                        )
+                        .await
+                        {
+                            Ok(Some(l)) => l,
+                            Ok(None) => break,
+                            Err(super::stdio::StdioReadError::FrameTooLarge(_)) => {
                                 let resp = BrokerResponse::err("request exceeds max broker frame size");
                                 if let Ok(s) = serde_json::to_string(&resp) {
                                     let _ = wr.write_all(s.as_bytes()).await;
                                     let _ = wr.write_all(b"\n").await;
+                                    let _ = wr.flush().await;
                                 }
                                 break;
                             }
-                            Ok(_) => {}
-                            Err(_) => break,
-                        }
+                            Err(super::stdio::StdioReadError::Io(_)) => break,
+                        };
                         let trimmed = line.trim();
                         if trimmed.is_empty() {
                             continue;
@@ -213,7 +289,7 @@ pub async fn run_mcp_broker(
                             }
                         };
                         let should_shutdown = matches!(req, BrokerRequest::Shutdown);
-                        let resp = handle_broker_request(req, &pool).await;
+                        let resp = handle_broker_request(req, &state).await;
                         if let Ok(s) = serde_json::to_string(&resp) {
                             let _ = wr.write_all(s.as_bytes()).await;
                             let _ = wr.write_all(b"\n").await;
@@ -229,6 +305,9 @@ pub async fn run_mcp_broker(
         }
     }
 
+    conns.abort_all();
+    while conns.join_next().await.is_some() {}
+    state.pool.lock().await.clear();
     let _ = std::fs::remove_file(&socket_path);
     Ok(())
 }
@@ -242,17 +321,41 @@ pub async fn run_mcp_broker(
 }
 
 #[cfg(unix)]
-async fn handle_broker_request(
-    req: BrokerRequest,
-    pool: &Arc<Mutex<HashMap<String, PooledEntry>>>,
-) -> BrokerResponse {
+async fn collect_all_tools(client: &StdioMcpClient) -> anyhow::Result<Value> {
+    let mut all_tools: Vec<Value> = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_TOOLS_LIST_PAGES {
+        let params = match &cursor {
+            Some(c) => json!({ "cursor": c }),
+            None => json!({}),
+        };
+        let page = client.request_with_restart("tools/list", params).await?;
+        if let Some(arr) = page.get("tools").and_then(Value::as_array) {
+            all_tools.extend(arr.iter().cloned());
+        }
+        let next = page
+            .get("nextCursor")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if next.is_none() || next == cursor {
+            break;
+        }
+        cursor = next;
+    }
+    Ok(json!({ "tools": all_tools }))
+}
+
+#[cfg(unix)]
+async fn handle_broker_request(req: BrokerRequest, state: &BrokerState) -> BrokerResponse {
     match req {
         BrokerRequest::Ping => {
-            let count = pool.lock().await.len();
+            let count = state.pool.lock().await.len();
             BrokerResponse::ok(json!({ "status": "ok", "servers": count }))
         }
         BrokerRequest::List => {
-            let guard = pool.lock().await;
+            let guard = state.pool.lock().await;
             let items: Vec<BrokerServerSummary> = guard
                 .iter()
                 .map(|(k, e)| BrokerServerSummary {
@@ -264,40 +367,49 @@ async fn handle_broker_request(
             BrokerResponse::ok(json!({ "servers": items }))
         }
         BrokerRequest::Ensure {
-            key,
+            key: _client_key,
             name,
             workspace,
             config,
         } => {
-            let existing = pool.lock().await.get(&key).map(|e| e.client.clone());
+            // Always recompute the isolation key server-side so no client can poison another
+            // workspace's pool slot with an arbitrary key.
+            let key = broker_server_key(Path::new(&workspace), &name, &config);
+            let existing = state.pool.lock().await.get(&key).map(|e| e.client.clone());
             let client = if let Some(c) = existing {
                 c
             } else {
-                match StdioMcpClient::connect(
-                    &name,
-                    *config,
-                    PathBuf::from(&workspace),
-                    Arc::from(Vec::<String>::new()),
-                )
-                .await
-                {
-                    Ok(c) => {
-                        let arc = Arc::new(c);
-                        let mut guard = pool.lock().await;
-                        guard
-                            .entry(key.clone())
-                            .or_insert_with(|| PooledEntry {
-                                name: name.clone(),
-                                workspace: workspace.clone(),
-                                client: arc.clone(),
-                            })
-                            .client
-                            .clone()
+                let lock = state.connect_lock(&key).await;
+                let _connect_guard = lock.lock().await;
+                if let Some(c) = state.pool.lock().await.get(&key).map(|e| e.client.clone()) {
+                    c
+                } else {
+                    match StdioMcpClient::connect(
+                        &name,
+                        *config,
+                        PathBuf::from(&workspace),
+                        Arc::from(Vec::<String>::new()),
+                    )
+                    .await
+                    {
+                        Ok(c) => {
+                            let arc = Arc::new(c);
+                            let mut guard = state.pool.lock().await;
+                            guard
+                                .entry(key.clone())
+                                .or_insert_with(|| PooledEntry {
+                                    name: name.clone(),
+                                    workspace: workspace.clone(),
+                                    client: arc.clone(),
+                                })
+                                .client
+                                .clone()
+                        }
+                        Err(e) => return BrokerResponse::err(format!("{e:#}")),
                     }
-                    Err(e) => return BrokerResponse::err(format!("{e:#}")),
                 }
             };
-            match client.request_with_restart("tools/list", json!({})).await {
+            match collect_all_tools(&client).await {
                 Ok(tools) => BrokerResponse::ok(json!({ "key": key, "tools": tools })),
                 Err(e) => BrokerResponse::err(format!("{e:#}")),
             }
@@ -307,7 +419,7 @@ async fn handle_broker_request(
             method,
             params,
         } => {
-            let client = pool.lock().await.get(&key).map(|e| e.client.clone());
+            let client = state.pool.lock().await.get(&key).map(|e| e.client.clone());
             let Some(client) = client else {
                 return BrokerResponse::err(format!("no pooled MCP server for key `{key}`"));
             };
@@ -317,7 +429,7 @@ async fn handle_broker_request(
             }
         }
         BrokerRequest::Shutdown => {
-            pool.lock().await.clear();
+            state.pool.lock().await.clear();
             BrokerResponse::ok(json!({ "shutdown": true }))
         }
     }
@@ -340,7 +452,7 @@ impl McpBrokerClient {
 
     #[cfg(unix)]
     async fn round_trip(&self, req: &BrokerRequest, timeout: Duration) -> anyhow::Result<Value> {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::{AsyncWriteExt, BufReader};
         use tokio::net::UnixStream;
 
         let stream = tokio::time::timeout(
@@ -358,10 +470,18 @@ impl McpBrokerClient {
         wr.flush().await?;
 
         let mut reader = BufReader::new(rd);
-        let mut resp_line = String::new();
-        tokio::time::timeout(timeout, reader.read_line(&mut resp_line))
-            .await
-            .context("timed out waiting for MCP broker response")??;
+        let resp_line = match tokio::time::timeout(
+            timeout,
+            super::stdio::read_bounded_stdio_line(&mut reader, MAX_BROKER_LINE_BYTES),
+        )
+        .await
+        .context("timed out waiting for MCP broker response")?
+        {
+            Ok(Some(line)) => line,
+            Ok(None) => bail!("MCP broker closed connection without replying"),
+            Err(super::stdio::StdioReadError::FrameTooLarge(msg)) => bail!("{msg}"),
+            Err(super::stdio::StdioReadError::Io(e)) => return Err(e.into()),
+        };
         let resp: BrokerResponse =
             serde_json::from_str(resp_line.trim()).context("invalid MCP broker JSON response")?;
         if resp.ok {
@@ -472,11 +592,11 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         // 1. In-process protocol dispatch verification (works even under strict OS sandboxes).
-        let pool: Arc<Mutex<HashMap<String, PooledEntry>>> = Arc::new(Mutex::new(HashMap::new()));
-        let ping = handle_broker_request(BrokerRequest::Ping, &pool).await;
+        let state = BrokerState::new();
+        let ping = handle_broker_request(BrokerRequest::Ping, &state).await;
         assert!(ping.ok);
         assert_eq!(ping.result.unwrap()["servers"], 0);
-        let list = handle_broker_request(BrokerRequest::List, &pool).await;
+        let list = handle_broker_request(BrokerRequest::List, &state).await;
         assert!(list.ok);
         assert_eq!(list.result.unwrap()["servers"].as_array().unwrap().len(), 0);
         let missing = handle_broker_request(
@@ -485,11 +605,11 @@ mod tests {
                 method: "tools/list".into(),
                 params: json!({}),
             },
-            &pool,
+            &state,
         )
         .await;
         assert!(!missing.ok);
-        let shut = handle_broker_request(BrokerRequest::Shutdown, &pool).await;
+        let shut = handle_broker_request(BrokerRequest::Shutdown, &state).await;
         assert!(shut.ok);
 
         // 2. Live Unix-domain-socket bind, 0600 permissions, round-trip, and cleanup.

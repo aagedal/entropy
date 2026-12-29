@@ -310,7 +310,8 @@ impl ApprovalRules {
         let parsed_non_bash = if bash_parsed.is_none()
             && ((matches!(tool_name, "mcp_call" | "subagent") && !session_tools.is_empty())
                 || (tool_name == "lsp"
-                    && (!session_tools.is_empty() || provider_needs_approval.is_none())))
+                    && (!session_tools.is_empty() || provider_needs_approval.is_none()))
+                || (tool_name == "apply_patch" && provider_needs_approval.is_none()))
         {
             parse_tool_args_object(raw_args)
         } else {
@@ -397,6 +398,68 @@ impl ApprovalRules {
         } else {
             ApprovalDecision::Allow
         }
+    }
+
+    /// Returns `Some(reason)` when a tool call triggered a deterministic security guard
+    /// (`hidden_paths`, `write_protected_paths`, destructive infra/SQL, minimal-mode recursive
+    /// `rm`, outside-workspace `cwd`, or malformed `bash` arguments) that MUST always be reviewed
+    /// by a human (never auto-approved by the AI Guardian reviewer).
+    pub fn requires_human_only_review(
+        &self,
+        tool_name: &str,
+        raw_args: &str,
+        default_bash_cwd: Option<&str>,
+    ) -> Option<&'static str> {
+        if tool_name != "bash" {
+            return None;
+        }
+        let default_bash_cwd = default_bash_cwd.map(str::trim).filter(|s| !s.is_empty());
+        let Some(parsed) = parse_bash_args_object(raw_args) else {
+            return Some("malformed bash arguments");
+        };
+        let cmd = parsed
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let trimmed = cmd.trim();
+        if self.ask_on_recursive_rm && contains_non_tmp_recursive_rm(cmd) {
+            return Some("recursive rm outside /tmp");
+        }
+        if self.default_deny_dangerous && is_destructive_infra_or_sql_command(trimmed).is_some() {
+            return Some("destructive infrastructure or SQL command");
+        }
+        let (explicit_cwd, unsafe_cwd) = match parsed.get("cwd") {
+            None | Some(Value::Null) => (
+                None,
+                default_bash_cwd.is_some_and(|s| !is_safe_relative_subpath(s)),
+            ),
+            Some(Value::String(s)) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    (
+                        None,
+                        default_bash_cwd.is_some_and(|d| !is_safe_relative_subpath(d)),
+                    )
+                } else {
+                    (Some(t), !is_safe_relative_subpath(t))
+                }
+            }
+            Some(_) => (None, true),
+        };
+        if unsafe_cwd {
+            return Some("bash working directory outside workspace");
+        }
+        let effective_cwd = explicit_cwd.or(default_bash_cwd);
+        if self.bash_command_touches_hidden_path(trimmed, effective_cwd) {
+            return Some("references permissions.hidden_paths");
+        }
+        if self.bash_command_unsandboxed_bulk_reader_with_hidden_paths(trimmed) {
+            return Some("unsandboxed bulk reader with permissions.hidden_paths");
+        }
+        if self.bash_command_mutates_write_protected_path(trimmed, effective_cwd) {
+            return Some("mutates permissions.write_protected_paths");
+        }
+        None
     }
 
     /// Evaluates a shell command without executing it and explains which rule produced the
@@ -656,6 +719,14 @@ fn is_lsp_mutating_parsed(parsed: &Value) -> bool {
 fn kind_for_parsed_args(tool_name: &str, parsed: Option<&Value>) -> Kind {
     if tool_name == "lsp" && parsed.is_some_and(is_lsp_mutating_parsed) {
         return Kind::Changes;
+    }
+    if tool_name == "apply_patch"
+        && parsed
+            .and_then(|v| v.get("dry_run"))
+            .and_then(Value::as_bool)
+            == Some(true)
+    {
+        return Kind::Reads;
     }
     kind(tool_name)
 }
