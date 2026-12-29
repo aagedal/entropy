@@ -1406,7 +1406,15 @@ pub async fn complete_text(
     temperature: Option<f32>,
 ) -> anyhow::Result<String> {
     let wire = endpoint.wire_protocol();
-    let mut body = build_text_request(wire, &endpoint.model, system_prompt, user_prompt, max_tokens, temperature);
+    let mut body = build_text_request_with_effort(
+        wire,
+        &endpoint.model,
+        system_prompt,
+        user_prompt,
+        max_tokens,
+        temperature,
+        endpoint.reasoning_effort,
+    );
     if wire == WireProtocol::OpenAiCompletions && is_local_url(&endpoint.completions_url) {
         // Avoid evicting a cached conversation KV slot on one-shot compaction/commit/PR requests.
         if local_cache_support(&endpoint.completions_url) != LocalCacheSupport::None {
@@ -2604,6 +2612,28 @@ pub fn build_text_request(
     max_tokens: u32,
     temperature: Option<f32>,
 ) -> Value {
+    build_text_request_with_effort(
+        wire,
+        model,
+        system_prompt,
+        user_prompt,
+        max_tokens,
+        temperature,
+        ReasoningEffort::Auto,
+    )
+}
+
+/// Variant of [`build_text_request`] that honors an explicit [`ReasoningEffort`] override (e.g.
+/// `[classifier].reasoning_effort = "off"` on cloud reasoning or Gemini thinking models).
+pub fn build_text_request_with_effort(
+    wire: WireProtocol,
+    model: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    max_tokens: u32,
+    temperature: Option<f32>,
+    reasoning_effort: ReasoningEffort,
+) -> Value {
     match wire {
         WireProtocol::OpenAiCompletions => {
             let is_reasoning_model = is_openai_reasoning_model(model);
@@ -2616,8 +2646,20 @@ pub fn build_text_request(
                 "stream": false
             });
             if is_reasoning_model {
-                body["max_completion_tokens"] = json!(max_tokens.saturating_add(1_024));
-                body["reasoning_effort"] = json!("low");
+                if reasoning_effort == ReasoningEffort::Off && supports_openai_none_effort(model) {
+                    body["max_completion_tokens"] = json!(max_tokens);
+                    body["reasoning_effort"] = json!("none");
+                    if let Some(t) = temperature {
+                        body["temperature"] = json!(t);
+                    }
+                } else {
+                    body["max_completion_tokens"] = json!(max_tokens.saturating_add(1_024));
+                    let effort_str = match reasoning_effort {
+                        ReasoningEffort::Auto | ReasoningEffort::Off => "low",
+                        other => other.config_value(),
+                    };
+                    body["reasoning_effort"] = json!(effort_str);
+                }
             } else if is_reasoning_content_required_model(model) {
                 body["max_tokens"] = json!(max_tokens.saturating_add(1_024));
                 if let Some(t) = temperature {
@@ -2627,6 +2669,9 @@ pub fn build_text_request(
                 body["max_tokens"] = json!(max_tokens);
                 if let Some(t) = temperature {
                     body["temperature"] = json!(t);
+                }
+                if reasoning_effort == ReasoningEffort::Off {
+                    body["reasoning_effort"] = json!("none");
                 }
             }
             body
@@ -2644,7 +2689,9 @@ pub fn build_text_request(
             // OpenAI reasoning models (gpt-5, gpt-6, o1, o3, o4) reject explicit `temperature` and charge
             // reasoning tokens against `max_output_tokens`, which can starve short 350–1024 budgets.
             let is_reasoning_model = is_openai_reasoning_model(model);
-            let effective_max = if is_reasoning_model {
+            let none_effort =
+                is_reasoning_model && reasoning_effort == ReasoningEffort::Off && supports_openai_none_effort(model);
+            let effective_max = if is_reasoning_model && !none_effort {
                 max_tokens.saturating_add(1_024)
             } else {
                 max_tokens
@@ -2657,8 +2704,17 @@ pub fn build_text_request(
                 false,
                 Some(effective_max),
             );
-            if is_reasoning_model {
-                body["reasoning"] = json!({ "effort": "low" });
+            if none_effort {
+                body["reasoning"] = json!({ "effort": "none" });
+                if let Some(t) = temperature {
+                    body["temperature"] = json!(t);
+                }
+            } else if is_reasoning_model {
+                let effort_str = match reasoning_effort {
+                    ReasoningEffort::Auto | ReasoningEffort::Off => "low",
+                    other => other.config_value(),
+                };
+                body["reasoning"] = json!({ "effort": effort_str });
             } else if let Some(t) = temperature {
                 body["temperature"] = json!(t);
             }
@@ -2668,7 +2724,7 @@ pub fn build_text_request(
             let msgs = vec![json!({ "role": "user", "content": user_prompt })];
             // `gemini-2.5-pro` / `gemini-3` / `gemini-4` charge thinking tokens against
             // `maxOutputTokens` and reject `thinkingBudget: 0`, so add headroom on thinking models.
-            let effective_max = if is_gemini_thinking_model(model) {
+            let effective_max = if is_gemini_thinking_model(model) && reasoning_effort != ReasoningEffort::Off {
                 max_tokens.saturating_add(1_024)
             } else {
                 max_tokens
@@ -2679,7 +2735,7 @@ pub fn build_text_request(
                 &[],
                 Some(effective_max),
                 temperature,
-                ReasoningEffort::Auto,
+                reasoning_effort,
             )
         }
     }

@@ -93,6 +93,26 @@ const ALT_ARROWS_COMPACT: &str = "Opt+←/→";
 #[cfg(not(target_os = "macos"))]
 const ALT_ARROWS_COMPACT: &str = "Alt+←/→";
 
+pub(crate) fn border_type_for(accessible: bool) -> BorderType {
+    if accessible {
+        BorderType::Plain
+    } else {
+        BorderType::Rounded
+    }
+}
+
+pub(crate) fn border_type(state: &AppState) -> BorderType {
+    border_type_for(state.accessible_mode)
+}
+
+pub(crate) fn spinner_glyph(state: &AppState) -> &'static str {
+    if state.accessible_mode {
+        "*"
+    } else {
+        SPINNER[(state.tick as usize) % SPINNER.len()]
+    }
+}
+
 // Theme-backed color helpers (adapt automatically to dark/light truecolor, ANSI-16, and `NO_COLOR`).
 #[inline]
 pub(super) fn c_accent() -> Color { theme().accent }
@@ -360,7 +380,19 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
             width: sidebar_w,
             height: chunks[2].height,
         };
-        if subagent_sidebar_active && command_sidebar_active {
+        if subagent_sidebar_active && command_sidebar_active && files_sidebar_active && sidebar_area.height >= 15 {
+            let split = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Percentage(34),
+                    Constraint::Percentage(33),
+                    Constraint::Percentage(33),
+                ])
+                .split(sidebar_area);
+            draw_subagent_sidebar(frame, split[0], state);
+            draw_commands_sidebar(frame, split[1], state, &ongoing_commands);
+            draw_files_sidebar(frame, split[2], state);
+        } else if subagent_sidebar_active && command_sidebar_active {
             let split = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
@@ -430,13 +462,14 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
         draw_tasks_strip(frame, center_rect(chunks[5]), state);
     }
     if let Some(q) = &state.pending_question {
-        draw_question_card(frame, center_rect(chunks[6]), q);
+        draw_question_card(frame, center_rect(chunks[6]), q, state.accessible_mode);
     } else if let Some(pending) = &state.pending_approval {
         draw_approval_bar(
             frame,
             center_rect(chunks[6]),
             pending,
             state.approval_feedback.as_deref(),
+            state.accessible_mode,
         );
     }
     if state.transcript_search.is_some() {
@@ -464,7 +497,14 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
 
     let drew_slash = state.with_slash_suggestions(|suggestions| {
         if !suggestions.is_empty() {
-            draw_slash_popup(frame, area, composer_area, suggestions, state.slash_selected);
+            draw_slash_popup(
+                frame,
+                area,
+                composer_area,
+                suggestions,
+                state.slash_selected,
+                state.accessible_mode,
+            );
             true
         } else {
             false
@@ -473,7 +513,14 @@ pub fn draw(frame: &mut Frame, state: &AppState) {
     if !drew_slash {
         state.with_at_suggestions(|at_items| {
             if !at_items.is_empty() {
-                draw_at_popup(frame, area, composer_area, at_items, state.at_selected);
+                draw_at_popup(
+                    frame,
+                    area,
+                    composer_area,
+                    at_items,
+                    state.at_selected,
+                    state.accessible_mode,
+                );
             }
         });
     }
@@ -665,7 +712,7 @@ fn draw_tasks_strip(frame: &mut Frame, area: Rect, state: &AppState) {
 }
 
 fn draw_queued_prompt_strip(frame: &mut Frame, area: Rect, state: &AppState) {
-    let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
+    let spin = spinner_glyph(state);
     if let Some(queued) = &state.queued_prompt {
         let max_preview = area.width.saturating_sub(48) as usize;
         let preview = truncate_inline(&queued.text, max_preview.max(12));
@@ -767,7 +814,7 @@ fn draw_subagent_pill(frame: &mut Frame, area: Rect, state: &AppState) {
         }
     }
 
-    let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
+    let spin = spinner_glyph(state);
     let (badge_icon, badge_color) = if running > 0 {
         // Distinct violet/purple (`c_branch`) so sub-agents never share the teal (`c_accent`)
         // color of the main Entropy composer directly below on narrow screens.
@@ -916,7 +963,7 @@ fn draw_subagent_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
         }
     }
 
-    let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
+    let spin = spinner_glyph(state);
     let (hdr_icon, accent_color) = if running > 0 {
         (spin, c_branch())
     } else if failed > 0 {
@@ -948,7 +995,7 @@ fn draw_subagent_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
             .right_aligned(),
         )
         .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
+        .border_type(border_type(state))
         .border_style(Style::default().fg(if running > 0 {
             c_branch()
         } else {
@@ -1135,7 +1182,7 @@ fn draw_commands_pill(
         return;
     }
     let count = ongoing.len();
-    let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
+    let spin = spinner_glyph(state);
     let primary = &ongoing[0];
     let cmd_preview = sanitize_terminal_text(
         &primary
@@ -1193,7 +1240,7 @@ fn draw_commands_sidebar(
     }
 
     let total = ongoing.len();
-    let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
+    let spin = spinner_glyph(state);
     let title = format!(" {spin} Commands ({total} running) ");
 
     let block = Block::default()
@@ -1214,7 +1261,7 @@ fn draw_commands_sidebar(
             .right_aligned(),
         )
         .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
+        .border_type(border_type(state))
         .border_style(Style::default().fg(c_tool_accent()));
 
     let inner = block.inner(area);
@@ -1827,6 +1874,7 @@ fn draw_approval_bar(
     area: Rect,
     pending: &PendingApproval,
     feedback_draft: Option<&str>,
+    accessible: bool,
 ) {
     let summary = pending.summary();
     let action_spans = if let Some(draft) = feedback_draft {
@@ -1944,7 +1992,7 @@ fn draw_approval_bar(
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
+        .border_type(border_type_for(accessible))
         .border_style(Style::default().fg(c_warn()));
     frame.render_widget(Paragraph::new(lines).block(block).wrap(Wrap { trim: false }), area);
 }
@@ -1953,6 +2001,7 @@ fn draw_question_card(
     frame: &mut Frame,
     area: Rect,
     qstate: &crate::state::PendingQuestionState,
+    accessible: bool,
 ) {
     if area.width < 12 || area.height < 4 {
         return;
@@ -2073,7 +2122,7 @@ fn draw_question_card(
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
+        .border_type(border_type_for(accessible))
         .border_style(Style::default().fg(c_accent()));
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
@@ -2256,7 +2305,7 @@ fn draw_threads_strip(frame: &mut Frame, area: Rect, state: &AppState) {
     if counts.total <= 1 {
         return;
     }
-    let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
+    let spin = spinner_glyph(state);
     let mut spans: Vec<Span<'static>> = vec![Span::raw(" ")];
 
     if counts.asking > 0 {
@@ -2408,11 +2457,25 @@ fn draw_composer(
             }),
         ))
         .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
+        .border_type(border_type(state))
         .border_style(Style::default().fg(border_color));
     let inner = block.inner(area);
 
+    let vim_hint = state.vim_composer_enabled.then_some(if state.composer_vim_normal {
+        "NORMAL"
+    } else {
+        "INSERT"
+    });
+
     if state.composer.text.is_empty() {
+        let block = if let Some(v) = vim_hint {
+            block.title_top(
+                Line::from(Span::styled(format!(" {v} "), Style::default().fg(c_muted())))
+                    .right_aligned(),
+            )
+        } else {
+            block
+        };
         let placeholder = if state.busy {
             if has_running_subagents {
                 if cfg!(target_os = "macos") {
@@ -2488,11 +2551,6 @@ fn draw_composer(
     }
     let est_draft_chars = state.composer.expanded_char_estimate();
     let draft_tok_hint = (est_draft_chars >= 240).then(|| format!("~{} tok", est_draft_chars.div_ceil(4)));
-    let vim_hint = state.vim_composer_enabled.then_some(if state.composer_vim_normal {
-        "NORMAL"
-    } else {
-        "INSERT"
-    });
     let right_badge = match (total_rows > inner_h, draft_tok_hint, vim_hint) {
         (true, Some(tok), Some(v)) => {
             let above = if scroll_y > 0 { "↑" } else { "" };
@@ -2658,6 +2716,7 @@ fn draw_slash_popup(
     composer_area: Rect,
     suggestions: &[SlashSuggestion],
     selected: usize,
+    accessible: bool,
 ) {
     const MAX_VISIBLE: usize = 9;
     let visible_count = suggestions.len().min(MAX_VISIBLE);
@@ -2788,7 +2847,7 @@ fn draw_slash_popup(
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
+        .border_type(border_type_for(accessible))
         .border_style(Style::default().fg(c_accent()))
         .style(Style::default().fg(c_surface_fg()).bg(c_surface_bg()));
 
@@ -2818,6 +2877,7 @@ fn draw_at_popup(
     composer_area: Rect,
     items: &[String],
     selected: usize,
+    accessible: bool,
 ) {
     const MAX_VISIBLE: usize = 9;
     let visible_count = items.len().min(MAX_VISIBLE);
@@ -2894,7 +2954,7 @@ fn draw_at_popup(
     let block = Block::default()
         .title(" Files (@mention · Tab/Enter insert · ↑↓ pick · Esc hide) ")
         .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
+        .border_type(border_type_for(accessible))
         .border_style(Style::default().fg(c_accent_alt()))
         .style(Style::default().fg(c_surface_fg()).bg(c_surface_bg()));
     frame.render_widget(List::new(list_items).block(block), popup_area);

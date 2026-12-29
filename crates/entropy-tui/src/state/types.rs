@@ -268,6 +268,7 @@ pub struct CliConfigOverrides {
     pub verbosity: Option<entropy::TextVerbosity>,
     pub stream_idle_timeout_secs: Option<u64>,
     pub approvals: Option<ApprovalPolicy>,
+    pub approvals_reviewer: Option<entropy::ApprovalsReviewer>,
     pub sandbox: Option<SandboxMode>,
     pub check: Option<String>,
     pub web_fetch: bool,
@@ -312,6 +313,9 @@ impl CliConfigOverrides {
     /// Applies every CLI flag override uniformly onto a freshly loaded/merged [`EntropyConfig`]
     /// so startup, `/trust`, `/cd`, `/config edit`, and ACP secondary-`cwd` sessions stay in lockstep.
     pub fn apply(&self, cfg: &mut EntropyConfig) {
+        if let Some(reviewer) = self.approvals_reviewer {
+            cfg.approvals_reviewer = Some(reviewer);
+        }
         if let Some(check) = &self.check {
             cfg.post_edit_check = Some(check.clone());
         }
@@ -449,6 +453,7 @@ pub enum TuiEvent {
     GitUpdated {
         seq: u64,
         summary: Option<GitSummary>,
+        changed_files: Vec<String>,
     },
     CommitDraftReady {
         seq: u64,

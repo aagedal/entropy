@@ -191,6 +191,8 @@ pub(super) fn handle_vim_copy_mode_key(state: &mut AppState, key: KeyEvent) -> L
             state.exit_transcript_copy_mode();
             if let Some(text) = quoted {
                 state.composer.insert_quote(&text);
+                state.composer_vim_normal = false;
+                state.composer_vim_pending_d = false;
                 state.on_composer_edited();
                 state.set_info_toast("Quoted selection into composer.");
             } else {

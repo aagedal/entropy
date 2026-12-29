@@ -860,6 +860,7 @@ impl Composer {
         self.cursor = remove_start.min(self.text.len());
         self.pasted_blocks
             .retain(|(chip, _)| self.text.contains(chip.as_str()));
+        self.history_idx = None;
         self.bump_text_gen();
         true
     }
@@ -884,6 +885,7 @@ impl Composer {
         };
         self.text.push_str(&insertion);
         self.cursor = self.text.len();
+        self.history_idx = None;
         self.bump_text_gen();
     }
 
@@ -1148,7 +1150,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("search", "[query]", "Full-text search across saved project sessions", false),
     ("tasks", "[clear]", "Show or clear the active session task checklist", false),
     ("web-search", "[on|off|status]", "Enable, disable, or inspect opt-in web search (default: duckduckgo)", false),
-    ("memory", "[add|edit|clear]", "View, add to, edit, or clear .entropy/MEMORY.md", false),
+    ("memory", "[add|review|edit|clear]", "View, add to, review, edit, or clear .entropy/MEMORY.md", false),
     ("learn", "[focus]", "Distill durable project lessons from this session into .entropy/MEMORY.md", false),
     ("continue", "", "Resume an interrupted turn (replays safe read-only calls)", false),
     ("new", "", "Start a fresh session", false),
@@ -1168,7 +1170,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("attach", "<path>", "Attach a PNG/JPEG/WebP/GIF image to next message", true),
     ("detach", "", "Clear pending image attachments", false),
     ("tools", "[preset|all|errors|none|zen]", "Open tools & presets overlay (read-only on external harnesses) or filter tool cards", false),
-    ("sidebar", "[show|hide]", "Toggle docked right-hand Sub-agents / Commands sidebars (F7)", false),
+    ("sidebar", "[show|hide|files]", "Toggle docked right-hand Sub-agents, Commands, or Changed-Files sidebars (F7)", false),
     ("fold", "[all|none|N]", "Fold or expand completed multi-step turns", false),
     ("stash", "[pop]", "Stash or restore the current composer draft", false),
     ("mcp", "[auth <server>|reconnect]", "Inspect, OAuth-login, or reconnect MCP servers", false),
@@ -1261,6 +1263,7 @@ const REVIEW_OPTIONS: &[(&str, &str)] = &[
 const MEMORY_OPTIONS: &[(&str, &str, bool)] = &[
     ("show", "Display current .entropy/MEMORY.md and token usage", false),
     ("add", "Append a compact note to .entropy/MEMORY.md", true),
+    ("review", "Inspect, approve, or dismiss staged memory/skill suggestions", false),
     ("edit", "Open .entropy/MEMORY.md in $EDITOR", false),
     ("clear", "Delete .entropy/MEMORY.md (0 prompt tokens)", false),
 ];
@@ -1581,6 +1584,85 @@ impl AppState {
                             needs_more_input: false,
                         })
                         .collect();
+                }
+                "persistent" => {
+                    const PERSISTENT_OPTS: &[(&str, &str)] = &[
+                        ("on", "Enable persistent edit-verification nudges before stopping"),
+                        ("off", "Disable persistent mode"),
+                    ];
+                    return PERSISTENT_OPTS
+                        .iter()
+                        .filter(|(opt, _)| arg_q.is_empty() || opt.contains(&arg_q))
+                        .map(|(opt, desc)| SlashSuggestion {
+                            insert: format!("/persistent {opt}"),
+                            label: format!("/persistent {opt}"),
+                            arg_hint: String::new(),
+                            description: (*desc).to_string(),
+                            badge: Some("Mode".into()),
+                            needs_more_input: false,
+                        })
+                        .collect();
+                }
+                "vim" => {
+                    const VIM_OPTS: &[(&str, &str)] = &[
+                        ("on", "Enable modal Vim Normal/Insert composer keybindings"),
+                        ("off", "Disable modal Vim composer keybindings"),
+                        ("copy", "Enter Vim transcript copy & quote mode (Alt+V / F8)"),
+                    ];
+                    return VIM_OPTS
+                        .iter()
+                        .filter(|(opt, _)| arg_q.is_empty() || opt.contains(&arg_q))
+                        .map(|(opt, desc)| SlashSuggestion {
+                            insert: format!("/vim {opt}"),
+                            label: format!("/vim {opt}"),
+                            arg_hint: String::new(),
+                            description: (*desc).to_string(),
+                            badge: Some("Vim".into()),
+                            needs_more_input: false,
+                        })
+                        .collect();
+                }
+                "sidebar" => {
+                    const SIDEBAR_OPTS: &[(&str, &str)] = &[
+                        ("show", "Show docked right-hand sidebars"),
+                        ("hide", "Hide docked right-hand sidebars"),
+                        ("files", "Toggle the live Changed-Files sidebar"),
+                    ];
+                    return SIDEBAR_OPTS
+                        .iter()
+                        .filter(|(opt, _)| arg_q.is_empty() || opt.contains(&arg_q))
+                        .map(|(opt, desc)| SlashSuggestion {
+                            insert: format!("/sidebar {opt}"),
+                            label: format!("/sidebar {opt}"),
+                            arg_hint: String::new(),
+                            description: (*desc).to_string(),
+                            badge: Some("View".into()),
+                            needs_more_input: false,
+                        })
+                        .collect();
+                }
+                "automations" | "automation" => {
+                    let mut items = Vec::new();
+                    for a in &self.config.automations {
+                        let insert = format!("/automations run {}", a.name);
+                        if arg_q.is_empty()
+                            || format!("run {}", a.name).to_ascii_lowercase().contains(&arg_q)
+                        {
+                            items.push(SlashSuggestion {
+                                insert,
+                                label: format!("/automations run {}", a.name),
+                                arg_hint: String::new(),
+                                description: format!(
+                                    "{} · {}",
+                                    if a.enabled { "enabled" } else { "disabled" },
+                                    a.schedule
+                                ),
+                                badge: Some("Auto".into()),
+                                needs_more_input: false,
+                            });
+                        }
+                    }
+                    return items;
                 }
                 "minimal" | "minimal-context" => {
                     const MINIMAL_OPTIONS: &[(&str, &str)] = &[

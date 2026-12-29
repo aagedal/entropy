@@ -9,7 +9,10 @@ mod worktree;
 mod tests;
 
 pub(crate) use cmd::apply_hardened_git_config;
-pub use cmd::{parse_porcelain_v2, probe_summary, status_short, status_summary};
+pub use cmd::{
+    parse_porcelain_v2, parse_porcelain_v2_with_files, probe_summary, probe_summary_with_files,
+    status_short, status_summary, status_summary_with_files,
+};
 #[cfg(test)]
 pub(crate) use diff_review::filter_git_diff_hidden_paths;
 pub(crate) use diff_review::{

@@ -1590,13 +1590,13 @@ pub(super) fn draw_transcript(
     {
         let label = match mode.visual {
             crate::state::VimVisualKind::None => {
-                " VIM COPY · hjkl/wb · v/V select · y yank · Enter open · q/Esc exit "
+                " VIM COPY · hjkl/wb · v/V select · y yank · Q quote · Enter open · q/Esc exit "
             }
             crate::state::VimVisualKind::Char => {
-                " VISUAL · hjkl/wb extend · y yank · Esc cancel "
+                " VISUAL · hjkl/wb extend · y yank · Q quote · Esc cancel "
             }
             crate::state::VimVisualKind::Line => {
-                " VISUAL LINE · j/k extend · y yank · Esc cancel "
+                " VISUAL LINE · j/k extend · y yank · Q quote · Esc cancel "
             }
         };
         let pill_w = (label.width() as u16).min(inner.width.saturating_sub(2));

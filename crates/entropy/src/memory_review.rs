@@ -54,10 +54,18 @@ impl PendingReviewQueue {
             return None;
         }
         let norm = trimmed.to_ascii_lowercase();
+        let target_matches = |a: &SuggestionTarget, b: &SuggestionTarget| match (a, b) {
+            (SuggestionTarget::ProjectMemory, SuggestionTarget::ProjectMemory) => true,
+            (
+                SuggestionTarget::Skill { name: na, .. },
+                SuggestionTarget::Skill { name: nb, .. },
+            ) => crate::skills::slugify(na) == crate::skills::slugify(nb),
+            _ => false,
+        };
         if self
             .items
             .iter()
-            .any(|i| i.target == target && i.content.trim().to_ascii_lowercase() == norm)
+            .any(|i| target_matches(&i.target, &target) && i.content.trim().to_ascii_lowercase() == norm)
         {
             return None;
         }

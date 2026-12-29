@@ -400,6 +400,16 @@ impl AppState {
         if !self.toolset_user_override {
             self.toolset = next_toolset;
         }
+        self.vim_composer_enabled = merged.vim_composer_enabled();
+        if !self.vim_composer_enabled {
+            self.composer_vim_normal = false;
+            self.composer_vim_pending_d = false;
+        }
+        self.accessible_mode = self.cli_overrides.accessible || merged.screen_reader_enabled();
+        if self.accessible_mode {
+            self.welcome_anim_remaining = 0;
+        }
+        self.files_sidebar_enabled = merged.show_files_sidebar_enabled();
         self.config = merged;
         self.slash_suggest_cache.borrow_mut().valid = false;
         let was_trusted = self.is_workspace_trusted();
@@ -709,9 +719,10 @@ impl AppState {
             custom_tools_len: self.config.tools.len(),
             edit_mode: self.config.edit_mode,
             workspace_trusted: self.is_workspace_trusted(),
-            compaction_buffer: eff_comp.buffer,
-            compaction_auto_compact_at: eff_comp.auto_compact_at,
+            compaction_buffer: eff_comp.buffer.clone(),
+            compaction_auto_compact_at: eff_comp.auto_compact_at.clone(),
             compaction_max_tokens: eff_comp.max_tokens,
+            compaction_background: eff_comp.background_enabled(),
             clear_before: self.chat.clear_before_index,
             auto_load_skills: self.config.auto_load_skills_enabled(),
         };
@@ -1806,23 +1817,98 @@ impl AppState {
             }
             "automations" | "automation" => {
                 let arg = rest.trim();
-                if let Some(name) = arg
-                    .strip_prefix("run ")
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
+                let mut parts = arg.split_whitespace();
+                let sub = parts.next().unwrap_or("");
+                let name = parts.collect::<Vec<_>>().join(" ");
+                if sub.eq_ignore_ascii_case("run") && !name.trim().is_empty() {
+                    let name = name.trim();
                     if let Some(auto) = self
                         .config
                         .automations
                         .iter()
                         .find(|a| a.name.eq_ignore_ascii_case(name))
+                        .cloned()
                     {
-                        let prompt = auto.prompt.clone();
+                        if !auto.enabled {
+                            self.push_notice(
+                                format!(
+                                    "Automation `{}` is disabled (`enabled = false`).",
+                                    auto.name
+                                ),
+                                true,
+                            );
+                            return CommandAction::None;
+                        }
+                        if let Err(err) = auto.validate() {
+                            self.push_notice(format!("Cannot run automation: {err}"), true);
+                            return CommandAction::None;
+                        }
+                        // Fail closed when the automation specifies a stricter sandbox or
+                        // approval policy than the active TUI session.
+                        if let Some(req_sb) = auto
+                            .sandbox
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let current_sb = self.sandbox.config_value();
+                            if !req_sb.eq_ignore_ascii_case("off")
+                                && !req_sb.eq_ignore_ascii_case(current_sb)
+                            {
+                                self.push_notice(
+                                    format!(
+                                        "Automation `{}` requires `sandbox = \"{req_sb}\"` (current session: `{current_sb}`). Run `entropy --automation {}` or switch sandbox first.",
+                                        auto.name, auto.name
+                                    ),
+                                    true,
+                                );
+                                return CommandAction::None;
+                            }
+                        }
+                        let mut override_notes = Vec::new();
+                        if let Some(p) = auto
+                            .profile
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            && self.connection.profile.as_deref() != Some(p)
+                        {
+                            override_notes.push(format!("profile={p}"));
+                        }
+                        if let Some(a) = auto
+                            .approvals
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let cur_app = match self.approvals {
+                                ApprovalPolicy::Commands => "commands",
+                                ApprovalPolicy::Everything => "everything",
+                                ApprovalPolicy::Never => "never",
+                            };
+                            if !a.eq_ignore_ascii_case(cur_app) {
+                                override_notes.push(format!("approvals={a}"));
+                            }
+                        }
+                        if let Some(ms) = auto.max_steps
+                            && ms != self.max_steps
+                        {
+                            override_notes.push(format!("max_steps={ms}"));
+                        }
+                        let suffix = if override_notes.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                " (using current session settings; run `entropy --automation {}` to apply {})",
+                                auto.name,
+                                override_notes.join(", ")
+                            )
+                        };
                         self.push_notice(
-                            format!("Running automation `{}` ({})…", auto.name, auto.schedule),
+                            format!("Running automation `{}` ({}){suffix}…", auto.name, auto.schedule),
                             false,
                         );
-                        return CommandAction::SendPrompt(prompt);
+                        return CommandAction::SendPrompt(auto.prompt);
                     }
                     self.push_notice(
                         format!(
@@ -2486,9 +2572,69 @@ impl AppState {
                                     self.push_notice("Usage: /memory review approve <id>", true);
                                     return CommandAction::None;
                                 };
-                                match self.pending_reviews.approve(id, &self.workspace_root) {
-                                    Ok(msg) => self.push_notice(msg, false),
-                                    Err(e) => self.push_notice(format!("{e:#}"), true),
+                                if !self.capabilities.edits {
+                                    self.push_notice(
+                                        "Cannot approve memory/skill suggestions while file edits are disabled (Plan mode or `--no-edits`).",
+                                        true,
+                                    );
+                                    return CommandAction::None;
+                                }
+                                let target_check = self
+                                    .pending_reviews
+                                    .items()
+                                    .iter()
+                                    .find(|i| i.id == id)
+                                    .map(|i| i.target.clone());
+                                if let Some(target) = target_check {
+                                    let rules = self.config.permissions.path_boundary_rules();
+                                    let rel = match &target {
+                                        entropy::SuggestionTarget::ProjectMemory => {
+                                            std::path::PathBuf::from(".entropy/MEMORY.md")
+                                        }
+                                        entropy::SuggestionTarget::Skill { name, .. } => {
+                                            std::path::PathBuf::from(format!(
+                                                ".entropy/skills/{}/SKILL.md",
+                                                skills::slugify(name)
+                                            ))
+                                        }
+                                    };
+                                    let abs = self.workspace_root.join(&rel);
+                                    let roots = [self.workspace_root.clone()];
+                                    if let Some(pat) = rules.matching_hidden_rule(&abs, &roots) {
+                                        self.push_notice(
+                                            format!(
+                                                "Blocked: `{}` matches permissions.hidden_paths (`{pat}`).",
+                                                rel.display()
+                                            ),
+                                            true,
+                                        );
+                                        return CommandAction::None;
+                                    }
+                                    if let Some(pat) = rules.matching_write_protected_rule(&abs, &roots) {
+                                        self.push_notice(
+                                            format!(
+                                                "Blocked: `{}` matches permissions.write_protected_paths (`{pat}`).",
+                                                rel.display()
+                                            ),
+                                            true,
+                                        );
+                                        return CommandAction::None;
+                                    }
+                                    let is_skill = matches!(
+                                        target,
+                                        entropy::SuggestionTarget::Skill { .. }
+                                    );
+                                    match self.pending_reviews.approve(id, &self.workspace_root) {
+                                        Ok(msg) => {
+                                            if is_skill {
+                                                self.refresh_skills();
+                                            }
+                                            self.push_notice(msg, false);
+                                        }
+                                        Err(e) => self.push_notice(format!("{e:#}"), true),
+                                    }
+                                } else {
+                                    self.push_notice(format!("No pending review item #{id}."), true);
                                 }
                             }
                             "dismiss" | "reject" | "drop" => {
@@ -3334,22 +3480,6 @@ impl AppState {
                         self.files_sidebar_enabled = !self.files_sidebar_enabled;
                         if self.files_sidebar_enabled {
                             self.sidebar_hidden = false;
-                            // Refresh changed files snapshot immediately if in a git repo.
-                            let root = self.workspace_root.clone();
-                            let output = std::process::Command::new("git")
-                                .args(["-C", &root.to_string_lossy(), "status", "--short"])
-                                .output()
-                                .ok()
-                                .filter(|o| o.status.success())
-                                .map(|o| {
-                                    String::from_utf8_lossy(&o.stdout)
-                                        .lines()
-                                        .map(str::to_string)
-                                        .take(40)
-                                        .collect::<Vec<_>>()
-                                })
-                                .unwrap_or_default();
-                            self.git_changed_files = output;
                         }
                         self.transcript_selection = None;
                         self.set_toast(if self.files_sidebar_enabled {
@@ -3357,7 +3487,11 @@ impl AppState {
                         } else {
                             "Changed-Files sidebar OFF."
                         });
-                        return CommandAction::None;
+                        return if self.files_sidebar_enabled {
+                            CommandAction::RefreshGit
+                        } else {
+                            CommandAction::None
+                        };
                     }
                     "" | "toggle" => self.sidebar_hidden = !self.sidebar_hidden,
                     _ => {
@@ -3796,6 +3930,12 @@ impl AppState {
                 self.refresh_skills();
                 let slug = skills::slugify(other);
                 if let Some(skill) = self.skills.iter().find(|s| s.name == slug).cloned() {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        let used_slug = skill.name.clone();
+                        handle.spawn_blocking(move || {
+                            skills::SkillUsageStore::record_default_use(&used_slug);
+                        });
+                    }
                     let prompt = skills::format_skill_prompt(&skill, rest);
                     CommandAction::SendPrompt(prompt)
                 } else {

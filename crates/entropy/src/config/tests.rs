@@ -1832,6 +1832,50 @@ background = false
             .iter()
             .any(|r| r.contains("compaction.auto_compact_at"))
     );
+
+    // Default `profile = "small9b"` must NOT bleed into non-profile connections (`effective_compaction(None)`),
+    // and profile `buffer` must clear global `auto_compact_at`.
+    let bleed_cfg: EntropyConfig = toml::from_str(
+        r#"
+profile = "small9b"
+
+[compaction]
+auto_compact_at = "65%"
+
+[profiles.small9b.compaction]
+auto_compact_at = "55%"
+max_tokens = 12000
+
+[profiles.claude.compaction]
+buffer = "10%"
+"#,
+    )
+    .unwrap();
+    let non_profile = bleed_cfg.effective_compaction(None);
+    assert_eq!(non_profile.auto_compact_at.as_deref(), Some("65%"));
+    assert_eq!(non_profile.max_tokens, None);
+
+    let claude_comp = bleed_cfg.effective_compaction(Some("claude"));
+    assert_eq!(claude_comp.buffer.as_deref(), Some("10%"));
+    assert_eq!(claude_comp.auto_compact_at, None);
+    let claude_budget =
+        crate::context::ContextBudget::for_window(100_000).with_compaction_config(&claude_comp);
+    assert!((claude_budget.compact_ratio - 0.90).abs() < 0.01);
+
+    // Explicit `auto_compact_at` + larger `max_tokens` must keep the stricter threshold.
+    let stricter = crate::context::ContextBudget::for_window(1_000_000).with_compaction_config(
+        &CompactionConfig {
+            buffer: None,
+            auto_compact_at: Some("40%".into()),
+            max_tokens: Some(600_000),
+            background: None,
+        },
+    );
+    assert!(
+        (395_000..=405_000).contains(&stricter.compact_threshold()),
+        "max_tokens=600k must not raise explicit auto_compact_at=40% (400k), got {}",
+        stricter.compact_threshold()
+    );
 }
 
 #[test]

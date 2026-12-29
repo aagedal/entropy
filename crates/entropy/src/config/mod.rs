@@ -614,11 +614,18 @@ fn validate_config_warnings(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        && is_external_harness_target(prof)
     {
-        warnings.push(format!(
-            "`[subagent].profile = \"{prof}\"` in {source_label} refers to an external CLI harness, which cannot back native sub-agents; use an HTTP model profile instead."
-        ));
+        if is_external_harness_target(prof) {
+            warnings.push(format!(
+                "`[subagent].profile = \"{prof}\"` in {source_label} refers to an external CLI harness, which cannot back native sub-agents; use an HTTP model profile instead."
+            ));
+        } else if !cfg.profiles.contains_key(prof)
+            && crate::models::find_provider_preset(prof).is_none()
+        {
+            warnings.push(format!(
+                "`[subagent].profile = \"{prof}\"` in {source_label} does not match any `[profiles.*]` or built-in provider preset."
+            ));
+        }
     }
     if let Some(prof) = cfg
         .classifier
@@ -626,11 +633,31 @@ fn validate_config_warnings(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        && is_external_harness_target(prof)
     {
-        warnings.push(format!(
-            "`[classifier].profile = \"{prof}\"` in {source_label} refers to an external CLI harness, which cannot back `[classifier]` HTTP calls; use an HTTP model profile instead."
-        ));
+        if is_external_harness_target(prof) {
+            warnings.push(format!(
+                "`[classifier].profile = \"{prof}\"` in {source_label} refers to an external CLI harness, which cannot back `[classifier]` HTTP calls; use an HTTP model profile instead."
+            ));
+        } else if !cfg.profiles.contains_key(prof)
+            && crate::models::find_provider_preset(prof).is_none()
+        {
+            warnings.push(format!(
+                "`[classifier].profile = \"{prof}\"` in {source_label} does not match any `[profiles.*]` or built-in provider preset."
+            ));
+        }
+    }
+    let mut seen_automations = std::collections::HashSet::new();
+    for auto in &cfg.automations {
+        let lower_name = auto.name.trim().to_ascii_lowercase();
+        if !lower_name.is_empty() && !seen_automations.insert(lower_name) {
+            warnings.push(format!(
+                "Duplicate `[[automations]]` name `{}` in {source_label}.",
+                auto.name
+            ));
+        }
+        if let Err(err) = auto.validate() {
+            warnings.push(format!("Invalid `[[automations]]` in {source_label}: {err}."));
+        }
     }
     for (srv_name, srv) in &cfg.mcp {
         if let Some(oauth) = srv.oauth.as_ref()
@@ -1013,6 +1040,18 @@ impl EntropyConfig {
                 let keys: Vec<&str> = prof.env.keys().map(String::as_str).collect();
                 details.push(format!("env=[{}]", keys.join(", ")));
             }
+            if prof.api_key.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                details.push("api_key=<redacted>".into());
+            }
+            if !prof.extra_body.is_empty() {
+                details.push(format!("extra_body={} key(s)", prof.extra_body.len()));
+            }
+            if !prof.toolset.is_empty() {
+                details.push("toolset=<custom>".into());
+            }
+            if !prof.compaction.is_empty() {
+                details.push("compaction=<custom>".into());
+            }
             if details.is_empty() {
                 sensitive.push(format!("[profiles.{name}]"));
             } else {
@@ -1252,10 +1291,33 @@ impl EntropyConfig {
         }
         // Scheduled automations.
         for auto in &self.automations {
-            sensitive.push(format!(
-                "[[automations]] `{}` ({})",
-                auto.name, auto.schedule
-            ));
+            let mut details = Vec::new();
+            if let Some(p) = auto.profile.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                details.push(format!("profile={p}"));
+            }
+            if let Some(sb) = auto.sandbox.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                details.push(format!("sandbox={sb}"));
+            }
+            if let Some(app) = auto.approvals.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                details.push(format!("approvals={app}"));
+            }
+            if let Some(ms) = auto.max_steps {
+                details.push(format!("max_steps={ms}"));
+            }
+            let prompt_preview = crate::tools::clip(auto.prompt.trim(), 60);
+            if !prompt_preview.is_empty() {
+                details.push(format!("prompt={prompt_preview:?}"));
+            }
+            if details.is_empty() {
+                sensitive.push(format!("[[automations]] `{}` ({})", auto.name, auto.schedule));
+            } else {
+                sensitive.push(format!(
+                    "[[automations]] `{}` ({}; {})",
+                    auto.name,
+                    auto.schedule,
+                    details.join(", ")
+                ));
+            }
         }
 
         // Sub-agent endpoint redirection vs. safe budget tuning.
@@ -1954,12 +2016,11 @@ impl EntropyConfig {
 
     /// Resolves effective `[compaction]` settings by layering any active
     /// `[profiles.<name>.compaction]` overrides on top of global `[compaction]`.
+    /// Passing `None` uses only top-level `[compaction]` so the default profile never bleeds into
+    /// non-profile connections (matching `effective_minimal_context_for_active_profile`).
     pub fn effective_compaction(&self, active_profile: Option<&str>) -> CompactionConfig {
         let mut merged = self.compaction.clone();
-        let profile_name = active_profile
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| self.profile.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+        let profile_name = active_profile.map(str::trim).filter(|s| !s.is_empty());
         if let Some(name) = profile_name
             && let Some(prof) = self.profiles.get(name)
             && !prof.compaction.is_empty()

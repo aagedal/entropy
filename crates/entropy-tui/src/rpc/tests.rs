@@ -128,6 +128,8 @@ async fn rpc_handles_prompt_interactive_approval_replay_and_state() {
         max_steps: 4,
         include_deltas: false,
         workspace_trusted: false,
+        persistent: false,
+        ssh_target: None,
     };
 
     let server = tokio::spawn(async move {
@@ -275,6 +277,8 @@ async fn rpc_continue_resumes_interrupted_turn_and_undo_restores_checkpoint() {
         max_steps: 4,
         include_deltas: false,
         workspace_trusted: false,
+        persistent: false,
+        ssh_target: None,
     };
 
     let server = tokio::spawn(async move {
@@ -386,6 +390,8 @@ async fn rpc_parity_commands_cover_mode_model_fork_rewind_context_and_mcp() {
         max_steps: 4,
         include_deltas: false,
         workspace_trusted: false,
+        persistent: false,
+        ssh_target: None,
     };
 
     let server = tokio::spawn(async move {
@@ -584,6 +590,8 @@ async fn rpc_worktree_patches_list_apply_and_discard() {
         max_steps: 4,
         include_deltas: false,
         workspace_trusted: false,
+        persistent: false,
+        ssh_target: None,
     };
 
     let (mut client_tx, server_rx) = tokio::io::duplex(65_536);
@@ -690,6 +698,8 @@ async fn rpc_exits_cleanly_on_stdout_broken_pipe() {
         max_steps: 4,
         include_deltas: false,
         workspace_trusted: false,
+        persistent: false,
+        ssh_target: None,
     };
 
     // Keep `client_tx` alive (no stdin EOF); the initial `ready` frame hits BrokenPipe and must
@@ -775,6 +785,8 @@ async fn rpc_compact_does_not_block_stop_and_tightening_approvals_clears_overrid
         max_steps: 4,
         include_deltas: false,
         workspace_trusted: false,
+        persistent: false,
+        ssh_target: None,
     };
 
     let (mut client_tx, server_rx) = tokio::io::duplex(64 * 1024);
@@ -921,6 +933,8 @@ async fn rpc_broken_stdout_cancels_active_turn_instead_of_bypassing_cleanup() {
         max_steps: 4,
         include_deltas: false,
         workspace_trusted: false,
+        persistent: false,
+        ssh_target: None,
     };
 
     let (mut client_tx, server_rx) = tokio::io::duplex(64 * 1024);
@@ -1125,6 +1139,8 @@ async fn rpc_mcp_read_resource_and_get_prompt_respect_runtime_mode_and_sandbox()
         max_steps: 4,
         include_deltas: false,
         workspace_trusted: false,
+        persistent: false,
+        ssh_target: None,
     };
 
     let (mut client_tx, server_rx) = tokio::io::duplex(64 * 1024);
@@ -1270,6 +1286,8 @@ async fn rpc_mcp_read_resource_and_get_prompt_respect_runtime_mode_and_sandbox()
         max_steps: 4,
         include_deltas: false,
         workspace_trusted: false,
+        persistent: false,
+        ssh_target: None,
     };
     let empty_mgr = McpManager::connect_all(&BTreeMap::new(), &dir).await;
     // Under `workspace-net`, HTTP is allowed while unsandboxed stdio is disallowed (both explicit and matched).
@@ -1379,6 +1397,8 @@ async fn rpc_set_mode_and_set_sandbox_do_not_block_stdin_loop_on_slow_mcp_connec
         max_steps: 4,
         include_deltas: false,
         workspace_trusted: false,
+        persistent: false,
+        ssh_target: None,
     };
 
     let (mut client_tx, server_rx) = tokio::io::duplex(64 * 1024);
@@ -1521,6 +1541,8 @@ async fn rpc_quit_cancels_inflight_side_chat_without_stalling() {
         max_steps: 4,
         include_deltas: false,
         workspace_trusted: true,
+        persistent: false,
+        ssh_target: None,
     };
 
     let (mut client_tx, server_rx) = tokio::io::duplex(64 * 1024);
@@ -1591,6 +1613,8 @@ fn rpc_effective_toolset_intersects_plan_mode_with_base_except_minimal() {
         max_steps: 4,
         include_deltas: false,
         workspace_trusted: false,
+        persistent: false,
+        ssh_target: None,
     };
 
     // ChatOnly stays 0 tools in Plan mode.

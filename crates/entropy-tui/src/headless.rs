@@ -316,6 +316,8 @@ pub(crate) async fn run_headless(
     output: OutputFormat,
     max_steps: usize,
     workspace_trusted: bool,
+    persistent: bool,
+    ssh_target: Option<entropy::SshTarget>,
 ) -> anyhow::Result<()> {
     let jsonl_sink = (output == OutputFormat::Jsonl).then(|| Arc::new(JsonlSink::stdout()));
     run_headless_with_jsonl_sink(
@@ -331,6 +333,8 @@ pub(crate) async fn run_headless(
         jsonl_sink,
         max_steps,
         workspace_trusted,
+        persistent,
+        ssh_target,
     )
     .await
 }
@@ -349,6 +353,8 @@ pub(crate) async fn run_headless_with_jsonl_sink(
     jsonl_sink: Option<Arc<JsonlSink>>,
     max_steps: usize,
     workspace_trusted: bool,
+    persistent: bool,
+    ssh_target: Option<entropy::SshTarget>,
 ) -> anyhow::Result<()> {
     let started_at = Instant::now();
     let chat_id = chat.id.clone();
@@ -541,6 +547,17 @@ pub(crate) async fn run_headless_with_jsonl_sink(
             workspace_trusted,
         )
     };
+    let (ssh_runner, ssh_fs) = match ssh_target {
+        Some(target) => (
+            Some(Arc::new(entropy::SshCommandRunner::new(target.clone()))
+                as Arc<dyn entropy::CommandRunner>),
+            Some(Arc::new(entropy::SshHostFileSystem::new(
+                target,
+                workspace_root.clone(),
+            )) as Arc<dyn entropy::HostFileSystem>),
+        ),
+        None => (None, None),
+    };
     let mut cfg = match build_turn_config_with_host(
         &project_name,
         &project_id,
@@ -560,9 +577,9 @@ pub(crate) async fn run_headless_with_jsonl_sink(
         None,
         true,
         TurnHostOverrides {
-            host_fs: None,
-            runner: None,
-            external_runner: false,
+            host_fs: ssh_fs,
+            runner: ssh_runner.clone(),
+            external_runner: ssh_runner.is_some(),
             workspace_trusted,
             goal: chat.goal.clone(),
             pending_mcp: None,
@@ -581,6 +598,7 @@ pub(crate) async fn run_headless_with_jsonl_sink(
         }
     };
     cfg.max_steps = max_steps;
+    cfg.persistent = persistent;
 
     let sink: Arc<dyn EventSink> = match &jsonl_sink {
         Some(js) => js.clone(),

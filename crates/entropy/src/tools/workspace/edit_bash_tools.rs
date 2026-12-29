@@ -751,10 +751,14 @@ impl Workspace {
             .unwrap_or(false);
 
         let (shown, existed, before, final_content) = if let Some(host_fs) = &self.host_fs {
+            let is_remote = host_fs.is_remote();
             let resolver = Arc::clone(&self.resolver);
             let (root, path, shown, existed_on_disk, disk_before) =
                 tokio::task::spawn_blocking(move || {
                     let (root, path, shown) = resolver.resolve_writable(&raw_path)?;
+                    if is_remote {
+                        return Ok((root, path, shown, false, None));
+                    }
                     if std::fs::symlink_metadata(&path)
                         .is_ok_and(|m| m.file_type().is_symlink())
                     {
@@ -774,7 +778,7 @@ impl Workspace {
             let before_bytes = match host_fs.read_text_file(&path).await {
                 Ok(Some(text)) => Some(text.into_bytes()),
                 Ok(None) => disk_before,
-                Err(e) if is_host_fs_cancelled_err(&e) => {
+                Err(e) if is_remote || is_host_fs_cancelled_err(&e) => {
                     return Err(format!("{shown}: {e}"));
                 }
                 Err(_) => disk_before,

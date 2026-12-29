@@ -480,11 +480,25 @@ impl CompactionConfig {
     }
 
     pub fn merge(&mut self, other: Self) {
+        let has_buf = other
+            .buffer
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_at = other
+            .auto_compact_at
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
         if let Some(buf) = other.buffer.filter(|s| !s.trim().is_empty()) {
             self.buffer = Some(buf);
+            if !has_at {
+                self.auto_compact_at = None;
+            }
         }
         if let Some(at) = other.auto_compact_at.filter(|s| !s.trim().is_empty()) {
             self.auto_compact_at = Some(at);
+            if !has_buf {
+                self.buffer = None;
+            }
         }
         if other.max_tokens.is_some() {
             self.max_tokens = other.max_tokens;

@@ -101,8 +101,28 @@ fn extract_chat_segments(chat: &Chat) -> Vec<(&'static str, String)> {
     segs
 }
 
+fn tokenize_query(query: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw_word in query.split_whitespace() {
+        let has_wildcard = raw_word.ends_with('*');
+        let core = raw_word.trim_end_matches('*');
+        let toks = tokenize(core);
+        let last_idx = toks.len().saturating_sub(1);
+        for (i, mut tok) in toks.into_iter().enumerate() {
+            if has_wildcard && i == last_idx {
+                tok.push('*');
+            }
+            if seen.insert(tok.clone()) {
+                out.push(tok);
+            }
+        }
+    }
+    out
+}
+
 fn build_snippet(text: &str, terms: &[String]) -> String {
-    let lower = text.to_ascii_lowercase();
+    let lower = text.to_lowercase();
     let best_byte = terms
         .iter()
         .filter_map(|t| {
@@ -135,15 +155,11 @@ pub fn search_sessions_bm25(
     if trimmed.is_empty() || limit == 0 {
         return Vec::new();
     }
-    let raw_terms: Vec<String> = trimmed
-        .split_whitespace()
-        .map(|t| t.to_ascii_lowercase())
-        .filter(|t| t.trim_end_matches('*').len() >= 2)
-        .collect();
+    let raw_terms = tokenize_query(trimmed);
     if raw_terms.is_empty() {
         return Vec::new();
     }
-    let phrase = trimmed.to_ascii_lowercase();
+    let phrase = trimmed.to_lowercase();
 
     let summaries = store.list(project);
     let mut docs: Vec<IndexedDoc> = Vec::new();
@@ -186,7 +202,7 @@ pub fn search_sessions_bm25(
             segments,
             tf,
             doc_len,
-            lower_full: full.to_ascii_lowercase(),
+            lower_full: full.to_lowercase(),
         });
     }
 
@@ -196,12 +212,25 @@ pub fn search_sessions_bm25(
     let n_docs = docs.len() as f64;
     let avg_dl = (docs.iter().map(|d| d.doc_len).sum::<usize>() as f64 / n_docs).max(1.0);
 
+    // Precompute actual document frequency for any prefix terms (`term*`).
+    let prefix_df: HashMap<&str, usize> = raw_terms
+        .iter()
+        .filter_map(|t| t.strip_suffix('*'))
+        .map(|prefix| {
+            let count = docs
+                .iter()
+                .filter(|d| d.tf.keys().any(|k| k.starts_with(prefix)))
+                .count();
+            (prefix, count)
+        })
+        .collect();
+
     let mut hits: Vec<SessionSearchHit> = Vec::new();
     for doc in &docs {
         let mut score = 0.0f64;
         for term in &raw_terms {
             if let Some(prefix) = term.strip_suffix('*') {
-                // Prefix match across document vocabulary.
+                // Prefix match across document vocabulary using actual corpus DF.
                 let matched_tf: usize = doc
                     .tf
                     .iter()
@@ -209,8 +238,9 @@ pub fn search_sessions_bm25(
                     .map(|(_, &v)| v)
                     .sum();
                 if matched_tf > 0 {
+                    let df_p = (*prefix_df.get(prefix).unwrap_or(&1)).max(1) as f64;
+                    let idf = ((n_docs - df_p + 0.5) / (df_p + 0.5) + 1.0).ln().max(0.1);
                     let tf_f = matched_tf as f64;
-                    let idf = ((n_docs + 1.0) / 2.0).ln().max(0.5);
                     score += idf
                         * (tf_f * (BM25_K1 + 1.0))
                         / (tf_f + BM25_K1 * (1.0 - BM25_B + BM25_B * (doc.doc_len as f64 / avg_dl)));
@@ -235,7 +265,7 @@ pub fn search_sessions_bm25(
             .segments
             .iter()
             .max_by_key(|(role, text)| {
-                let lower = text.to_ascii_lowercase();
+                let lower = text.to_lowercase();
                 let hits_in_seg = raw_terms
                     .iter()
                     .filter(|t| lower.contains(t.trim_end_matches('*')))
@@ -384,16 +414,19 @@ impl ToolProvider for SessionSearchProvider {
             }
             let mut out = format!("Matched {} past session(s) for `{query}`:\n", hits.len());
             for (i, h) in hits.iter().enumerate() {
-                let snippet = if let Some(m) = &masker {
-                    m.mask(&h.snippet).into_owned()
+                let (title, snippet) = if let Some(m) = &masker {
+                    (
+                        m.mask(&h.title).into_owned(),
+                        m.mask(&h.snippet).into_owned(),
+                    )
                 } else {
-                    h.snippet.clone()
+                    (h.title.clone(), h.snippet.clone())
                 };
                 out.push_str(&format!(
                     "{}. [{}] \"{}\" (score {:.2}, {})\n   {}\n",
                     i + 1,
                     h.chat_id,
-                    h.title,
+                    title,
                     h.score,
                     h.role,
                     snippet
@@ -441,6 +474,39 @@ mod tests {
             .await;
         assert!(res.contains(&c1.id), "{res}");
         assert!(res.contains("Seatbelt"), "{res}");
+
+        // Hyphenated, file-path, Rust-path, and Unicode uppercase queries must match,
+        // and secrets inside `chat.title` must be masked by `SessionSearchProvider`.
+        let mut c3 = Chat::new("proj");
+        c3.title = "Debug llama-server token sk-secret-1234567890abcdef".into();
+        c3.messages.push(json!({
+            "role": "user",
+            "content": "Check src/auth.rs and Chat::fork for Über handling"
+        }));
+        store.save(&mut c3).unwrap();
+
+        let hyphen_hits = search_sessions_bm25(&store, "proj", "llama-server src/auth.rs", 5, None);
+        assert_eq!(hyphen_hits.len(), 1);
+        assert_eq!(hyphen_hits[0].chat_id, c3.id);
+
+        let unicode_hits = search_sessions_bm25(&store, "proj", "Chat::fork ÜBER", 5, None);
+        assert_eq!(unicode_hits.len(), 1);
+        assert_eq!(unicode_hits[0].chat_id, c3.id);
+
+        let masker = Arc::new(SecretMasker::from_provider_env(
+            &[],
+            &[("TEST_KEY", "sk-secret-1234567890abcdef")],
+        ));
+        let masked_provider = SessionSearchProvider::new(store.clone(), "proj")
+            .with_secret_masker(masker);
+        let (_tx2, rx2) = watch::channel(false);
+        let masked_res = masked_provider
+            .run("session_search", r#"{"query":"llama-server"}"#, rx2, None)
+            .await;
+        assert!(
+            !masked_res.contains("sk-secret-1234567890abcdef"),
+            "secret in chat title must be masked: {masked_res}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

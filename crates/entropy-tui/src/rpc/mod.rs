@@ -226,6 +226,8 @@ pub struct RpcConfig {
     pub max_steps: usize,
     pub include_deltas: bool,
     pub workspace_trusted: bool,
+    pub persistent: bool,
+    pub ssh_target: Option<entropy::SshTarget>,
 }
 
 /// Runs bidirectional JSONL RPC over process stdin/stdout.
@@ -926,11 +928,14 @@ where
                     }
 
                     RpcCommand::Context => {
+                        let eff_comp = cfg
+                            .config
+                            .effective_compaction(cfg.connection.profile.as_deref());
                         let budget = ContextBudget::for_window_and_wire(
                             cfg.connection.context_window,
                             cfg.connection.wire,
                         )
-                        .with_compaction_config(&cfg.config.compaction);
+                        .with_compaction_config(&eff_comp);
                         let mut active = context::active_messages(&chat);
                         context::reapply_existing_pruning_stubs(
                             &mut active,
@@ -1417,6 +1422,8 @@ where
                         let prev_compaction = chat.compaction.clone();
                         let prev_clear_before = chat.clear_before_index;
                         let prev_prune_state = chat.prune_state.clone();
+                        let prev_frozen_prompt = chat.frozen_system_prompt.clone();
+                        let prev_last_prompt = chat.last_system_prompt.clone();
                         chat.messages.truncate(target);
                         if chat
                             .compaction
@@ -1432,11 +1439,15 @@ where
                             chat.clear_before_index = None;
                         }
                         chat.prune_state = Default::default();
+                        chat.frozen_system_prompt = None;
+                        chat.last_system_prompt = None;
                         if let Err(e) = cfg.store.save(&mut chat) {
                             chat.messages = prev_messages;
                             chat.compaction = prev_compaction;
                             chat.clear_before_index = prev_clear_before;
                             chat.prune_state = prev_prune_state;
+                            chat.frozen_system_prompt = prev_frozen_prompt;
+                            chat.last_system_prompt = prev_last_prompt;
                             if restore_files {
                                 let _ = cfg
                                     .store
@@ -1486,7 +1497,9 @@ where
                         active_turn = true;
                         let store = cfg.store.clone();
                         let endpoint = cfg.connection.endpoint();
-                        let compaction_cfg = cfg.config.compaction.clone();
+                        let compaction_cfg = cfg
+                            .config
+                            .effective_compaction(cfg.connection.profile.as_deref());
                         let mut chat_clone = chat.clone();
                         let chat_id = chat_clone.id.clone();
                         let sessions_for_task = sessions.clone();
@@ -2224,10 +2237,21 @@ fn spawn_rpc_turn(
             cfg.workspace_trusted,
         )
     };
+    let (ssh_runner, ssh_fs) = match cfg.ssh_target.clone() {
+        Some(target) => (
+            Some(Arc::new(entropy::SshCommandRunner::new(target.clone()))
+                as Arc<dyn entropy::CommandRunner>),
+            Some(Arc::new(entropy::SshHostFileSystem::new(
+                target,
+                cfg.workspace_root.clone(),
+            )) as Arc<dyn entropy::HostFileSystem>),
+        ),
+        None => (None, None),
+    };
     let host_overrides = crate::TurnHostOverrides {
-        host_fs: None,
-        runner: host_runner,
-        external_runner: false,
+        host_fs: ssh_fs,
+        runner: ssh_runner.clone().or(host_runner),
+        external_runner: ssh_runner.is_some(),
         workspace_trusted: cfg.workspace_trusted,
         goal: chat.goal.clone(),
         pending_mcp,
@@ -2263,6 +2287,7 @@ fn spawn_rpc_turn(
     };
     turn_cfg.max_steps = cfg.max_steps.clamp(1, MAX_STEPS * 4);
     turn_cfg.ask_user = eff_toolset.ask_user && !turn_cfg.minimal_context;
+    turn_cfg.persistent = cfg.persistent;
 
     let mut chat_clone = chat.clone();
     let chat_id = chat_clone.id.clone();

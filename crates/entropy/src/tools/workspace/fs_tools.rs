@@ -114,12 +114,13 @@ impl Workspace {
             .map_or(1, |v| usize::try_from(v).unwrap_or(usize::MAX).max(1));
         let resolver = Arc::clone(&self.resolver);
         let eager_local_read = self.host_fs.is_none();
+        let remote_host_fs = self.host_fs.as_ref().is_some_and(|h| h.is_remote());
         let cancel_for_dir = cancel.clone();
         let (path, shown, dir_listing, eager_bytes, is_offloaded) =
             tokio::task::spawn_blocking(move || {
                 let path = resolver.resolve(&raw_path, Access::Read)?;
                 let shown = resolver.show(&path);
-                if path.is_dir() {
+                if !remote_host_fs && path.is_dir() {
                     let listing = if outline_flag {
                         outline_dir(&resolver, &path, dir_offset, byte_budget, &cancel_for_dir)?
                     } else {
@@ -146,21 +147,37 @@ impl Workspace {
         } else if let Some(host_fs) = &self.host_fs
             && !is_likely_image_path(&path)
             && !is_offloaded
-            && let Some(text) = host_fs
+        {
+            match host_fs
                 .read_text_file(&path)
                 .await
                 .map_err(|e| format!("{shown}: {e}"))?
-        {
-            if (text.len() as u64) > MAX_READ_FILE {
-                return Err(format!(
-                    "{shown} is too large to read ({} bytes)",
-                    text.len()
-                ));
+            {
+                Some(text) => {
+                    if (text.len() as u64) > MAX_READ_FILE {
+                        return Err(format!(
+                            "{shown} is too large to read ({} bytes)",
+                            text.len()
+                        ));
+                    }
+                    if outline_flag && self.lsp.is_some() {
+                        host_outline_text = Some(text.clone());
+                    }
+                    text.into_bytes()
+                }
+                None if host_fs.is_remote() => {
+                    return Err(format!("{shown}: file not found on remote host"));
+                }
+                None => {
+                    let read_path = path.clone();
+                    let read_shown = shown.clone();
+                    tokio::task::spawn_blocking(move || {
+                        read_bounded_file_bytes(&read_path, &read_shown)
+                    })
+                    .await
+                    .map_err(|e| format!("read task failed: {e}"))??
+                }
             }
-            if outline_flag && self.lsp.is_some() {
-                host_outline_text = Some(text.clone());
-            }
-            text.into_bytes()
         } else {
             let read_path = path.clone();
             let read_shown = shown.clone();

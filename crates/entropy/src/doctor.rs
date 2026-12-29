@@ -503,7 +503,8 @@ pub fn audit_workspace(
             detail: format!("Candidates to archive or remove: {}", archivable_names.join(", ")),
             suggestion: Some("Review with `/skills` and remove obsolete skills from `.entropy/skills/`.".into()),
         });
-    } else if !stale_names.is_empty() {
+    }
+    if !stale_names.is_empty() {
         findings.push(AuditFinding {
             severity: AuditSeverity::Tip,
             category: "Skills",

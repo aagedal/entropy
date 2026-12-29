@@ -639,7 +639,7 @@ impl AppState {
             last_mouse_click: None,
             auto_follow: true,
             tick: 0,
-            welcome_anim_remaining: if has_existing_messages {
+            welcome_anim_remaining: if has_existing_messages || accessible_mode {
                 0
             } else {
                 crate::ui::entropy_3d::LOOP_TICKS
@@ -719,6 +719,7 @@ impl AppState {
         }
         if cli_overrides.accessible {
             self.accessible_mode = true;
+            self.welcome_anim_remaining = 0;
         }
         if let Some(target) = cli_overrides.ssh_target.clone() {
             self.ssh_target = Some(target);
@@ -1008,7 +1009,8 @@ impl AppState {
     /// Returns `true` when the empty-chat welcome card is visible and can play the 3D Braille
     /// animation inline without an overlay.
     pub fn can_animate_welcome_card(&self) -> bool {
-        self.chat.messages.is_empty()
+        !self.accessible_mode
+            && self.chat.messages.is_empty()
             && self.streaming_content.is_empty()
             && self.streaming_reasoning.is_empty()
             && self.overlay.is_none()
@@ -2497,11 +2499,16 @@ impl AppState {
         self.chat = Chat::new(&self.project_id);
         self.open_thread_order = vec![self.chat.id.clone()];
         self.reset_transient_session_state(true, true);
+        self.persistent_mode = self.cli_overrides.persistent;
+        self.composer_vim_normal = false;
+        self.composer_vim_pending_d = false;
         self.composer.reset_for_context_switch("");
         self.on_composer_edited();
         self.emitted_message_count = 0;
         self.pending_images.clear();
+        self.pending_reviews.clear();
         self.git = None;
+        self.git_changed_files.clear();
         self.skills.clear();
         self.set_workspace_files(Vec::new());
         self.status_breakdown_cache.borrow_mut().take();

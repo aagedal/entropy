@@ -98,6 +98,7 @@ pub struct BackgroundThread {
     pub subagent_usage: TokenUsage,
     pub subagent_cost_usd: Option<f64>,
     pub persistent_runner: Option<(SandboxMode, Arc<entropy::PersistentShellRunner>)>,
+    pub persistent_mode: bool,
     pub folded_turns: HashSet<usize>,
     pub expanded_tool_calls: HashSet<String>,
     pub pending_images: Vec<ImageAttachment>,
@@ -504,6 +505,7 @@ impl AppState {
             subagent_usage: std::mem::take(&mut self.subagent_usage),
             subagent_cost_usd: self.subagent_cost_usd.take(),
             persistent_runner: self.persistent_runner.take(),
+            persistent_mode: std::mem::replace(&mut self.persistent_mode, self.cli_overrides.persistent),
             folded_turns: std::mem::take(&mut self.folded_turns),
             expanded_tool_calls: std::mem::take(&mut self.expanded_tool_calls),
             pending_images: std::mem::take(&mut self.pending_images),
@@ -566,6 +568,7 @@ impl AppState {
         self.subagent_usage = bg.subagent_usage;
         self.subagent_cost_usd = bg.subagent_cost_usd;
         self.persistent_runner = bg.persistent_runner;
+        self.persistent_mode = bg.persistent_mode;
         self.folded_turns = bg.folded_turns;
         self.expanded_tool_calls = bg.expanded_tool_calls;
         self.fold_state_gen = self.fold_state_gen.wrapping_add(1);
@@ -601,6 +604,8 @@ impl AppState {
     /// Clears non-thread-owned ephemeral UI caches when swapping the foreground thread.
     fn clear_foreground_ephemeral_ui(&mut self) {
         self.exit_transcript_copy_mode();
+        self.composer_vim_normal = false;
+        self.composer_vim_pending_d = false;
         self.streaming_content_gen = self.streaming_content_gen.wrapping_add(1);
         self.streaming_content_epoch = self.streaming_content_epoch.wrapping_add(1);
         self.streaming_reasoning_gen = self.streaming_reasoning_gen.wrapping_add(1);

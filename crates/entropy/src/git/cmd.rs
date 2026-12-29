@@ -363,9 +363,9 @@ async fn run_cmd_with_limit_and_stdin_inner(
     }
 }
 
-/// Fast synchronous Git summary probe (handy from blocking background threads),
-/// bounded to 5s wall-clock and 8 MiB stdout so a stalled repo cannot hang callers.
-pub fn probe_summary(dir: &Path) -> Option<GitSummary> {
+/// Fast synchronous Git summary + short changed-file list probe (handy from blocking background
+/// threads), bounded to 5s wall-clock and 8 MiB stdout so a stalled repo cannot hang callers.
+pub fn probe_summary_with_files(dir: &Path) -> Option<(GitSummary, Vec<String>)> {
     use std::io::Read as _;
     const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
     const MAX_PROBE_STDOUT_BYTES: u64 = 8 * 1024 * 1024;
@@ -423,11 +423,16 @@ pub fn probe_summary(dir: &Path) -> Option<GitSummary> {
     if !status.is_some_and(|st| st.success()) {
         return None;
     }
-    parse_porcelain_v2(&String::from_utf8_lossy(&stdout_bytes))
+    parse_porcelain_v2_with_files(&String::from_utf8_lossy(&stdout_bytes))
 }
 
-/// Async Git status summary.
-pub async fn status_summary(dir: &Path) -> Option<GitSummary> {
+/// Fast synchronous Git summary probe (handy from blocking background threads).
+pub fn probe_summary(dir: &Path) -> Option<GitSummary> {
+    probe_summary_with_files(dir).map(|(summary, _)| summary)
+}
+
+/// Async Git status summary + short changed-file list.
+pub async fn status_summary_with_files(dir: &Path) -> Option<(GitSummary, Vec<String>)> {
     let out = run_cmd(
         "git",
         &["status", "--porcelain=v2", "--branch"],
@@ -439,7 +444,12 @@ pub async fn status_summary(dir: &Path) -> Option<GitSummary> {
     if !out.status.success() {
         return None;
     }
-    parse_porcelain_v2(&String::from_utf8_lossy(&out.stdout))
+    parse_porcelain_v2_with_files(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Async Git status summary.
+pub async fn status_summary(dir: &Path) -> Option<GitSummary> {
+    status_summary_with_files(dir).await.map(|(summary, _)| summary)
 }
 
 /// Returns repo-root-relative `git status --short` lines (empty when working tree is clean).
@@ -463,13 +473,53 @@ pub async fn status_short(dir: &Path) -> anyhow::Result<Vec<String>> {
         .collect())
 }
 
-pub fn parse_porcelain_v2(raw: &str) -> Option<GitSummary> {
+fn porcelain_v2_short_entry(line: &str) -> Option<String> {
+    if let Some(rest) = line.strip_prefix("? ") {
+        return Some(format!("?? {}", rest.trim_end()));
+    }
+    let (prefix, skip_spaces) = if line.starts_with("1 ") {
+        ("1", 8usize)
+    } else if line.starts_with("2 ") {
+        ("2", 9usize)
+    } else if line.starts_with("u ") {
+        ("u", 10usize)
+    } else {
+        return None;
+    };
+    let mut spaces = 0usize;
+    let mut path_start = None;
+    for (idx, b) in line.bytes().enumerate() {
+        if b == b' ' {
+            spaces += 1;
+            if spaces == skip_spaces {
+                path_start = Some(idx + 1);
+                break;
+            }
+        }
+    }
+    let raw_path = line.get(path_start?..)?;
+    let path = if prefix == "2" {
+        raw_path.split('\t').next().unwrap_or(raw_path)
+    } else {
+        raw_path
+    };
+    let xy_raw = line.get(2..4).unwrap_or("??");
+    let mut xy = String::with_capacity(2);
+    for ch in xy_raw.chars() {
+        xy.push(if ch == '.' { ' ' } else { ch });
+    }
+    Some(format!("{xy} {}", path.trim_end()))
+}
+
+pub fn parse_porcelain_v2_with_files(raw: &str) -> Option<(GitSummary, Vec<String>)> {
+    const MAX_SHORT_FILES: usize = 40;
     let mut branch = String::new();
     let mut oid = String::new();
     let mut upstream = None;
     let mut dirty = 0usize;
     let mut ahead = 0usize;
     let mut behind = 0usize;
+    let mut changed_files = Vec::new();
 
     for line in raw.lines() {
         if let Some(rest) = line.strip_prefix("# branch.head ") {
@@ -491,6 +541,11 @@ pub fn parse_porcelain_v2(raw: &str) -> Option<GitSummary> {
             }
         } else if !line.starts_with('#') && !line.trim().is_empty() {
             dirty += 1;
+            if changed_files.len() < MAX_SHORT_FILES
+                && let Some(entry) = porcelain_v2_short_entry(line)
+            {
+                changed_files.push(entry);
+            }
         }
     }
 
@@ -507,12 +562,19 @@ pub fn parse_porcelain_v2(raw: &str) -> Option<GitSummary> {
         };
     }
 
-    Some(GitSummary {
-        branch,
-        detached,
-        upstream,
-        dirty,
-        ahead,
-        behind,
-    })
+    Some((
+        GitSummary {
+            branch,
+            detached,
+            upstream,
+            dirty,
+            ahead,
+            behind,
+        },
+        changed_files,
+    ))
+}
+
+pub fn parse_porcelain_v2(raw: &str) -> Option<GitSummary> {
+    parse_porcelain_v2_with_files(raw).map(|(summary, _)| summary)
 }

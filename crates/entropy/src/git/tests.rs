@@ -812,7 +812,7 @@ async fn apply_patch_enforces_subdirectory_containment_path_rules_and_in_memory_
     // 1. Patch modifying sibling directory outside subdirectory workspace `packages/app` MUST be rejected.
     std::fs::write(sibling.join("other.txt"), "escaped\n").unwrap();
     let diff_escape = std::process::Command::new("git")
-        .args(["diff"])
+        .args(["-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false", "diff"])
         .current_dir(&repo)
         .output()
         .unwrap()
@@ -837,7 +837,7 @@ async fn apply_patch_enforces_subdirectory_containment_path_rules_and_in_memory_
     // 2. Patch touching a write-protected or hidden path inside workspace MUST be rejected when rules are supplied.
     std::fs::write(sub_ws.join("tests/unit.rs"), "fn t() { /* modified */ }\n").unwrap();
     let diff_wp = std::process::Command::new("git")
-        .args(["diff"])
+        .args(["-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false", "diff"])
         .current_dir(&repo)
         .output()
         .unwrap()
@@ -865,7 +865,7 @@ async fn apply_patch_enforces_subdirectory_containment_path_rules_and_in_memory_
     //    even if the on-disk patch file is swapped with a malicious patch before apply (TOCTOU closed).
     std::fs::write(sub_ws.join("src/lib.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
     let diff_ok = std::process::Command::new("git")
-        .args(["diff"])
+        .args(["-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false", "diff"])
         .current_dir(&repo)
         .output()
         .unwrap()

@@ -1564,6 +1564,7 @@ pub(super) async fn spawn_acp_turn(
         }
     };
     turn_cfg.max_steps = cfg.max_steps.clamp(1, MAX_STEPS * 4);
+    turn_cfg.persistent = cfg.cli_overrides.persistent;
 
     let prompt_seq = next_acp_prompt_seq();
     let cancelled = Arc::new(AtomicBool::new(false));

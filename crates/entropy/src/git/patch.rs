@@ -123,14 +123,30 @@ fn collect_patch_header_paths(
             }
             continue;
         }
-        if let Some((prefix, rest)) = line
+        if let Some((default_prefix, rest)) = line
             .strip_prefix("--- ")
             .map(|r| ("a/", r))
             .or_else(|| line.strip_prefix("+++ ").map(|r| ("b/", r)))
         {
             let path_part = rest.split('\t').next().unwrap_or(rest);
             let unescaped = crate::subagent::unescape_git_diff_path(path_part);
-            let stripped = unescaped.strip_prefix(prefix).unwrap_or(&unescaped);
+            let stripped = if let Some(s) = unescaped.strip_prefix(default_prefix) {
+                s
+            } else if pending_diff_git.is_some_and(|hdr| {
+                // Support Git's `diff.mnemonicPrefix = true` single-letter prefixes (`i/`, `w/`,
+                // `c/`, `o/`) when the enclosing `diff --git` header uses them.
+                ["i/", "w/", "c/", "o/"].iter().any(|p| {
+                    unescaped.starts_with(p)
+                        && (hdr.starts_with(p)
+                            || hdr.starts_with(&format!("\"{p}"))
+                            || hdr.contains(&format!(" {p}"))
+                            || hdr.contains(&format!(" \"{p}")))
+                })
+            }) {
+                &unescaped[2..]
+            } else {
+                &unescaped
+            };
             if !stripped.is_empty() && stripped != "/dev/null" {
                 saw_explicit_path = true;
                 if seen.insert(stripped.to_string()) {
