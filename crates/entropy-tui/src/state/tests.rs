@@ -5807,5 +5807,27 @@ fn multithread_startup_broadcast_minimal_auto_allow_external_followup_and_endpoi
     assert!(built.env.is_empty());
     assert!(built.base_url.is_some());
 
+    // 5. Built-in slash commands and aliases stay synchronized with `is_reserved_skill_slug`
+    // and `is_exact_slash_command`.
+    for cmd in [
+        "entropy",
+        "stats",
+        "keys",
+        "shortcuts",
+        "keybindings",
+        "select",
+        "vim",
+        "threads",
+        "thread",
+        "export",
+    ] {
+        assert!(
+            entropy::skills::is_reserved_skill_slug(cmd),
+            "built-in slash command `{cmd}` must be reserved against skill shadowing"
+        );
+    }
+    assert!(state.is_exact_slash_command("/vim"));
+    assert!(state.is_exact_slash_command("/thread"));
+
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }

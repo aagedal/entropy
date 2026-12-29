@@ -133,6 +133,7 @@ enum ReasoningSummaryArg {
     Auto,
     Concise,
     Detailed,
+    #[value(alias = "off")]
     None,
 }
 
@@ -2006,6 +2007,7 @@ pub(crate) fn build_turn_config_with_host(
                     tools: vec![
                         "write".into(),
                         "edit".into(),
+                        "apply_patch".into(),
                         "bash".into(),
                         "lsp".into(),
                         "subagent".into(),

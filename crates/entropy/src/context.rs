@@ -776,35 +776,7 @@ fn for_model_with_wire_options(
 
 /// Validates that `raw` is a well-formed JSON object without building a full `serde_json::Value` DOM.
 fn is_valid_json_object_fast(raw: &str) -> bool {
-    struct JsonObjectValidator;
-    impl<'de> serde::de::Visitor<'de> for JsonObjectValidator {
-        type Value = ();
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a JSON object")
-        }
-        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-        where
-            A: serde::de::MapAccess<'de>,
-        {
-            while map
-                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
-                .is_some()
-            {}
-            Ok(())
-        }
-    }
-    struct OnlyObject;
-    impl<'de> serde::Deserialize<'de> for OnlyObject {
-        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-        where
-            D: serde::Deserializer<'de>,
-        {
-            deserializer.deserialize_map(JsonObjectValidator)?;
-            Ok(OnlyObject)
-        }
-    }
-    let trimmed = raw.trim();
-    trimmed.starts_with('{') && serde_json::from_str::<OnlyObject>(trimmed).is_ok()
+    crate::wire::is_valid_json_object(raw)
 }
 
 /// Builds the active message list sent to the model (after the system prompt), honoring any

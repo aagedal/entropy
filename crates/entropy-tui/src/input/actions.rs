@@ -378,10 +378,9 @@ pub(crate) fn dispatch_action(
                 return LoopEffect::None;
             };
             let prompt_info = mcp
-                .prompts()
-                .iter()
-                .find(|p| p.server == server && p.name == name)
-                .cloned();
+                .live_prompts()
+                .into_iter()
+                .find(|p| p.server == server && p.name == name);
             let parsed_args = parse_mcp_prompt_cli_args(&raw_args, prompt_info.as_ref());
             let label = format!("{server}:{name}");
             let mcp_seq = state.mcp_seq;

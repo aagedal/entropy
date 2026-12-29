@@ -1091,7 +1091,7 @@ impl AppState {
                 self.mcp_statuses = timed_out_statuses.unwrap_or_else(|| mgr.live_statuses());
                 let connected = self.mcp_statuses.iter().filter(|s| s.connected).count();
                 let tool_count = mgr.tool_count();
-                let prompt_count = mgr.prompts().len();
+                let prompt_count = mgr.prompt_count();
                 self.mcp_manager = Some(mgr);
                 self.mcp_pending = None;
                 self.slash_suggest_cache.borrow_mut().valid = false;

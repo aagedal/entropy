@@ -16,7 +16,7 @@
     },
     "provider": {
       "type": "string",
-      "description": "Active built-in provider preset (e.g. openai, anthropic, openrouter, gemini, deepseek, groq, cerebras, xai, mistral, moonshot, zai, minimax, dashscope, together, fireworks, nvidia, sambanova, deepinfra, nebius, huggingface, vercel, github-models, chutes, venice, baseten, ollama-cloud, superviser, llama-server, lmstudio, ollama, omlx, unsloth)."
+      "description": "Active built-in provider or external CLI harness preset (e.g. openai, anthropic, openrouter, gemini, deepseek, groq, cerebras, xai, mistral, moonshot, zai, minimax, dashscope, together, fireworks, nvidia, sambanova, deepinfra, nebius, huggingface, vercel, github-models, chutes, venice, baseten, ollama-cloud, superviser, llama-server, lmstudio, ollama, omlx, unsloth, claude-code, codex, antigravity, opencode, gemini-cli, claude-acp, codex-acp)."
     },
     "wire": {
       "type": "string",
@@ -56,8 +56,8 @@
     },
     "reasoning_summary": {
       "type": "string",
-      "enum": ["auto", "concise", "detailed", "none"],
-      "description": "Reasoning summary verbosity for OpenAI Responses API."
+      "enum": ["auto", "concise", "detailed", "none", "off"],
+      "description": "Reasoning summary verbosity for OpenAI Responses API (`off` is accepted as an alias for `none`)."
     },
     "verbosity": {
       "type": "string",
@@ -367,7 +367,11 @@
           "enum": ["auto", "off", "low", "medium", "high", "xhigh", "x-high", "extra-high", "extra_high"]
         },
         "max_steps": { "type": "integer", "minimum": 1 },
-        "tool_enabled": { "type": "boolean" }
+        "tool_enabled": {
+          "type": "boolean",
+          "deprecated": true,
+          "description": "Reserved for future autonomous sub-agent oracle escalation (not yet wired; use `/oracle` instead)."
+        }
       }
     },
     "classifier": {
@@ -417,7 +421,7 @@
           },
           "reasoning_summary": {
             "type": "string",
-            "enum": ["auto", "concise", "detailed", "none"]
+            "enum": ["auto", "concise", "detailed", "none", "off"]
           },
           "verbosity": {
             "type": "string",

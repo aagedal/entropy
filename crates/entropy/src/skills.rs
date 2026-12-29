@@ -182,10 +182,18 @@ pub fn discover_in_with_trust(
 pub fn is_reserved_skill_slug(slug: &str) -> bool {
     matches!(
         slug,
-        "new-skill"
-            | "create-skill"
-            | "skills"
+        "skills"
             | "help"
+            | "keys"
+            | "shortcuts"
+            | "keybindings"
+            | "entropy"
+            | "stats"
+            | "export"
+            | "select"
+            | "vim"
+            | "threads"
+            | "thread"
             | "compact"
             | "fork"
             | "branch"
