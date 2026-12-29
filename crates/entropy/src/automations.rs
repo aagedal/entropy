@@ -41,7 +41,8 @@ fn default_true() -> bool {
 }
 
 impl AutomationConfig {
-    /// Validates the automation's name, prompt, and schedule syntax.
+    /// Validates the automation's name, prompt, schedule syntax (including calendar reachability),
+    /// and optional `sandbox` / `approvals` / `max_steps` overrides.
     pub fn validate(&self) -> Result<ScheduleSpec, String> {
         if self.name.trim().is_empty() {
             return Err("automation `name` cannot be empty".into());
@@ -49,8 +50,55 @@ impl AutomationConfig {
         if self.prompt.trim().is_empty() {
             return Err(format!("automation `{}` has an empty `prompt`", self.name));
         }
-        ScheduleSpec::parse(&self.schedule)
-            .map_err(|e| format!("automation `{}` invalid schedule `{}`: {e}", self.name, self.schedule))
+        if let Some(sb) = self
+            .sandbox
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !matches!(
+                sb.to_ascii_lowercase().as_str(),
+                "off" | "workspace" | "workspace-net"
+            )
+        {
+            return Err(format!(
+                "automation `{}` has invalid `sandbox` value `{sb}` (expected `off`, `workspace`, or `workspace-net`)",
+                self.name
+            ));
+        }
+        if let Some(app) = self
+            .approvals
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !matches!(
+                app.to_ascii_lowercase().as_str(),
+                "commands" | "everything" | "never"
+            )
+        {
+            return Err(format!(
+                "automation `{}` has invalid `approvals` value `{app}` (expected `commands`, `everything`, or `never`)",
+                self.name
+            ));
+        }
+        if self.max_steps == Some(0) {
+            return Err(format!(
+                "automation `{}` `max_steps` must be >= 1",
+                self.name
+            ));
+        }
+        let spec = ScheduleSpec::parse(&self.schedule).map_err(|e| {
+            format!(
+                "automation `{}` invalid schedule `{}`: {e}",
+                self.name, self.schedule
+            )
+        })?;
+        if spec.next_run_after(0).is_none() {
+            return Err(format!(
+                "automation `{}` schedule `{}` never matches any valid calendar date",
+                self.name, self.schedule
+            ));
+        }
+        Ok(spec)
     }
 }
 
@@ -155,6 +203,8 @@ pub struct CronSchedule {
     doms: u32,    // bits 1..=31
     months: u16,  // bits 1..=12
     dows: u8,     // bits 0..=6 (0 = Sunday)
+    dom_wildcard: bool,
+    dow_wildcard: bool,
 }
 
 impl CronSchedule {
@@ -171,34 +221,62 @@ impl CronSchedule {
         let doms = parse_cron_field(fields[2], 1, 31, false)? as u32;
         let months = parse_cron_field(fields[3], 1, 12, false)? as u16;
         let dows = parse_cron_field(fields[4], 0, 7, true)? as u8;
+        let dom_wildcard = fields[2].trim() == "*";
+        let dow_wildcard = fields[4].trim() == "*";
         Ok(Self {
             minutes,
             hours,
             doms,
             months,
             dows,
+            dom_wildcard,
+            dow_wildcard,
         })
     }
 
     pub fn matches_utc(&self, minute: u8, hour: u8, dom: u8, month: u8, dow: u8) -> bool {
+        let day_ok = if !self.dom_wildcard && !self.dow_wildcard {
+            // Standard Vixie/POSIX cron: when both DOM and DOW are explicitly restricted,
+            // match if EITHER condition holds.
+            ((self.doms >> dom) & 1) != 0 || ((self.dows >> (dow % 7)) & 1) != 0
+        } else {
+            ((self.doms >> dom) & 1) != 0 && ((self.dows >> (dow % 7)) & 1) != 0
+        };
         ((self.minutes >> minute) & 1) != 0
             && ((self.hours >> hour) & 1) != 0
-            && ((self.doms >> dom) & 1) != 0
             && ((self.months >> month) & 1) != 0
-            && ((self.dows >> (dow % 7)) & 1) != 0
+            && day_ok
     }
 
-    /// Scans forward minute-by-minute (up to 366 days) to find the next UTC matching epoch second.
+    /// Finds the next UTC matching epoch second strictly after `now_epoch_secs`, jumping across
+    /// non-matching days/hours so leap-day schedules (e.g. `0 0 29 2 *`) resolve fast across up
+    /// to 8 years.
     pub fn next_run_after(&self, now_epoch_secs: u64) -> Option<u64> {
-        let start_min = (now_epoch_secs / 60).saturating_add(1);
-        const MAX_SCAN_MINUTES: u64 = 366 * 24 * 60;
-        for offset in 0..MAX_SCAN_MINUTES {
-            let total_mins = start_min.saturating_add(offset);
-            let secs = total_mins.saturating_mul(60);
+        let mut secs = ((now_epoch_secs / 60).saturating_add(1)).saturating_mul(60);
+        // 8 years covers every leap-year gap (including century non-leap years like 2100).
+        let max_secs = secs.saturating_add(8 * 366 * 86_400);
+        while secs < max_secs {
             let (month, dom, hour, minute, dow) = utc_calendar_fields(secs);
-            if self.matches_utc(minute, hour, dom, month, dow) {
+            let month_ok = ((self.months >> month) & 1) != 0;
+            let day_ok = if !self.dom_wildcard && !self.dow_wildcard {
+                ((self.doms >> dom) & 1) != 0 || ((self.dows >> (dow % 7)) & 1) != 0
+            } else {
+                ((self.doms >> dom) & 1) != 0 && ((self.dows >> (dow % 7)) & 1) != 0
+            };
+            if !month_ok || !day_ok {
+                // Jump to 00:00 UTC of the next day.
+                secs = ((secs / 86_400).saturating_add(1)).saturating_mul(86_400);
+                continue;
+            }
+            if ((self.hours >> hour) & 1) == 0 {
+                // Jump to the top of the next hour.
+                secs = ((secs / 3_600).saturating_add(1)).saturating_mul(3_600);
+                continue;
+            }
+            if ((self.minutes >> minute) & 1) != 0 {
                 return Some(secs);
             }
+            secs = secs.saturating_add(60);
         }
         None
     }
@@ -211,7 +289,7 @@ fn parse_cron_field(field: &str, min: u8, max: u8, wrap_seven_to_zero: bool) -> 
         if part.is_empty() {
             return Err(format!("empty segment in `{field}`"));
         }
-        let (range_str, step) = match part.split_once('/') {
+        let (range_str, step, has_step) = match part.split_once('/') {
             Some((r, s)) => {
                 let step: u8 = s
                     .trim()
@@ -220,12 +298,13 @@ fn parse_cron_field(field: &str, min: u8, max: u8, wrap_seven_to_zero: bool) -> 
                 if step == 0 {
                     return Err(format!("step cannot be 0 in `{field}`"));
                 }
-                (r.trim(), step)
+                (r.trim(), step, true)
             }
-            None => (part, 1u8),
+            None => (part, 1u8, false),
         };
+        let upper_bound = if wrap_seven_to_zero { 6 } else { max };
         let (start, end) = if range_str == "*" {
-            (min, if wrap_seven_to_zero { 6 } else { max })
+            (min, upper_bound)
         } else if let Some((a, b)) = range_str.split_once('-') {
             let lo: u8 = a
                 .trim()
@@ -246,7 +325,13 @@ fn parse_cron_field(field: &str, min: u8, max: u8, wrap_seven_to_zero: bool) -> 
             if val < min || val > max {
                 return Err(format!("value `{val}` out of bounds {min}..={max}"));
             }
-            (val, val)
+            // Standard cron: `N/step` expands `N, N+step, ... <= upper_bound`.
+            if has_step {
+                let norm = if wrap_seven_to_zero && val == 7 { 0 } else { val };
+                (norm, upper_bound)
+            } else {
+                (val, val)
+            }
         };
         let mut cur = start;
         while cur <= end {
@@ -311,5 +396,59 @@ mod tests {
 
         assert!(ScheduleSpec::parse("invalid").is_err());
         assert!(ScheduleSpec::parse("every 0m").is_err());
+
+        // `N/step` expands `N, N+step, ...` up to the field maximum.
+        let stepped = CronSchedule::parse("5/15 * * * *").unwrap();
+        assert!(stepped.matches_utc(5, 0, 1, 1, 0));
+        assert!(stepped.matches_utc(20, 0, 1, 1, 0));
+        assert!(stepped.matches_utc(35, 0, 1, 1, 0));
+        assert!(stepped.matches_utc(50, 0, 1, 1, 0));
+        assert!(!stepped.matches_utc(10, 0, 1, 1, 0));
+
+        // Leap-day schedules find the next Feb 29 (2028-02-29 after 2026-12-29).
+        let leap = ScheduleSpec::parse("0 0 29 2 *").unwrap();
+        let leap_next = leap.next_run_after(base_ts).unwrap();
+        let (lm, ld, lh, lmin, _) = utc_calendar_fields(leap_next);
+        assert_eq!((lm, ld, lh, lmin), (2, 29, 0, 0));
+
+        // DOM + DOW both restricted follow POSIX OR semantics.
+        let dom_or_dow = CronSchedule::parse("0 0 15 * 1").unwrap();
+        assert!(dom_or_dow.matches_utc(0, 0, 15, 3, 4)); // DOM matches
+        assert!(dom_or_dow.matches_utc(0, 0, 3, 3, 1)); // DOW matches
+        assert!(!dom_or_dow.matches_utc(0, 0, 3, 3, 4)); // neither matches
+
+        // Impossible calendar dates and invalid sandbox/approvals/max_steps fail validation.
+        let bad_date = AutomationConfig {
+            name: "feb31".into(),
+            schedule: "0 0 31 2 *".into(),
+            prompt: "hi".into(),
+            profile: None,
+            sandbox: None,
+            approvals: None,
+            max_steps: None,
+            enabled: true,
+        };
+        assert!(bad_date.validate().is_err());
+
+        let bad_sb = AutomationConfig {
+            schedule: "every 10m".into(),
+            sandbox: Some("workspce".into()),
+            ..bad_date.clone()
+        };
+        assert!(bad_sb.validate().is_err());
+
+        let bad_app = AutomationConfig {
+            schedule: "every 10m".into(),
+            approvals: Some("bogus".into()),
+            ..bad_date.clone()
+        };
+        assert!(bad_app.validate().is_err());
+
+        let zero_steps = AutomationConfig {
+            schedule: "every 10m".into(),
+            max_steps: Some(0),
+            ..bad_date
+        };
+        assert!(zero_steps.validate().is_err());
     }
 }
