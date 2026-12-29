@@ -36,12 +36,17 @@ use crate::engine::ApprovalPolicy;
 use crate::tools::ToolProvider;
 use crate::tools::{OutputCallback, clip};
 
+pub mod broker;
 mod cache;
 mod http;
 pub mod oauth;
 mod provider;
 mod stdio;
 
+pub use broker::{
+    BrokerServerSummary, McpBrokerClient, broker_server_key, default_broker_socket_path,
+    run_mcp_broker,
+};
 pub use http::McpHttpPool;
 pub use oauth::{
     McpAuthOutcome, McpOAuthTokenRecord, McpTokenStore, OAuthMetadata, PkcePair, RegisteredClient,
