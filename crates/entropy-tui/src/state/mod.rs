@@ -143,6 +143,8 @@ pub struct AppState {
     pub files_sidebar_enabled: bool,
     /// Cached `git status --short` lines for the live Changed-Files sidebar panel.
     pub git_changed_files: Vec<String>,
+    /// Optional remote SSH workspace target (`--ssh user@host:/path`).
+    pub ssh_target: Option<entropy::SshTarget>,
     /// Minimal context (bash-only) mode: exposes only `bash` and turns off interactive approvals
     /// while keeping catastrophic + non-`/tmp` recursive `rm` safety guards active.
     pub minimal_context: bool,
@@ -483,6 +485,7 @@ impl AppState {
             accessible_mode,
             files_sidebar_enabled,
             git_changed_files: Vec::new(),
+            ssh_target: None,
             minimal_context,
             minimal_context_user_override: None,
             was_minimal_before_plan: false,
@@ -714,6 +717,9 @@ impl AppState {
         }
         if cli_overrides.accessible {
             self.accessible_mode = true;
+        }
+        if let Some(target) = cli_overrides.ssh_target.clone() {
+            self.ssh_target = Some(target);
         }
         self.cli_overrides = cli_overrides;
         self.cli_trust_workspace = cli_trust_workspace;

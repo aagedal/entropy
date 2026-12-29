@@ -1477,6 +1477,16 @@ fn draw_header(
                 .add_modifier(Modifier::BOLD),
         ));
     }
+    if let Some(ssh) = state.ssh_target.as_ref() {
+        left.push(Span::raw(" "));
+        left.push(Span::styled(
+            format!(" {} ", truncate_display(&ssh.badge(), 32)),
+            Style::default()
+                .fg(c_badge_fg())
+                .bg(c_branch())
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
 
     if state.plan_mode {
         left.push(Span::raw(" "));

@@ -43,6 +43,7 @@ pub mod sandbox;
 pub mod secrets;
 pub mod session_index;
 pub mod skills;
+pub mod ssh;
 pub mod subagent;
 pub mod tools;
 pub mod update;
@@ -182,6 +183,7 @@ pub use session_index::{SessionSearchHit, SessionSearchProvider, search_sessions
 pub use skills::{
     Skill, SkillScope, SkillStaleness, SkillUsageStore, format_skill_index, save_edited_skill_in,
 };
+pub use ssh::{SshCommandRunner, SshHostFileSystem, SshTarget, posix_single_quote};
 pub use subagent::{
     DEFAULT_CLOUD_SUBAGENT_DURATION_SECS, DEFAULT_LOCAL_SUBAGENT_DURATION_SECS,
     DEFAULT_LOCAL_SUBAGENT_STEPS, DefaultSubagentHandler, MAX_SUBAGENT_STEPS, SubagentBudget,

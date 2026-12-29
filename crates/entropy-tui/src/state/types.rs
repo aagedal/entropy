@@ -275,6 +275,7 @@ pub struct CliConfigOverrides {
     pub persistent_shell: bool,
     pub persistent: bool,
     pub accessible: bool,
+    pub ssh_target: Option<entropy::SshTarget>,
     pub minimal_context: bool,
     pub toolset: Option<entropy::ToolSet>,
     pub auto_load_skills: bool,

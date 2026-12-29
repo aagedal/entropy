@@ -9,6 +9,9 @@
 - **Build vs. Plan mode** (`Shift+Tab`, `/plan`, `/build`): Plan mode disables file edits and shell execution for safe exploration and architecture design. Optionally pin separate profiles per mode via `[modes]` in `config.toml`.
 - **Minimal Context mode** (`/minimal`, `--minimal`): Opt-in single-tool (`bash`-only) mode with catastrophic and recursive `rm` safety guards intact.
 - **Autonomous Goal mode** (`/goal <objective>`): Persisted 250-step autonomous loop with completion/blocked verification nudges (`/goal status`, `/goal clear`).
+- **Lightweight Persistent mode** (`/persistent [on|off]`, `--persistent`): Verifies file edits with real build/test checks before stopping a turn.
+- **Modal Vim composer & history ghost-text** (`/vim [on|off]`, `vim_composer = true`): Full Normal/Insert Vim editing in the prompt box (`hjkl`/`wb`/`0$`/`x`/`dd`/`dw`/`u`/`Ctrl+R`), Fish-style inline prompt history ghost-text (`Right`/`End` to accept), and `Q` in `Alt+V` copy mode to quote lines straight into the composer.
+- **Accessible / screen-reader mode** (`--accessible`, `screen_reader = "on"`): Disables animations/spinners and uses plain borders.
 - **Reasoning effort** (`/think auto|off|low|medium|high|xhigh`, `/think first <level>`, `/think summary <mode>`): Control thinking budgets on cloud and local reasoning models.
 - **Live themes & in-TUI theme creator (`/theme`, `/theme new`, `/theme edit`)**: Interactive live-preview picker with `dark`, `tokyo`, `catppuccin`, `gruvbox`, `synthwave`, `nord`, `rose-pine`, `light`, `ansi`, `mono`, plus custom themes saved to `~/.config/entropy/themes/<id>.toml`. Press `n` (new), `e` (edit/fork), or `d` (delete custom) inside `/theme` to open the split-pane Theme Editor with HSL/RGB channel sliders, `#RRGGBB` input/paste, live WCAG contrast ratios, and live preview.
 
@@ -35,7 +38,9 @@
   - **Structured clarification cards (`ask_user`)**: Interactive single/multi-select + custom `"Other…"` prompts above the composer when the model needs a user decision (`Tab`/`Shift+Tab` between questions, `Space`/`1`–`6` select, `Enter` advance/submit, `Esc` skip).
   - `/tools [default|lean|minimal|read-only|chat-only|all-tools|all|errors|none|zen|expand <id>]`: Open the interactive Tools & Presets overlay (toggle tools, switch presets, press `i` on any tool to inspect the exact active wire-protocol JSON schema, token/byte cost, and gated system-prompt guidance, `f` to compare wire vs. canonical schema, `c` to copy JSON), or filter transcript tool visibility (including Zen mode).
   - `/fold [all|none|N]`: Fold completed multi-step turns into clickable summary banners while preserving user prompts and final replies.
-  - `/stash [pop]` & `/sidebar [show|hide]` (`F7`): Stash/restore composer drafts and collapse/restore docked right-hand sidebars.
+  - `/stash [pop]` & `/sidebar [show|hide|files]` (`F7`): Stash/restore composer drafts, toggle the live Changed-Files Git sidebar, and collapse/restore docked right-hand sidebars.
+  - `/memory review [approve <id>|dismiss <id>|clear]`: Review and approve staged memory or skill suggestions (opt-in `background_review = true`).
+  - `/automations [list|run <name>]`: List or trigger configured `[[automations]]` routines.
   - `/context`: Stacked-bar token breakdown modal (with `[` / `]` / `a` or `/context <size|auto>` for capability-bounded context window overrides).
   - `/copy` (`Alt+C` / `F5`), keyboard-only Vim transcript copy mode (`Alt+V` / `F8` / `/select` with `hjkl`/`wb`/`v`/`V`/`y`), & mouse drag/double/triple-click selection for copying messages, code blocks, or tool outputs.
   - `/width <cols|auto|off>`: Adjust the main conversation column width cap (defaults to `120` cols on wide terminals; `/width off` for full width); `/update [check|<tag>|--force]`: Check for or install verified releases.

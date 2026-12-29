@@ -496,6 +496,10 @@ struct Cli {
     /// Accessible / screen-reader mode (disables decorative animations and rounded borders).
     #[arg(long)]
     accessible: bool,
+
+    /// Execute shell commands & file edits on a remote SSH host (`[user@]host[:port]:/remote/path`).
+    #[arg(long, value_name = "TARGET")]
+    ssh: Option<String>,
 }
 
 #[tokio::main]
@@ -1247,6 +1251,11 @@ async fn main() -> anyhow::Result<()> {
         let _ = crate::ui::set_theme_by_name(saved_theme);
     }
     let cli_toolset: Option<entropy::ToolSet> = resolve_cli_toolset(&cli, &config)?;
+    let parsed_ssh_target = match cli.ssh.as_deref() {
+        Some(raw) => Some(entropy::SshTarget::parse(raw).map_err(|e| anyhow::anyhow!(e))?),
+        None => None,
+    };
+
     let cli_overrides = CliConfigOverrides {
         profile: cli.profile.clone(),
         provider: cli.provider.clone(),
@@ -1269,6 +1278,7 @@ async fn main() -> anyhow::Result<()> {
         persistent_shell: cli.persistent_shell,
         persistent: cli.persistent,
         accessible: cli.accessible,
+        ssh_target: parsed_ssh_target,
         minimal_context: cli.minimal || cli_toolset.is_some_and(|t| t.is_bash_only()),
         toolset: cli_toolset,
         auto_load_skills: cli.auto_load_skills,
@@ -4292,12 +4302,25 @@ fn launch_turn_task(
         );
     }
     let workspace_trusted = state.is_workspace_trusted();
+    let (ssh_runner, ssh_fs) = match state.ssh_target.clone() {
+        Some(target) => (
+            Some(Arc::new(entropy::SshCommandRunner::new(target.clone()))
+                as Arc<dyn entropy::CommandRunner>),
+            Some(Arc::new(entropy::SshHostFileSystem::new(
+                target,
+                state.workspace_root.clone(),
+            )) as Arc<dyn entropy::HostFileSystem>),
+        ),
+        None => (None, None),
+    };
     let host = TurnHostOverrides {
-        host_fs: None,
-        runner: state
-            .persistent_shell
-            .then(|| state.persistent_shell_runner()),
-        external_runner: false,
+        host_fs: ssh_fs,
+        runner: ssh_runner.clone().or_else(|| {
+            state
+                .persistent_shell
+                .then(|| state.persistent_shell_runner())
+        }),
+        external_runner: ssh_runner.is_some(),
         workspace_trusted,
         goal: state.chat.goal.clone(),
         pending_mcp: state.mcp_pending.clone(),

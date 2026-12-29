@@ -21,6 +21,8 @@ Entropy is engineered to keep Step-0 base prompt + tool-schema overhead under **
 Optional tools add **0 schema tokens** unless enabled or active:
 
 - **`lsp`**: Auto-exposed when an LSP server is active (`[lsp.<name>]` or `post_edit_check = "lsp"`). Supports `definition`, `references`, `hover`, `symbols`, `workspace_symbol`, `diagnostics`, `rename`, and `code_action`.
+- **`batch`** (`--tools +batch`): Scripted read-only workspace/Git query pipelines (`glob`, `grep`, `read`, `outline`, `git_read`) with local regex filtering, head/tail trimming, and `from_prev` file chaining.
+- **`session_search`** (`--tools +session_search`): BM25 + prefix cross-session transcript recall over saved project sessions.
 - **`web_fetch`** (`--web-fetch`): Bounded SSRF-hardened HTTP/HTTPS retrieval with HTML-to-Markdown conversion.
 - **`web_search`** (`--web-search`): Zero-key DuckDuckGo default, or configure SearXNG, Firecrawl, Kagi, Brave, Tavily, or Exa under `[web_search]`.
 - **MCP tools (`[mcp.<name>]`)**: Parallel stdio & Streamable HTTP startup with lazy discovery when a server exposes `> 5` tools (plus MCP `resources` and `prompts`).
@@ -34,7 +36,8 @@ In interactive TUI, RPC, and ACP sessions (non-minimal mode), Entropy also expos
 
 - **Rolling tokenizer calibration (`TokenCalibrator`)** & live context breakdown (`/context`) with per-turn latency (`llm_ms` vs `tool_ms`, `tok/s`) and cloud USD cost estimates.
 - **KV & prompt cache stability**:
-  - Local `llama-server`: emits `cache_prompt: true` and pins main turns to Slot `0` and sub-agents to Slot `1` (auto-downgrading cleanly on single-slot servers).
+  - **Frozen Step-0 prefix with append-only deltas**: Mid-session Plan ↔ Build switches or `/tools` changes emit compact `<runtime_update>` deltas instead of mutating Message 0, keeping local and cloud prefix caches hot.
+  - Local `llama-server`: emits `cache_prompt: true`, pins main turns to Slot `0` and sub-agents to Slot `1`, and surfaces live quant/VRAM/slot telemetry from `llama-server`, Ollama (`/api/ps`), and Unsloth Studio.
   - Anthropic: automatic ephemeral prompt-cache breakpoints + opt-in `cache_warming = "idle"`.
   - OpenAI: emits `prompt_cache_key` for server-side cache routing.
   - Reports cache hits (`cache_read`, `cached_tokens`, `cachedContentTokenCount`, `timings.cache_n`).

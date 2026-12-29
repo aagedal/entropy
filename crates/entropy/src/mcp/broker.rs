@@ -73,7 +73,7 @@ enum BrokerRequest {
         key: String,
         name: String,
         workspace: String,
-        config: McpServerConfig,
+        config: Box<McpServerConfig>,
     },
     Call {
         key: String,
@@ -265,7 +265,7 @@ async fn handle_broker_request(
             } else {
                 match StdioMcpClient::connect(
                     &name,
-                    config,
+                    *config,
                     PathBuf::from(&workspace),
                     Arc::from(Vec::<String>::new()),
                 )
@@ -401,7 +401,7 @@ impl McpBrokerClient {
                     key: key.clone(),
                     name: name.to_string(),
                     workspace: workspace_root.display().to_string(),
-                    config: config.clone(),
+                    config: Box::new(config.clone()),
                 },
                 BROKER_CALL_TIMEOUT,
             )
@@ -440,9 +440,11 @@ mod tests {
 
     #[test]
     fn broker_server_key_isolates_workspace_and_env() {
-        let mut cfg_a = McpServerConfig::default();
-        cfg_a.command = "npx".into();
-        cfg_a.args = vec!["-y".into(), "demo-mcp".into()];
+        let cfg_a = McpServerConfig {
+            command: "npx".into(),
+            args: vec!["-y".into(), "demo-mcp".into()],
+            ..Default::default()
+        };
         let mut cfg_b = cfg_a.clone();
         cfg_b.env.insert("TOKEN".into(), "secret".into());
 

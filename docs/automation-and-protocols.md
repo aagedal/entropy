@@ -4,7 +4,7 @@ Beyond the interactive TUI, Entropy can be scripted in CI/shell pipelines, drive
 
 ---
 
-## Headless Mode (`-p`)
+## Headless Mode (`-p`), Automations & Shared MCP Broker
 
 Run a single prompt non-interactively and print either plain text or structured JSONL events + terminal summary:
 
@@ -12,6 +12,10 @@ Run a single prompt non-interactively and print either plain text or structured 
 entropy -p "Summarize Cargo.toml"
 entropy -p "Find all TODOs in crates/" --output jsonl --max-steps 20 --verbosity low
 entropy --sandbox workspace --approvals never -p "Run tests and report failures"
+entropy --list-automations
+entropy --automation nightly-tests
+entropy --mcp-broker
+entropy --ssh dev@gpu-box:/srv/repo
 ```
 
 ---
