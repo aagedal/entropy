@@ -1600,10 +1600,27 @@ fn is_local_unsloth_url(base_url: &str) -> bool {
 }
 
 fn read_unsloth_env_key() -> Option<String> {
-    std::env::var("UNSLOTH_API_KEY")
+    if let Some(val) = std::env::var("UNSLOTH_API_KEY")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+    {
+        return Some(val);
+    }
+    // Opportunistically read a local Unsloth Studio session key file when present.
+    let base = directories::BaseDirs::new()?;
+    for candidate in [
+        base.home_dir().join(".unsloth").join("api_key"),
+        base.config_dir().join("unsloth").join("api_key"),
+    ] {
+        if let Ok(raw) = std::fs::read_to_string(&candidate) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn pick_model(requested: Option<&str>, available: &[ModelInfo]) -> String {

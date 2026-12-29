@@ -280,6 +280,17 @@ pub(super) fn draw_status_overlay(
                     ));
                 }
             }
+            if state.connection.external_harness.is_none()
+                && let Some(tel) = entropy::wire::cached_local_telemetry(&state.connection.base_url)
+                && let Some(summary) = tel.summary()
+            {
+                lines.push(kv_hint(
+                    "Local runtime",
+                    sanitize_terminal_text(&summary),
+                    c_ok(),
+                    "live llama-server / Ollama / Unsloth Studio probe",
+                ));
+            }
             lines.push(Line::default());
             lines.push(section_hdr("Session, Appearance & Workspace"));
             lines.push(kv_hint(
