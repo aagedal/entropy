@@ -848,6 +848,10 @@ pub struct TurnConfig {
     /// default for zero schema overhead when a host does not render interactive question cards;
     /// automatically suppressed in `minimal_context` and `non_interactive` turns).
     pub ask_user: bool,
+    /// Optional AI Guardian reviewer endpoint (`approvals_reviewer = "guardian"`). When set,
+    /// borderline `ApprovalDecision::Ask` calls are evaluated before prompting the user, failing
+    /// closed to human approval on uncertainty or error. Hardcoded denies always run first.
+    pub guardian_endpoint: Option<ModelEndpoint>,
     pub max_steps: usize,
 }
 
@@ -877,8 +881,14 @@ impl TurnConfig {
             resource_meter: true,
             tasks_enabled: true,
             ask_user: false,
+            guardian_endpoint: None,
             max_steps: MAX_STEPS,
         }
+    }
+
+    pub fn with_guardian_endpoint(mut self, endpoint: Option<ModelEndpoint>) -> Self {
+        self.guardian_endpoint = endpoint;
+        self
     }
 
     pub fn with_resource_meter(mut self, enabled: bool) -> Self {

@@ -51,7 +51,8 @@ pub use agents::{
     discover_agents, discover_agents_in, format_agent_index, parse_agent_markdown,
 };
 pub use approval::{
-    ApprovalDecision, ApprovalOrigin, ApprovalRules, PolicyCheckReport, extract_bash_command,
+    ApprovalDecision, ApprovalOrigin, ApprovalRules, GuardianVerdict, PolicyCheckReport,
+    extract_bash_command, parse_guardian_verdict, review_tool_call,
     has_shell_metacharacters, is_destructive_infra_or_sql_command, matches_command_prefix,
     session_tool_approval_key, suggest_command_prefix,
 };
@@ -71,7 +72,8 @@ pub use checkpoint::{
 pub use config::{
     CompactionConfig, CustomModelPricing, CustomToolConfig, DEFAULT_MAX_CONVERSATION_WIDTH,
     EntropyConfig, LoadedConfig, McpOAuthConfig,
-    McpServerConfig, ModesConfig, OracleConfig, ProfileConfig, ProjectConfigSplit,
+    ApprovalsReviewer, ClassifierConfig, McpServerConfig, ModesConfig, OracleConfig,
+    ProfileConfig, ProjectConfigSplit,
     ResolvedEndpointConfig, SubagentConfig, TrustedWorkspaceEntry, WORKSPACE_GENERAL_TRUST_DIGEST,
     WebSearchConfig, WebSearchProviderKind, WorkspaceTrustStatus, WorkspaceTrustStore,
     config_sha256_hex, format_headers_spec, parse_header_entry, parse_headers_spec,

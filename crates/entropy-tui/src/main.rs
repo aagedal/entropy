@@ -306,6 +306,10 @@ struct Cli {
     #[arg(long, value_enum)]
     approvals: Option<ApprovalArg>,
 
+    /// Who reviews borderline tool approvals: `user` (default) or `guardian` (AI reviewer, fails closed to user).
+    #[arg(long, value_name = "REVIEWER")]
+    approvals_reviewer: Option<String>,
+
     /// OS shell sandbox (macOS Seatbelt / Linux bwrap): workspace (default when flag passed), workspace-net, or off.
     #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "workspace")]
     sandbox: Option<SandboxArg>,
@@ -1179,6 +1183,14 @@ async fn main() -> anyhow::Result<()> {
         .map(Into::into)
         .or_else(|| config.approval_policy())
         .unwrap_or(ApprovalPolicy::Commands);
+    if let Some(raw_rev) = cli.approvals_reviewer.as_deref() {
+        let parsed = entropy::ApprovalsReviewer::parse(raw_rev).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Invalid --approvals-reviewer `{raw_rev}` (expected `user` or `guardian`)."
+            )
+        })?;
+        config.approvals_reviewer = Some(parsed);
+    }
     let approvals: ApprovalPolicy = if minimal_active
         && cli.approvals.is_none()
         && (cli.minimal || cli_toolset.is_some_and(|t| t.is_bash_only()) || !untrusted_pending)
@@ -2013,6 +2025,15 @@ pub(crate) fn build_turn_config_with_host(
     }
     }
 
+    let guardian_endpoint = (config.approvals_reviewer
+        == Some(entropy::ApprovalsReviewer::Guardian))
+    .then(|| {
+        config
+            .resolve_classifier_endpoint(&endpoint)
+            .or_else(|| config.resolve_oracle_endpoint(&endpoint))
+            .unwrap_or_else(|| endpoint.clone())
+    });
+
     Ok(TurnConfig {
         store,
         endpoint,
@@ -2029,6 +2050,7 @@ pub(crate) fn build_turn_config_with_host(
         resource_meter: config.resource_meter_enabled(),
         tasks_enabled: effective_toolset.tasks,
         ask_user: false,
+        guardian_endpoint,
         max_steps: MAX_STEPS,
     })
 }

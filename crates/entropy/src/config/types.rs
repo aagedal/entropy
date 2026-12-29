@@ -383,6 +383,69 @@ impl OracleConfig {
     }
 }
 
+/// Who evaluates borderline tool calls that reach `ApprovalDecision::Ask`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApprovalsReviewer {
+    /// Prompt the human user interactively (default).
+    #[default]
+    User,
+    /// Consult the AI Guardian (`[classifier]` / `[oracle]` / active model) before prompting;
+    /// fails closed to human review on uncertainty or error.
+    Guardian,
+}
+
+impl ApprovalsReviewer {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "user" | "human" | "manual" => Some(Self::User),
+            "guardian" | "auto" | "ai" => Some(Self::Guardian),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Guardian => "guardian",
+        }
+    }
+}
+
+/// Optional fast auxiliary model role (`[classifier]` in `config.toml`) used for lightweight
+/// triage tasks such as AI Guardian approval reviews, `/commit` drafting, and background memory
+/// distillation without disrupting the primary coding model.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassifierConfig {
+    /// Named profile from `[profiles.<name>]` to use for classifier/triage requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Optional model ID override on top of `profile`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Optional reasoning effort override (defaults to `off` for fast low-latency triage).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+}
+
+impl ClassifierConfig {
+    pub fn is_empty(&self) -> bool {
+        self.profile.is_none() && self.model.is_none() && self.reasoning_effort.is_none()
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        if let Some(p) = other.profile.filter(|s| !s.trim().is_empty()) {
+            self.profile = Some(p);
+        }
+        if let Some(m) = other.model.filter(|s| !s.trim().is_empty()) {
+            self.model = Some(m);
+        }
+        if other.reasoning_effort.is_some() {
+            self.reasoning_effort = other.reasoning_effort;
+        }
+    }
+}
+
 /// Context compaction settings (`[compaction]` in `config.toml`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionConfig {

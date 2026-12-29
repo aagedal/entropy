@@ -3689,6 +3689,49 @@ async fn authorize_call(
             ))
         }
         ApprovalDecision::Ask => {
+            if let Some(guardian_ep) = &cfg.guardian_endpoint {
+                let sandbox_active = cfg.approval_rules.sandbox_enforces_path_rules;
+                let verdict = tokio::select! {
+                    biased;
+                    _ = crate::wait_cancelled(stopped) => {
+                        return Err(NOT_RUN.to_string());
+                    }
+                    v = crate::approval::review_tool_call(
+                        guardian_ep,
+                        &call.name,
+                        &call.arguments,
+                        cfg.workspace.main(),
+                        sandbox_active,
+                    ) => v,
+                };
+                match verdict {
+                    crate::approval::GuardianVerdict::Allow { reason } => {
+                        sink.emit(HarnessEvent::Notice {
+                            chat: chat_id.to_string(),
+                            text: format!("Guardian allowed `{}`: {reason}", call.name),
+                        });
+                        return Ok(crate::approval::ApprovalOrigin::Guardian);
+                    }
+                    crate::approval::GuardianVerdict::Deny { reason } => {
+                        sink.emit(HarnessEvent::Notice {
+                            chat: chat_id.to_string(),
+                            text: format!("Guardian blocked `{}`: {reason}", call.name),
+                        });
+                        return Err(format!(
+                            "Error: Blocked by Guardian reviewer ({reason}). Ask the user to run this manually if intended."
+                        ));
+                    }
+                    crate::approval::GuardianVerdict::Escalate { reason } => {
+                        sink.emit(HarnessEvent::Notice {
+                            chat: chat_id.to_string(),
+                            text: format!(
+                                "Guardian escalated `{}` to user: {reason}",
+                                call.name
+                            ),
+                        });
+                    }
+                }
+            }
             if cfg.non_interactive {
                 sink.emit(HarnessEvent::Notice {
                     chat: chat_id.to_string(),

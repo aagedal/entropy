@@ -16,9 +16,9 @@ pub use trust::{
     WorkspaceTrustStatus, WorkspaceTrustStore, config_sha256_hex,
 };
 pub use types::{
-    CompactionConfig, CustomModelPricing, CustomToolConfig, DEFAULT_MAX_CONVERSATION_WIDTH,
-    McpOAuthConfig, McpServerConfig, ModesConfig, OracleConfig, ProfileConfig,
-    ResolvedEndpointConfig, SubagentConfig, WebSearchConfig, WebSearchProviderKind,
+    ApprovalsReviewer, ClassifierConfig, CompactionConfig, CustomModelPricing, CustomToolConfig,
+    DEFAULT_MAX_CONVERSATION_WIDTH, McpOAuthConfig, McpServerConfig, ModesConfig, OracleConfig,
+    ProfileConfig, ResolvedEndpointConfig, SubagentConfig, WebSearchConfig, WebSearchProviderKind,
     format_headers_spec, parse_header_entry, parse_headers_spec, validate_profile_name,
 };
 
@@ -136,12 +136,18 @@ pub struct EntropyConfig {
     /// Optional frontier advisor settings (`[oracle]` for `/oracle` consultations).
     #[serde(default, skip_serializing_if = "OracleConfig::is_empty")]
     pub oracle: OracleConfig,
+    /// Optional fast auxiliary model role (`[classifier]`) for Guardian approvals & lightweight helpers.
+    #[serde(default, skip_serializing_if = "ClassifierConfig::is_empty")]
+    pub classifier: ClassifierConfig,
     /// Context compaction settings (`[compaction]`: `buffer`, `max_tokens`, and `background`).
     #[serde(default, skip_serializing_if = "CompactionConfig::is_empty")]
     pub compaction: CompactionConfig,
     /// `"commands"`, `"everything"`, or `"never"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approvals: Option<String>,
+    /// Who evaluates borderline tool calls (`"user"` default, or `"guardian"` AI reviewer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approvals_reviewer: Option<ApprovalsReviewer>,
     /// Granular command/tool allow & deny rules (`[permissions]`).
     #[serde(default, skip_serializing_if = "ApprovalRules::is_default")]
     pub permissions: ApprovalRules,
@@ -288,8 +294,10 @@ impl std::fmt::Debug for EntropyConfig {
             edit_mode,
             modes,
             oracle,
+            classifier,
             compaction,
             approvals,
+            approvals_reviewer,
             permissions,
             sandbox,
             sandbox_writable_paths,
@@ -350,8 +358,10 @@ impl std::fmt::Debug for EntropyConfig {
             .field("edit_mode", edit_mode)
             .field("modes", modes)
             .field("oracle", oracle)
+            .field("classifier", classifier)
             .field("compaction", compaction)
             .field("approvals", approvals)
+            .field("approvals_reviewer", approvals_reviewer)
             .field("permissions", permissions)
             .field("sandbox", sandbox)
             .field("sandbox_writable_paths", sandbox_writable_paths)
@@ -433,8 +443,10 @@ const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "edit_mode",
     "modes",
     "oracle",
+    "classifier",
     "compaction",
     "approvals",
+    "approvals_reviewer",
     "permissions",
     "sandbox",
     "sandbox_writable_paths",
@@ -802,6 +814,20 @@ impl EntropyConfig {
         }
         if !self.oracle.is_empty() {
             sensitive.push("[oracle] (routes `/oracle` consultations to a configured model profile)".into());
+        }
+        if !self.classifier.is_empty() {
+            sensitive.push("[classifier] (routes auxiliary triage & Guardian reviews to a configured model profile)".into());
+        }
+        match self.approvals_reviewer {
+            Some(ApprovalsReviewer::Guardian) => {
+                sensitive.push(
+                    "approvals_reviewer = \"guardian\" (enables automatic AI approval reviews)".into(),
+                );
+            }
+            Some(ApprovalsReviewer::User) => {
+                safe.approvals_reviewer = Some(ApprovalsReviewer::User);
+            }
+            None => {}
         }
 
         // Disabling `web_fetch` is safe; enabling it grants outbound HTTP access.
@@ -1653,9 +1679,13 @@ impl EntropyConfig {
         }
         self.modes.merge(other.modes);
         self.oracle.merge(other.oracle);
+        self.classifier.merge(other.classifier);
         self.compaction.merge(other.compaction);
         if other_approvals.is_some() {
             self.approvals = other_approvals;
+        }
+        if other.approvals_reviewer.is_some() {
+            self.approvals_reviewer = other.approvals_reviewer;
         }
         self.permissions.merge(other.permissions);
         if other_sandbox.is_some() {

@@ -1835,6 +1835,52 @@ background = false
 }
 
 #[test]
+fn classifier_profile_resolution_and_guardian_reviewer_trust_gating() {
+    let parent = ModelEndpoint::new(
+        "https://api.anthropic.com/v1/messages",
+        "sk-ant-test",
+        "claude-sonnet-4-5",
+        200_000,
+    );
+    let cfg: EntropyConfig = toml::from_str(
+        r#"
+approvals_reviewer = "guardian"
+
+[profiles.fast]
+provider = "ollama"
+model = "qwen3.5:9b"
+
+[classifier]
+profile = "fast"
+"#,
+    )
+    .unwrap();
+    assert_eq!(cfg.approvals_reviewer, Some(ApprovalsReviewer::Guardian));
+    let cls = cfg
+        .resolve_classifier_endpoint(&parent)
+        .expect("classifier endpoint should resolve from [classifier]");
+    assert_eq!(cls.model, "qwen3.5:9b");
+    assert_eq!(cls.reasoning_effort, ReasoningEffort::Off);
+
+    // Trust gating withholds project-level `approvals_reviewer = "guardian"` and `[classifier]`.
+    let split = cfg.split_safe_and_sensitive();
+    assert!(split.safe.approvals_reviewer.is_none());
+    assert!(split.safe.classifier.is_empty());
+    assert!(
+        split
+            .sensitive_items
+            .iter()
+            .any(|r| r.contains("approvals_reviewer = \"guardian\""))
+    );
+    assert!(
+        split
+            .sensitive_items
+            .iter()
+            .any(|r| r.contains("[classifier]"))
+    );
+}
+
+#[test]
 fn remote_switched_endpoint_with_unknown_model_does_not_leak_parent_context_window() {
     let cfg: EntropyConfig = toml::from_str(
         r#"

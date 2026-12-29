@@ -90,6 +90,11 @@
       "enum": ["commands", "everything", "never"],
       "description": "Interactive tool approval policy."
     },
+    "approvals_reviewer": {
+      "type": "string",
+      "enum": ["user", "guardian"],
+      "description": "Who evaluates borderline tool calls: 'user' (default) or 'guardian' (AI safety reviewer failing closed to user)."
+    },
     "sandbox": {
       "type": "string",
       "enum": ["off", "workspace", "workspace-net"],
@@ -344,6 +349,19 @@
         },
         "max_steps": { "type": "integer", "minimum": 1 },
         "tool_enabled": { "type": "boolean" }
+      }
+    },
+    "classifier": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional fast auxiliary model role for Guardian approval triage, /commit drafting, and background memory review.",
+      "properties": {
+        "profile": { "type": "string" },
+        "model": { "type": "string" },
+        "reasoning_effort": {
+          "type": "string",
+          "enum": ["auto", "off", "low", "medium", "high", "xhigh", "x-high", "extra-high", "extra_high"]
+        }
       }
     },
     "modes": {
