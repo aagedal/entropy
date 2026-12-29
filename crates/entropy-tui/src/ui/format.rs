@@ -286,7 +286,8 @@ pub(super) fn extract_image_names(content: &Value) -> Vec<String> {
 }
 
 pub(crate) fn fmt_tokens(n: u64) -> String {
-    if n >= 1_000_000 {
+    // Thresholds account for rounding so `999_999` renders as `1.00M`, not `1000.0k`.
+    if n >= 999_950 {
         format!("{:.2}M", (n as f64) / 1_000_000.0)
     } else if n >= 1_000 {
         format!("{:.1}k", (n as f64) / 1_000.0)
@@ -296,17 +297,19 @@ pub(crate) fn fmt_tokens(n: u64) -> String {
 }
 
 /// Formats token counts with Mistral Vibe-style adaptive precision (`29`, `4.59k`, `10.6k`, `389k`, `1.05M`).
+///
+/// Bucket thresholds sit at the rounding boundary so e.g. `9_999` renders as `10.0k`, not `10.00k`.
 pub(super) fn fmt_tokens_detailed(n: u64) -> String {
-    if n >= 1_000_000 {
+    if n >= 999_500 {
         let m = (n as f64) / 1_000_000.0;
-        if m >= 10.0 {
+        if n >= 9_995_000 {
             format!("{m:.1}M")
         } else {
             format!("{m:.2}M")
         }
-    } else if n >= 100_000 {
+    } else if n >= 99_950 {
         format!("{}k", ((n as f64) / 1_000.0).round() as u64)
-    } else if n >= 10_000 {
+    } else if n >= 9_995 {
         format!("{:.1}k", (n as f64) / 1_000.0)
     } else if n >= 1_000 {
         format!("{:.2}k", (n as f64) / 1_000.0)
@@ -670,19 +673,20 @@ pub(super) fn wrap_plain_exact(text: &str, max_width: usize) -> Vec<String> {
             let word_start = byte_pos;
             byte_pos += word.len();
             let word_w = if is_ascii_para { word.len() } else { word.width() };
-
-            if line_start.is_some() && current_w + word_w > max_w {
-                let s = line_start.unwrap();
-                lines.push(para[s..line_end].trim_end().to_string());
-                line_start = None;
-                current_w = 0;
-            }
             let trimmed_word = word.trim_end();
             let trimmed_w = if is_ascii_para {
                 trimmed_word.len()
             } else {
                 trimmed_word.width()
             };
+
+            // Trailing whitespace is trimmed at line end, so only the visible part must fit.
+            if line_start.is_some() && current_w + trimmed_w > max_w {
+                let s = line_start.unwrap();
+                lines.push(para[s..line_end].trim_end().to_string());
+                line_start = None;
+                current_w = 0;
+            }
             if trimmed_w > max_w {
                 // Hard-wrap very long unbroken tokens (URLs, paths, hashes).
                 if is_ascii_para {

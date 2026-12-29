@@ -218,7 +218,7 @@ pub(super) fn draw_threads_overlay(
                 };
                 let harness_part = format!("  [{}]", sanitize_terminal_text(&item.harness_label));
                 let detail_part = format!(
-                    "  {}{elapsed_str}",
+                    "{}{elapsed_str}",
                     sanitize_terminal_text(&item.activity_detail)
                 );
 
@@ -228,8 +228,14 @@ pub(super) fn draw_threads_overlay(
                 let detail_budget = rem_w.saturating_sub(title_budget);
                 let clean_title = sanitize_terminal_text(&item.title);
                 let title_disp = truncate_display(&clean_title, title_budget);
+                // `truncate_inline` trims leading whitespace, so add the title separator afterwards.
                 let detail_disp = if detail_budget >= 8 {
-                    truncate_inline(&detail_part, detail_budget)
+                    let inner = truncate_inline(&detail_part, detail_budget - 2);
+                    if inner.is_empty() {
+                        inner
+                    } else {
+                        format!("  {inner}")
+                    }
                 } else {
                     String::new()
                 };
