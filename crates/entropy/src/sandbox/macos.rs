@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use super::linux::{collect_bwrap_path_rule_targets_checked, has_symlink_pointing_to_sensitive};
+use super::linux::{collect_bwrap_path_rule_scan, has_symlink_pointing_to_sensitive};
 use super::paths::{
     is_safe_sandbox_temp_dir, is_sensitive_path, is_shared_system_temp_dir,
     is_system_denylisted_path, path_eq_fs, path_starts_with_fs, resolve_best_effort,
@@ -257,8 +257,21 @@ pub(super) fn build_macos_seatbelt_profile_inner(
         // `**`-prefixed directory renames inside the workspace), and deny resolved symlink
         // targets of hidden and write-protected workspace symlinks (both external and in-workspace
         // targets whose canonical paths do not themselves match the lexical rule).
-        let (hidden_hits, ro_hits, truncated) =
-            collect_bwrap_path_rule_targets_checked(&ws_resolved, home_dir, path_rules, 256);
+        let scan = collect_bwrap_path_rule_scan(&ws_resolved, home_dir, path_rules, 256);
+        let (hidden_hits, ro_hits, truncated) = (scan.hidden, scan.ro, scan.truncated);
+        for link_par in &scan.ro_link_parents {
+            if let Ok(rel) = link_par.strip_prefix(&ws_resolved) {
+                let mut cur = Some(rel);
+                while let Some(par) = cur {
+                    let rel_posix = par.to_string_lossy().replace('\\', "/");
+                    let rel_posix = rel_posix.trim_matches('/');
+                    if !rel_posix.is_empty() {
+                        protected_ancestors.insert(rel_posix.to_string());
+                    }
+                    cur = par.parent();
+                }
+            }
+        }
         if truncated
             && (!path_rules.hidden_paths.is_empty()
                 || !path_rules.write_protected_paths.is_empty())
@@ -411,7 +424,7 @@ pub(super) fn build_macos_seatbelt_profile_inner(
                 ));
             }
             if let Some(norm) = crate::path_rules::normalize_path_rule(rule)
-                && !norm.trim_end_matches('/').contains('/')
+                && (!norm.trim_end_matches('/').contains('/') || norm.starts_with("**/"))
             {
                 for extra_root in &extra_rule_roots {
                     if let Some(re) = crate::path_rules::seatbelt_regex_for_rule(extra_root, rule) {
@@ -429,7 +442,7 @@ pub(super) fn build_macos_seatbelt_profile_inner(
                 rules.push_str(&format!("(deny file-write* (regex {re_expr}))\n"));
             }
             if let Some(norm) = crate::path_rules::normalize_path_rule(rule)
-                && !norm.trim_end_matches('/').contains('/')
+                && (!norm.trim_end_matches('/').contains('/') || norm.starts_with("**/"))
             {
                 for extra_root in &extra_rule_roots {
                     if let Some(re) = crate::path_rules::seatbelt_regex_for_rule(extra_root, rule) {
