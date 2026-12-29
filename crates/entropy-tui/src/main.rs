@@ -492,6 +492,10 @@ struct Cli {
     /// Run the cross-process shared local MCP broker daemon (`0600` Unix socket) and exit on signal.
     #[arg(long = "mcp-broker")]
     mcp_broker: bool,
+
+    /// Accessible / screen-reader mode (disables decorative animations and rounded borders).
+    #[arg(long)]
+    accessible: bool,
 }
 
 #[tokio::main]
@@ -1264,6 +1268,7 @@ async fn main() -> anyhow::Result<()> {
         web_search: cli.web_search,
         persistent_shell: cli.persistent_shell,
         persistent: cli.persistent,
+        accessible: cli.accessible,
         minimal_context: cli.minimal || cli_toolset.is_some_and(|t| t.is_bash_only()),
         toolset: cli_toolset,
         auto_load_skills: cli.auto_load_skills,

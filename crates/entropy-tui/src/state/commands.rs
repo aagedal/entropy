@@ -2194,7 +2194,7 @@ impl AppState {
                 self.open_rewind_overlay();
                 CommandAction::None
             }
-            "select" | "vim" => {
+            "select" => {
                 self.enter_transcript_copy_mode();
                 CommandAction::None
             }
@@ -3328,9 +3328,41 @@ impl AppState {
                 match rest.trim().to_ascii_lowercase().as_str() {
                     "show" | "on" => self.sidebar_hidden = false,
                     "hide" | "off" => self.sidebar_hidden = true,
+                    "files" => {
+                        self.files_sidebar_enabled = !self.files_sidebar_enabled;
+                        if self.files_sidebar_enabled {
+                            self.sidebar_hidden = false;
+                            // Refresh changed files snapshot immediately if in a git repo.
+                            let root = self.workspace_root.clone();
+                            let output = std::process::Command::new("git")
+                                .args(["-C", &root.to_string_lossy(), "status", "--short"])
+                                .output()
+                                .ok()
+                                .filter(|o| o.status.success())
+                                .map(|o| {
+                                    String::from_utf8_lossy(&o.stdout)
+                                        .lines()
+                                        .map(str::to_string)
+                                        .take(40)
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default();
+                            self.git_changed_files = output;
+                        }
+                        self.transcript_selection = None;
+                        self.set_toast(if self.files_sidebar_enabled {
+                            "Changed-Files sidebar ON (/sidebar files to toggle)."
+                        } else {
+                            "Changed-Files sidebar OFF."
+                        });
+                        return CommandAction::None;
+                    }
                     "" | "toggle" => self.sidebar_hidden = !self.sidebar_hidden,
                     _ => {
-                        self.push_notice("Usage: `/sidebar [show | hide | toggle]` (or press `F7`).", true);
+                        self.push_notice(
+                            "Usage: `/sidebar [show | hide | toggle | files]` (or press `F7`).",
+                            true,
+                        );
                         return CommandAction::None;
                     }
                 }
@@ -3340,6 +3372,36 @@ impl AppState {
                 } else {
                     "Docked right-hand sidebars visible."
                 });
+                CommandAction::None
+            }
+            "vim" => {
+                if rest.trim().eq_ignore_ascii_case("copy") {
+                    self.enter_transcript_copy_mode();
+                    return CommandAction::None;
+                }
+                let next = match rest.trim().to_ascii_lowercase().as_str() {
+                    "" | "toggle" => !self.vim_composer_enabled,
+                    "on" | "true" | "1" | "enable" => true,
+                    "off" | "false" | "0" | "disable" => false,
+                    _ => {
+                        self.push_notice(
+                            "Usage: `/vim [on | off | copy]` — modal Vim editing in the prompt composer (`copy` opens Vim transcript copy mode).",
+                            true,
+                        );
+                        return CommandAction::None;
+                    }
+                };
+                self.vim_composer_enabled = next;
+                self.composer_vim_normal = false;
+                self.composer_vim_pending_d = false;
+                self.push_notice(
+                    if next {
+                        "Vim composer mode ON (`Esc` enters Normal mode: hjkl/wb/0$/x/dd/u/Ctrl+R/i/a)."
+                    } else {
+                        "Vim composer mode OFF."
+                    },
+                    false,
+                );
                 CommandAction::None
             }
             "attach" => {

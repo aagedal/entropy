@@ -174,6 +174,15 @@ pub struct EntropyConfig {
     /// `/entropy loop`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub welcome_animation_loop: Option<bool>,
+    /// Opt-in modal Vim editing inside the prompt composer (`/vim`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vim_composer: Option<bool>,
+    /// Screen-reader / accessible TUI mode (`"auto"`, `"on"`, or `"off"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_reader: Option<String>,
+    /// Show the live Changed-Files Git panel in the docked right-hand sidebar (`/sidebar files`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_files_sidebar: Option<bool>,
     /// Optional user-defined per-model token pricing in USD per 1,000,000 tokens (supports local
     /// models for power/hardware cost estimates as well as custom cloud overrides).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -316,6 +325,9 @@ impl std::fmt::Debug for EntropyConfig {
             theme,
             max_conversation_width,
             welcome_animation_loop,
+            vim_composer,
+            screen_reader,
+            show_files_sidebar,
             model_pricing,
             macos_option_shortcuts,
             auto_update_check,
@@ -383,6 +395,9 @@ impl std::fmt::Debug for EntropyConfig {
             .field("theme", theme)
             .field("max_conversation_width", max_conversation_width)
             .field("welcome_animation_loop", welcome_animation_loop)
+            .field("vim_composer", vim_composer)
+            .field("screen_reader", screen_reader)
+            .field("show_files_sidebar", show_files_sidebar)
             .field("model_pricing", model_pricing)
             .field("macos_option_shortcuts", macos_option_shortcuts)
             .field("auto_update_check", auto_update_check)
@@ -471,6 +486,9 @@ const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "theme",
     "max_conversation_width",
     "welcome_animation_loop",
+    "vim_composer",
+    "screen_reader",
+    "show_files_sidebar",
     "model_pricing",
     "macos_option_shortcuts",
     "auto_update_check",
@@ -641,6 +659,9 @@ impl EntropyConfig {
         safe.theme = self.theme.clone();
         safe.max_conversation_width = self.max_conversation_width;
         safe.welcome_animation_loop = self.welcome_animation_loop;
+        safe.vim_composer = self.vim_composer;
+        safe.screen_reader = self.screen_reader.clone();
+        safe.show_files_sidebar = self.show_files_sidebar;
         safe.model_pricing = self.model_pricing.clone();
         safe.macos_option_shortcuts = self.macos_option_shortcuts;
         match self.auto_update_check {
@@ -1753,6 +1774,15 @@ impl EntropyConfig {
         if other.welcome_animation_loop.is_some() {
             self.welcome_animation_loop = other.welcome_animation_loop;
         }
+        if other.vim_composer.is_some() {
+            self.vim_composer = other.vim_composer;
+        }
+        if other.screen_reader.is_some() {
+            self.screen_reader = other.screen_reader;
+        }
+        if other.show_files_sidebar.is_some() {
+            self.show_files_sidebar = other.show_files_sidebar;
+        }
         for (model, pricing) in other.model_pricing {
             self.model_pricing.insert(model, pricing);
         }
@@ -2075,6 +2105,29 @@ impl EntropyConfig {
     /// while visible and focused (`false` by default — plays once on launch then pauses).
     pub fn welcome_animation_loop_enabled(&self) -> bool {
         self.welcome_animation_loop.unwrap_or(false)
+    }
+
+    pub fn vim_composer_enabled(&self) -> bool {
+        self.vim_composer.unwrap_or(false)
+    }
+
+    pub fn screen_reader_enabled(&self) -> bool {
+        match self
+            .screen_reader
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("on" | "true" | "1") => true,
+            Some("off" | "false" | "0") => false,
+            _ => std::env::var("ENTROPY_ACCESSIBLE")
+                .ok()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on")),
+        }
+    }
+
+    pub fn show_files_sidebar_enabled(&self) -> bool {
+        self.show_files_sidebar.unwrap_or(false)
     }
 
     /// Returns whether macOS Option-composed characters (`π`, `µ`, `®`, `∫`, `ƒ`, `∂`) should

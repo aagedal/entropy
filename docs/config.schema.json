@@ -135,6 +135,21 @@
       "default": false,
       "description": "Continuously loop the 3D Braille welcome animation while visible and focused (default false: plays once on launch, toggle via `/entropy loop`)."
     },
+    "vim_composer": {
+      "type": "boolean",
+      "default": false,
+      "description": "Enable modal Vim editing inside the prompt composer (toggle via /vim)."
+    },
+    "screen_reader": {
+      "type": "string",
+      "enum": ["auto", "on", "off"],
+      "description": "Accessible / screen-reader TUI mode (disables decorative animations and spinners)."
+    },
+    "show_files_sidebar": {
+      "type": "boolean",
+      "default": false,
+      "description": "Show the live Changed-Files Git panel in the docked right-hand sidebar (toggle via /sidebar files)."
+    },
     "model_pricing": {
       "type": "object",
       "description": "Optional per-model token cost overrides in USD per 1M tokens (useful for local model power/hardware estimates or custom cloud rates).",

@@ -180,6 +180,24 @@ pub(super) fn handle_vim_copy_mode_key(state: &mut AppState, key: KeyEvent) -> L
             state.set_info_toast("Nothing to copy on this line.");
             return LoopEffect::None;
         }
+        KeyCode::Char('Q') => {
+            let quoted = if let Some(sel) = mode.selection() {
+                crate::ui::extract_transcript_selection(state, sel)
+            } else {
+                crate::ui::extract_transcript_line(state, mode.cursor.line)
+                    .map(|s| s.trim_end().to_string())
+                    .filter(|s| !s.is_empty())
+            };
+            state.exit_transcript_copy_mode();
+            if let Some(text) = quoted {
+                state.composer.insert_quote(&text);
+                state.on_composer_edited();
+                state.set_info_toast("Quoted selection into composer.");
+            } else {
+                state.set_info_toast("Nothing to quote on this line.");
+            }
+            return LoopEffect::None;
+        }
         KeyCode::Enter | KeyCode::Char('o') => {
             if let Some(line_text) = crate::ui::extract_transcript_line(state, mode.cursor.line)
                 && let Some(target) = crate::platform::extract_link_from_line(
