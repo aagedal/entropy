@@ -864,6 +864,16 @@ pub fn html_to_markdown(html: &str) -> String {
                 .unwrap_or("")
                 .to_ascii_lowercase();
 
+            // Block-level tags nested inside an `<a>` (card links: `<a><h3>Title</h3><p>Blurb</p></a>`)
+            // must not emit heading markers / paragraph breaks into `out` while the
+            // text itself flows into the link label; treat them as a word break in the label.
+            if active_link_href.is_some() && is_link_nested_block_tag(&tag_name) {
+                if !active_link_text.is_empty() && !active_link_text.ends_with(' ') {
+                    active_link_text.push(' ');
+                }
+                continue;
+            }
+
             if !is_close {
                 match tag_name.as_str() {
                     "script" => {
@@ -963,10 +973,14 @@ pub fn html_to_markdown(html: &str) -> String {
                             active_link_text.clear();
                         }
                     }
-                    "td" | "th"
-                        if !out.ends_with('\n') && !out.ends_with(' ') && !out.is_empty() =>
-                    {
-                        out.push_str(" | ");
+                    "td" | "th" => {
+                        // Pretty-printed tables leave a collapsed space between `</td>` and
+                        // `<td>`; that must not suppress the column separator.
+                        let kept = out.trim_end_matches(' ').len();
+                        if kept > 0 && !out[..kept].ends_with('\n') {
+                            out.truncate(kept);
+                            out.push_str(" | ");
+                        }
                     }
                     _ => {}
                 }
@@ -1097,6 +1111,12 @@ fn push_block_break(out: &mut String) {
     if out.is_empty() {
         return;
     }
+    // `<li><p>…` / `<blockquote><p>…`: the marker was just written, so keep the
+    // block's text on the marker line instead of orphaning `- ` / `> `.
+    let last_line = out.rsplit('\n').next().unwrap_or("");
+    if last_line.ends_with(' ') && last_line.trim_end().chars().all(|c| matches!(c, '-' | '>' | ' ')) {
+        return;
+    }
     if out.ends_with("\n\n") {
         return;
     }
@@ -1105,6 +1125,27 @@ fn push_block_break(out: &mut String) {
     } else {
         out.push_str("\n\n");
     }
+}
+
+fn is_link_nested_block_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "h1" | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "p"
+            | "div"
+            | "section"
+            | "article"
+            | "main"
+            | "header"
+            | "blockquote"
+            | "li"
+            | "br"
+            | "hr"
+    )
 }
 
 fn push_collapsed_whitespace(out: &mut String, text: &str) {
@@ -1554,6 +1595,41 @@ mod tests {
             "expected clean link in markdown: {md:?}"
         );
         assert!(!md.contains("href="), "raw html attribute leaked: {md:?}");
+    }
+
+    #[test]
+    fn html_to_markdown_keeps_cell_separators_in_pretty_printed_tables() {
+        let md = html_to_markdown(
+            "<table>\n  <tr>\n    <th>Key</th>\n    <th>Default</th>\n  </tr>\n  <tr>\n    <td>timeout</td>\n    <td>30</td>\n  </tr>\n</table>",
+        );
+        assert!(md.contains("Key | Default"), "{md:?}");
+        assert!(md.contains("timeout | 30"), "{md:?}");
+        assert_eq!(
+            html_to_markdown("<table><tr><td>a</td><td>b</td></tr></table>"),
+            "a | b"
+        );
+    }
+
+    #[test]
+    fn html_to_markdown_keeps_block_content_on_list_and_quote_markers() {
+        let md = html_to_markdown(
+            "<ul><li><p>First item</p></li><li><p>Second item</p></li></ul><blockquote><p>Quoted</p></blockquote>",
+        );
+        assert!(md.contains("- First item\n- Second item"), "{md:?}");
+        assert!(md.contains("> Quoted"), "{md:?}");
+        assert!(!md.contains("-\n"), "{md:?}");
+    }
+
+    #[test]
+    fn html_to_markdown_block_tags_inside_links_stay_in_the_label() {
+        let md = html_to_markdown(
+            r#"<p>Latest:</p><a href="/post/1"><h3>Card Title</h3><p>Card description</p></a>"#,
+        );
+        assert!(
+            md.contains("[Card Title Card description](/post/1)"),
+            "{md:?}"
+        );
+        assert!(!md.contains("###"), "{md:?}");
     }
 
     #[test]
