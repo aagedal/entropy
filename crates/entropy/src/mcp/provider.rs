@@ -908,6 +908,42 @@ pub(super) fn format_mcp_result(result: &Value) -> String {
                         }
                     }
                 }
+            } else if item["type"].as_str() == Some("audio")
+                && let Some(raw_data) = item["data"].as_str()
+            {
+                // Never dump base64 audio into the model context; describe it instead.
+                let mime = item["mimeType"].as_str().map(str::trim).unwrap_or("audio");
+                let b64_len = raw_data.bytes().filter(|b| !b.is_ascii_whitespace()).count();
+                text_parts.push(format!("[audio omitted ({mime}, ~{} bytes)]", b64_len * 3 / 4));
+            } else if item["type"].as_str() == Some("resource")
+                && let Some(resource) = item.get("resource").filter(|r| r.is_object())
+            {
+                // Embedded resources: surface their text like `resources/read`, never raw JSON.
+                let uri = resource["uri"].as_str().unwrap_or("");
+                if let Some(text) = resource["text"].as_str() {
+                    if uri.is_empty() {
+                        text_parts.push(text.to_string());
+                    } else {
+                        text_parts.push(format!("--- {uri} ---\n{text}"));
+                    }
+                } else if let Some(blob) = resource["blob"].as_str() {
+                    let mime = resource["mimeType"]
+                        .as_str()
+                        .unwrap_or("application/octet-stream");
+                    text_parts.push(format!(
+                        "[binary resource {uri} ({mime}, {} base64 chars)]",
+                        blob.len()
+                    ));
+                } else {
+                    text_parts.push(item.to_string());
+                }
+            } else if item["type"].as_str() == Some("resource_link")
+                && let Some(uri) = item["uri"].as_str()
+            {
+                match item["name"].as_str().map(str::trim).filter(|n| !n.is_empty()) {
+                    Some(name) => text_parts.push(format!("[resource link: {uri} ({name})]")),
+                    None => text_parts.push(format!("[resource link: {uri}]")),
+                }
             } else {
                 text_parts.push(item.to_string());
             }

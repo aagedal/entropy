@@ -16,6 +16,23 @@ fn qualifies_names_and_formats_mcp_results() {
         "isError": true
     });
     assert_eq!(format_mcp_result(&err), "Error: boom");
+
+    // Audio, embedded resources, and resource links are summarized instead of dumped as JSON.
+    let mixed = json!({
+        "content": [
+            { "type": "audio", "mimeType": "audio/wav", "data": "QUJD".repeat(1000) },
+            { "type": "resource", "resource": { "uri": "file:///notes.md", "text": "# Notes" } },
+            { "type": "resource", "resource": { "uri": "file:///a.bin", "mimeType": "application/zip", "blob": "AAAA" } },
+            { "type": "resource_link", "uri": "file:///big.log", "name": "big.log" }
+        ]
+    });
+    assert_eq!(
+        format_mcp_result(&mixed),
+        "[audio omitted (audio/wav, ~3000 bytes)]\n\
+         --- file:///notes.md ---\n# Notes\n\
+         [binary resource file:///a.bin (application/zip, 4 base64 chars)]\n\
+         [resource link: file:///big.log (big.log)]"
+    );
 }
 
 fn fake_manager(count: usize) -> McpManager {
@@ -400,6 +417,49 @@ done
         .await;
     assert_eq!(second_out, "restarted-ok");
     assert_eq!(std::fs::read_to_string(&count_file).unwrap().trim(), "2");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stdio_mcp_status_reports_server_negotiated_protocol_version() {
+    let dir = std::env::temp_dir().join(format!("entropy-mcp-proto-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("mock_mcp.sh");
+    let sh_body = r#"#!/bin/sh
+while IFS= read -r line; do
+  ID=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+*'"method":"initialize"'*)
+  echo "{\"jsonrpc\":\"2.0\",\"id\":$ID,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{}}}"
+  ;;
+*'"method":"tools/list"'*)
+  echo "{\"jsonrpc\":\"2.0\",\"id\":$ID,\"result\":{\"tools\":[]}}"
+  ;;
+  esac
+done
+"#;
+    std::fs::write(&script, sh_body).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let mut servers = BTreeMap::new();
+    servers.insert(
+        "local".into(),
+        McpServerConfig {
+            command: script.display().to_string(),
+            enabled: true,
+            ..Default::default()
+        },
+    );
+    let mgr = McpManager::connect_all(&servers, &dir).await;
+    let status = &mgr.statuses()[0];
+    assert!(status.connected, "{:?}", status.error);
+    assert_eq!(status.protocol.as_deref(), Some("2024-11-05"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

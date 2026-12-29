@@ -660,6 +660,8 @@ pub(super) struct StdioMcpClient {
     /// Serializes spawning/restarting the child process so concurrent callers don't double-spawn.
     spawn_lock: Mutex<()>,
     capabilities: Mutex<ServerCapabilities>,
+    /// Protocol version the server answered in its last `initialize` result.
+    protocol_version: Mutex<String>,
     next_id: AtomicU64,
 }
 
@@ -681,6 +683,7 @@ impl StdioMcpClient {
             session: RwLock::new(None),
             spawn_lock: Mutex::new(()),
             capabilities: Mutex::new(ServerCapabilities::default()),
+            protocol_version: Mutex::new(MCP_PROTOCOL_VERSION.to_string()),
             next_id: AtomicU64::new(1),
         };
         client.get_or_spawn_session().await?;
@@ -689,6 +692,10 @@ impl StdioMcpClient {
 
     pub(super) async fn capabilities(&self) -> ServerCapabilities {
         *self.capabilities.lock().await
+    }
+
+    pub(super) async fn protocol_version(&self) -> String {
+        self.protocol_version.lock().await.clone()
     }
 
     async fn spawn_and_handshake(&self) -> anyhow::Result<StdioProcess> {
@@ -870,6 +877,13 @@ impl StdioMcpClient {
                 }
             })?;
         *self.capabilities.lock().await = ServerCapabilities::from_init_result(&init_res);
+        let negotiated = init_res
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| is_valid_protocol_version(s))
+            .unwrap_or(init_proto);
+        *self.protocol_version.lock().await = negotiated.to_string();
         proc.notify("notifications/initialized", json!({})).await?;
         Ok(proc)
     }
