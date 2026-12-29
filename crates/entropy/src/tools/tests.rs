@@ -163,6 +163,12 @@ async fn edits_exact_multi_and_returns_diff() {
 async fn searches_skip_ignored_files() {
     let (root, ws) = workspace("search");
     assert_eq!(run(&ws, "glob", json!({"pattern": "*.rs"})).await, "src/lib.rs\n");
+    // A leading `./` must not turn the glob into a literal that never matches.
+    assert_eq!(run(&ws, "glob", json!({"pattern": "./src/*.rs"})).await, "src/lib.rs\n");
+    assert_eq!(
+        run(&ws, "grep", json!({"pattern": "fn one", "include": "./src/*.rs"})).await,
+        "src/lib.rs:1: fn one() {}\n"
+    );
     let all = run(&ws, "glob", json!({"pattern": "*"})).await;
     assert!(all.contains("src/lib.rs"), "expected src/lib.rs in {all}");
     assert!(!all.contains("ignored"), "glob('*') must respect .gitignore, got: {all}");

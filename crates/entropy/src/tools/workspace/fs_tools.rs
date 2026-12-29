@@ -1147,6 +1147,15 @@ fn split_glob_patterns(raw: &str) -> Vec<&str> {
     parts
 }
 
+/// Strips leading `./` segments from a glob: gitignore-style override globs are matched against
+/// root-relative paths (`src/a.rs`), so `./src/*.rs` would otherwise never match anything.
+fn strip_leading_dot_slash(mut pat: &str) -> &str {
+    while let Some(rest) = pat.strip_prefix("./") {
+        pat = rest.trim_start_matches('/');
+    }
+    pat
+}
+
 struct WalkedFile {
     display_path: PathBuf,
     /// Verified canonical path when `display_path` is a leaf symlink; `None` for regular files
@@ -1175,10 +1184,13 @@ fn walk_files_in_workspace(
     let include_matcher = match include.map(str::trim).filter(|s| !s.is_empty()) {
         Some(pattern) => {
             let mut overrides = ignore::overrides::OverrideBuilder::new(root);
-            for pat in split_glob_patterns(pattern) {
-                overrides
-                    .add(pat)
-                    .map_err(|e| format!("bad pattern {pat}: {e}"))?;
+            for raw_pat in split_glob_patterns(pattern) {
+                let pat = strip_leading_dot_slash(raw_pat);
+                if !pat.is_empty() {
+                    overrides
+                        .add(pat)
+                        .map_err(|e| format!("bad pattern {raw_pat}: {e}"))?;
+                }
             }
             Some(overrides.build().map_err(|e| e.to_string())?)
         }
@@ -1190,7 +1202,7 @@ fn walk_files_in_workspace(
             for raw_pat in split_glob_patterns(pattern) {
                 // Strip accidental leading `!` on exclude patterns so `exclude: "!*.test.ts"`
                 // still registers as a positive match inside the exclude matcher.
-                let pat = raw_pat.strip_prefix('!').unwrap_or(raw_pat).trim();
+                let pat = strip_leading_dot_slash(raw_pat.strip_prefix('!').unwrap_or(raw_pat).trim());
                 if !pat.is_empty() {
                     overrides
                         .add(pat)

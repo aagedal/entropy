@@ -464,6 +464,15 @@ impl Workspace {
         self.read_tracker.clear_read_ranges();
     }
 
+    /// Forgets delivered read ranges for one file (keeping its freshness stamp) so a later `read`
+    /// is never answered with an "unchanged since earlier read" stub for lines the model did not
+    /// actually see, e.g. after `batch` filtered or clipped a `read` result.
+    pub(crate) fn forget_read_ranges(&self, raw_path: &str) {
+        if let Ok(resolved) = self.resolver.resolve(raw_path, Access::Read) {
+            self.read_tracker.invalidate_read_ranges(&resolved);
+        }
+    }
+
     /// Clears the set of lazily-loaded subdirectory instruction directories (call after pruning
     /// or Stage 2 compaction so nested `AGENTS.md`/`CLAUDE.md` files re-inject if evicted).
     pub fn clear_loaded_instructions(&self) {
