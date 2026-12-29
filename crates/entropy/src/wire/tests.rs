@@ -1671,6 +1671,21 @@ fn strict_max_tokens_window_clamp_parses_room_and_reconciles_thinking() {
     assert!(is_max_tokens_window_error(sglang_msg));
     assert_eq!(parse_strict_window_room(sglang_msg), Some(262_144 - 200_000 - 256));
 
+    // SGLang's own wording (current "is … on this server" and older "of …" forms).
+    let sglang_native = "Requested token count exceeds the model's maximum context length. This model's maximum context length is 32768 tokens on this server. You requested a total of 34000 tokens: 26000 tokens from the input messages and 8000 tokens for the completion. Please reduce the number of tokens in the input messages or the completion to fit within the limit.";
+    assert!(is_max_tokens_window_error(sglang_native));
+    assert_eq!(parse_strict_window_room(sglang_native), Some(32_768 - 26_000 - 256));
+    let sglang_old = "Requested token count exceeds the model's maximum context length of 32768 tokens. You requested a total of 34000 tokens: 26000 tokens from the input messages and 8000 tokens for the completion. Please reduce the number of tokens in the input messages or the completion to fit within the limit.";
+    assert!(is_max_tokens_window_error(sglang_old));
+    assert_eq!(parse_strict_window_room(sglang_old), Some(32_768 - 26_000 - 256));
+    let mut sglang_body = json!({ "model": "local", "max_tokens": 8000, "messages": [] });
+    assert!(clamp_reply_limit_in_body(
+        WireProtocol::OpenAiCompletions,
+        &mut sglang_body,
+        sglang_native
+    ));
+    assert_eq!(sglang_body["max_tokens"], 32_768 - 26_000 - 256);
+
     let anth_msg = "input length and `max_tokens` exceed context limit: 195000 + 16384 > 200000";
     assert!(is_max_tokens_window_error(anth_msg));
     assert_eq!(parse_strict_window_room(anth_msg), Some(200_000 - 195_000 - 256));
