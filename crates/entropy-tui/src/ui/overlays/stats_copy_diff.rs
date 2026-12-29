@@ -535,7 +535,7 @@ pub(super) fn draw_stats_overlay(
             )));
         } else {
             p_lines.push(Line::from(Span::styled(
-                " e.g. `0.05` (flat) or `0.05 / 0.20` (in / out); empty clears",
+                " e.g. `0.05` or `0,05` (flat), `0.05 / 0.20` (in / out); empty clears",
                 Style::default().fg(c_muted()),
             )));
         }

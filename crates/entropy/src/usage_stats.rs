@@ -424,7 +424,7 @@ pub fn parse_custom_pricing_input(raw: &str) -> Result<Option<CustomModelPricing
         return Ok(None);
     }
     let usage_err = || -> String {
-        "Enter `<flat>` or `<input> <output>` in USD per 1M tokens (e.g. `0.05` or `0.05 / 0.20`), or empty to clear."
+        "Enter `<flat>` or `<input> <output>` in USD per 1M tokens (e.g. `0.05` or `0.05 / 0.20`; `,` also works as the decimal mark), or empty to clear."
             .into()
     };
     let mut parts: Vec<String> = Vec::new();
@@ -461,7 +461,7 @@ pub fn parse_custom_pricing_input(raw: &str) -> Result<Option<CustomModelPricing
     let parse_rate = |s: &str| -> Result<f64, String> {
         let v: f64 = s
             .parse()
-            .map_err(|_| format!("Invalid dollar rate `{s}` (expected a number like `0.05`)."))?;
+            .map_err(|_| format!("Invalid dollar rate `{s}` (expected a number like `0.05` or `0,05`)."))?;
         if !v.is_finite() || v < 0.0 || v > 10_000.0 {
             return Err(format!(
                 "Rate `{s}` out of range (expected `0.0` .. `10000.0` USD per 1M tokens)."
