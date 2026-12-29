@@ -91,6 +91,48 @@ impl GitReadProvider {
         }
     }
 
+    /// Verifies that every revision endpoint in `target_rev` (single ref or `a..b` / `a...b`
+    /// range) resolves to a real Git commit (`^{commit}`), rejecting raw tree and blob OIDs that
+    /// can bypass `hidden_paths` by stripping parent directory prefixes from diff/show headers.
+    async fn verify_commit_revisions(
+        workspace_root: &Path,
+        op: &str,
+        target_rev: &str,
+    ) -> Result<(), String> {
+        let endpoints: Vec<&str> = if let Some((a, b)) = target_rev.split_once("...") {
+            [a, b].into_iter().filter(|s| !s.is_empty()).collect()
+        } else if let Some((a, b)) = target_rev.split_once("..") {
+            [a, b].into_iter().filter(|s| !s.is_empty()).collect()
+        } else {
+            vec![target_rev]
+        };
+        if endpoints.is_empty() {
+            return Err(format!("Error: unsafe or invalid git ref `{target_rev}`."));
+        }
+        for ep in endpoints {
+            let commit_spec = format!("{ep}^{{commit}}");
+            let mut verify_cmd =
+                super::workspace::git_snapshot::hardened_git_tokio_command(workspace_root);
+            verify_cmd
+                .args(["rev-parse", "--verify", "--quiet", &commit_spec])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            super::apply_noninteractive_git_ssh_env(verify_cmd.as_std_mut());
+            let verified = tokio::time::timeout(Duration::from_secs(10), verify_cmd.status())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .is_some_and(|st| st.success());
+            if !verified {
+                return Err(format!(
+                    "Error: `git_read(op=\"{op}\")` requires a valid commit revision or commit range (`{target_rev}` does not resolve to a commit; raw blob and tree objects are not allowed)."
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn is_safe_git_rev_or_range(raw: &str) -> bool {
         let raw = raw.trim();
         if raw.is_empty() || raw.starts_with('-') {
@@ -300,6 +342,12 @@ impl ToolProvider for GitReadProvider {
                     ]);
                 }
                 "diff" => {
+                    if let Some(ref r) = rev
+                        && let Err(msg) =
+                            Self::verify_commit_revisions(&self.workspace_root, "diff", r).await
+                    {
+                        return msg;
+                    }
                     git_args.extend([
                         "diff".into(),
                         "--no-ext-diff".into(),
@@ -316,6 +364,12 @@ impl ToolProvider for GitReadProvider {
                     git_args.push(rel_path.unwrap_or_else(|| ".".into()));
                 }
                 "log" => {
+                    if let Some(ref r) = rev
+                        && let Err(msg) =
+                            Self::verify_commit_revisions(&self.workspace_root, "log", r).await
+                    {
+                        return msg;
+                    }
                     git_args.extend([
                         "log".into(),
                         format!("-n{limit}"),
@@ -330,41 +384,11 @@ impl ToolProvider for GitReadProvider {
                 }
                 "show" => {
                     let target_rev = rev.unwrap_or_else(|| "HEAD".into());
-                    let endpoints: Vec<&str> = if let Some((a, b)) = target_rev.split_once("...") {
-                        [a, b].into_iter().filter(|s| !s.is_empty()).collect()
-                    } else if let Some((a, b)) = target_rev.split_once("..") {
-                        [a, b].into_iter().filter(|s| !s.is_empty()).collect()
-                    } else {
-                        vec![target_rev.as_str()]
-                    };
-                    if endpoints.is_empty() {
-                        return format!("Error: unsafe or invalid git ref `{target_rev}`.");
-                    }
-                    for ep in endpoints {
-                        let commit_spec = format!("{ep}^{{commit}}");
-                        let mut verify_cmd =
-                            super::workspace::git_snapshot::hardened_git_tokio_command(
-                                &self.workspace_root,
-                            );
-                        verify_cmd
-                            .args(["rev-parse", "--verify", "--quiet", &commit_spec])
-                            .stdin(std::process::Stdio::null())
-                            .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null());
-                        super::apply_noninteractive_git_ssh_env(verify_cmd.as_std_mut());
-                        let verified = tokio::time::timeout(
-                            Duration::from_secs(10),
-                            verify_cmd.status(),
-                        )
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .is_some_and(|st| st.success());
-                        if !verified {
-                            return format!(
-                                "Error: `git_read(op=\"show\")` requires a valid commit revision or commit range (`{target_rev}` does not resolve to a commit; raw blob and tree objects are not allowed)."
-                            );
-                        }
+                    if let Err(msg) =
+                        Self::verify_commit_revisions(&self.workspace_root, "show", &target_rev)
+                            .await
+                    {
+                        return msg;
                     }
                     git_args.extend([
                         "show".into(),
@@ -382,6 +406,12 @@ impl ToolProvider for GitReadProvider {
                     let Some(p) = rel_path else {
                         return "Error: `git_read(op=\"blame\")` requires `path`.".into();
                     };
+                    if let Some(ref r) = rev
+                        && let Err(msg) =
+                            Self::verify_commit_revisions(&self.workspace_root, "blame", r).await
+                    {
+                        return msg;
+                    }
                     git_args.extend(["blame".into(), "--date=short".into()]);
                     if let Some(r) = rev {
                         git_args.push(r);
@@ -750,7 +780,8 @@ mod tests {
             "diff.mnemonicPrefix=true bypassed hidden_paths filter: {diff_out}"
         );
 
-        // 3. Lexical traversal through `sub/../config/secret_link` symlink to visible file is blocked.
+        // 3. Lexical traversal through `sub/../config/secret_link` and `/../<ws>/config/secret_link`
+        // symlink to visible file must both be blocked.
         #[cfg(unix)]
         {
             std::fs::create_dir_all(dir.join("sub/nested")).unwrap();
@@ -766,20 +797,27 @@ mod tests {
             )
             .expect_err("unnormalized path referencing hidden symlink must be blocked");
             assert!(err.contains("hidden path"), "{err}");
+
+            let root_parent_escape = format!("/..{}/sub/config/secret_link", dir.display());
+            let err2 = GitReadProvider::validate_workspace_path(
+                &dir.join("sub"),
+                &rules,
+                &root_parent_escape,
+            )
+            .expect_err("root-parent `/../<ws>/...` path referencing hidden symlink must be blocked");
+            assert!(err2.contains("hidden path"), "{err2}");
         }
 
-        // 4. `show` must reject raw blob/tree OIDs that ignore `-- <path>` and bypass hidden_paths.
-        let blob_oid = String::from_utf8(
-            std::process::Command::new("git")
-                .current_dir(&dir)
-                .args(["rev-parse", "HEAD:sub/config/secret.txt"])
-                .output()
-                .unwrap()
-                .stdout,
-        )
-        .unwrap()
-        .trim()
-        .to_string();
+        // 4. `show` and `diff` must reject raw blob/tree OIDs that ignore `-- <path>` or strip
+        // parent directory prefixes to bypass hidden_paths.
+        let blob_out = std::process::Command::new("git")
+            .current_dir(&dir)
+            .args(["rev-parse", "--verify", "HEAD:sub/config/secret.toml"])
+            .output()
+            .unwrap();
+        assert!(blob_out.status.success(), "rev-parse blob failed");
+        let blob_oid = String::from_utf8(blob_out.stdout).unwrap().trim().to_string();
+        assert_eq!(blob_oid.len(), 40, "expected 40-hex blob OID, got `{blob_oid}`");
         let show_blob = provider
             .run(
                 "git_read",
@@ -789,8 +827,34 @@ mod tests {
             )
             .await;
         assert!(
-            show_blob.contains("Error:") && !show_blob.contains("topsecret"),
+            show_blob.contains("does not resolve to a commit") && !show_blob.contains("secret=1"),
             "git_read(show) must reject blob OIDs: {show_blob}"
+        );
+
+        let subtree_out = std::process::Command::new("git")
+            .current_dir(&dir)
+            .args(["rev-parse", "--verify", "HEAD:sub/config"])
+            .output()
+            .unwrap();
+        assert!(subtree_out.status.success(), "rev-parse subtree failed");
+        let subtree_oid = String::from_utf8(subtree_out.stdout).unwrap().trim().to_string();
+        assert_eq!(subtree_oid.len(), 40, "expected 40-hex tree OID, got `{subtree_oid}`");
+        let diff_tree_range = provider
+            .run(
+                "git_read",
+                &serde_json::json!({
+                    "op": "diff",
+                    "rev": format!("4b825dc642cb6eb9a060e54bf8d69288fbee4904..{subtree_oid}")
+                })
+                .to_string(),
+                rx.clone(),
+                None,
+            )
+            .await;
+        assert!(
+            diff_tree_range.contains("does not resolve to a commit")
+                && !diff_tree_range.contains("secret=1"),
+            "git_read(diff) must reject raw tree OID ranges: {diff_tree_range}"
         );
 
         let tree_oid = String::from_utf8(
