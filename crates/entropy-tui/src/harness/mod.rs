@@ -325,6 +325,7 @@ impl ExternalHarnessRuntime {
         spec: &ExternalHarnessSpec,
         workspace_root: &Path,
         chat: &Chat,
+        mut stopped: Option<&mut watch::Receiver<bool>>,
     ) -> anyhow::Result<String> {
         match spec.kind {
             ExternalHarnessKind::Codex => {
@@ -339,11 +340,14 @@ impl ExternalHarnessRuntime {
                 let proc = self
                     .get_or_spawn_codex(key.clone(), spec, workspace_root)
                     .await?;
-                let res = {
+                let (res, still_alive) = {
                     let mut guard = proc.lock().await;
-                    guard.compact_thread(&ext.session_id).await
+                    let res = guard
+                        .compact_thread(&ext.session_id, workspace_root, stopped.as_deref_mut())
+                        .await;
+                    (res, guard.is_alive())
                 };
-                if res.is_err() {
+                if res.is_err() || !still_alive {
                     let mut map = self.codex_sessions.lock().await;
                     if map
                         .get(&key)

@@ -1480,6 +1480,8 @@ impl AppState {
         match result {
             Ok(handoff) => {
                 self.clear_chat_runtime_state(source_chat_id);
+                self.thread_connect_seq.remove(source_chat_id);
+                self.thread_models_seq.remove(source_chat_id);
                 let new_id = handoff.chat.id.clone();
                 let title = truncate_inline(&handoff.chat.title, 28);
                 bg.chat = handoff.chat;

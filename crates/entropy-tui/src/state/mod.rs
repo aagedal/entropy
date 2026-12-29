@@ -319,6 +319,7 @@ pub struct AppState {
     pub search_seq: u64,
     pub search_cancel_gen: Arc<AtomicU64>,
     pub connect_seq: u64,
+    pub(crate) broadcast_connect_seq: Option<u64>,
     pub models_seq: u64,
     pub(crate) thread_connect_seq: HashMap<String, u64>,
     pub(crate) thread_models_seq: HashMap<String, u64>,
@@ -601,6 +602,7 @@ impl AppState {
             search_seq: 0,
             search_cancel_gen: Arc::new(AtomicU64::new(0)),
             connect_seq: 0,
+            broadcast_connect_seq: None,
             models_seq: 0,
             thread_connect_seq: HashMap::new(),
             thread_models_seq: HashMap::new(),
@@ -765,11 +767,12 @@ impl AppState {
         self.effective_approvals_for_chat(&self.chat.id)
     }
 
-    /// Clears chat-scoped runtime state (`FileReadTracker` and session approval overrides) for
-    /// `chat_id` without affecting any other open thread.
+    /// Clears chat-scoped runtime state (`FileReadTracker`, session approval overrides, and warm
+    /// external harness subprocesses) for `chat_id` without affecting any other open thread.
     pub(crate) fn clear_chat_runtime_state(&self, chat_id: &str) {
         self.sessions.clear_file_tracker_for_chat(chat_id);
         self.sessions.clear_session_approvals_for_chat(chat_id);
+        self.invalidate_external_harness_for_chat(chat_id);
     }
 
     /// Drops persistent shell runners across the foreground thread and all parked background
@@ -2447,6 +2450,7 @@ impl AppState {
         self.persist_api_key_after_connect = false;
         self.pending_connect_persist.clear();
         self.connect_seq = self.connect_seq.wrapping_add(1);
+        self.broadcast_connect_seq = Some(self.connect_seq);
         self.models_seq = self.models_seq.wrapping_add(1);
         self.active_turn_id = self.active_turn_id.wrapping_add(1);
 

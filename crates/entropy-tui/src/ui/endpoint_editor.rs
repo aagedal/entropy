@@ -512,9 +512,14 @@ impl CustomEndpointEditor {
 
         // Preserve untouched advanced fields when editing an existing profile.
         let mut prof = self.original_profile.clone().unwrap_or_default();
-        // Custom endpoints are keyed by explicit `base_url`; clear any old `provider` preset so
-        // changing the URL or auth never silently pulls in an old preset's default env var or model.
+        // Custom endpoints are keyed by explicit `base_url`; clear any old `provider` preset or
+        // external CLI harness fields so changing to an HTTP URL never silently keeps running the
+        // old harness or pulling in a preset's default env var / model.
         prof.provider = None;
+        prof.harness = None;
+        prof.command = None;
+        prof.args.clear();
+        prof.env.clear();
         prof.wire = ProfileConfig::wire_override_for_target(self.wire, None, Some(&base_url));
         prof.base_url = Some(base_url);
         prof.api_key = api_key;

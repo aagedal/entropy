@@ -453,6 +453,12 @@ for raw in sys.stdin:
             "jsonrpc": "2.0", "id": mid,
             "result": {"thread": {"id": "codex-thr-9"}}
         }), flush=True)
+    elif method == "thread/resume":
+        tid = msg["params"]["threadId"]
+        print(json.dumps({
+            "jsonrpc": "2.0", "id": mid,
+            "result": {"thread": {"id": tid}}
+        }), flush=True)
     elif method == "thread/compact/start":
         print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}), flush=True)
     elif method == "turn/start":
@@ -576,7 +582,7 @@ for raw in sys.stdin:
 
     // 3. Remote compaction (`thread/compact/start`)
     let msg = runtime
-        .compact_session(&spec, &dir, &chat)
+        .compact_session(&spec, &dir, &chat, None)
         .await
         .expect("Codex compact should succeed");
     assert!(msg.contains("thread/compact/start"));

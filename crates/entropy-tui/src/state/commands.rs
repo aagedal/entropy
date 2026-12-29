@@ -2683,6 +2683,8 @@ impl AppState {
                     Ok(()) => {
                         let old_id = self.chat.id.clone();
                         self.clear_chat_runtime_state(&old_id);
+                        self.thread_connect_seq.remove(&old_id);
+                        self.thread_models_seq.remove(&old_id);
                         self.chat = forked;
                         self.sync_active_thread_registration();
                         self.reset_transient_session_state(true, true);

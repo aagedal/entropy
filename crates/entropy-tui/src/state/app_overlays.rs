@@ -296,6 +296,8 @@ impl AppState {
                 Ok(()) => {
                     let old_id = self.chat.id.clone();
                     self.clear_chat_runtime_state(&old_id);
+                    self.thread_connect_seq.remove(&old_id);
+                    self.thread_models_seq.remove(&old_id);
                     self.chat = forked;
                     self.sync_active_thread_registration();
                     self.reset_transient_session_state(true, true);
@@ -1626,7 +1628,12 @@ impl AppState {
             {
                 self.approvals = prev;
                 if prev != ApprovalPolicy::Never {
-                    self.sessions.set_auto_allow_session(false);
+                    if self.background_threads.is_empty() {
+                        self.sessions.set_auto_allow_session(false);
+                    } else {
+                        self.sessions
+                            .set_auto_allow_session_for_chat(&self.chat.id, false);
+                    }
                 }
             }
         }
@@ -2072,7 +2079,12 @@ impl AppState {
             {
                 self.approvals = prev;
                 if prev != ApprovalPolicy::Never {
-                    self.sessions.set_auto_allow_session(false);
+                    if self.background_threads.is_empty() {
+                        self.sessions.set_auto_allow_session(false);
+                    } else {
+                        self.sessions
+                            .set_auto_allow_session_for_chat(&self.chat.id, false);
+                    }
                 }
             }
             if emit_notice {
