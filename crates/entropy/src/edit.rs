@@ -1397,9 +1397,6 @@ fn apply_indented_spans(
     file_uses_crlf: bool,
 ) -> String {
     let eol = if file_uses_crlf { "\r\n" } else { "\n" };
-    let old_indent = common_indent(old_norm.lines());
-    let new_lines: Vec<&str> = new_norm.lines().collect();
-    let new_indent = common_indent(new_lines.iter().copied());
     let new_has_trailing_nl = new_norm.ends_with('\n');
     let old_has_trailing_nl = old_norm.ends_with('\n');
 
@@ -1407,6 +1404,24 @@ fn apply_indented_spans(
     let mut cursor = 0usize;
     for m in matches {
         out.push_str(&text[cursor..m.byte_start]);
+        // `old_string` copied from mid-line (unindented first line, tail lines at the file's
+        // absolute indentation): re-anchor both strings at the file's first-line indent so the
+        // tail isn't indented a second time below.
+        let anchored: Option<(String, String)> =
+            absolute_tail_first_indent(text, m, old_norm, new_norm).map(|first_ws| {
+                let new_anchored = if new_norm.is_empty() {
+                    String::new()
+                } else {
+                    format!("{first_ws}{new_norm}")
+                };
+                (format!("{first_ws}{old_norm}"), new_anchored)
+            });
+        let (old_src, new_src) = anchored
+            .as_ref()
+            .map_or((old_norm, new_norm), |(o, n)| (o.as_str(), n.as_str()));
+        let old_indent = common_indent(old_src.lines());
+        let new_lines: Vec<&str> = new_src.lines().collect();
+        let new_indent = common_indent(new_lines.iter().copied());
         // Re-indent `new_norm` to the file's matched common indent:
         // - When `old_indent` is non-empty and every non-blank replacement line shares it, strip
         //   `old_indent` to preserve deliberate relative indentation increases.
@@ -1490,6 +1505,41 @@ fn apply_indented_spans(
     }
     out.push_str(&text[cursor..]);
     out
+}
+
+/// Models often start `old_string`/`new_string` mid-line: the first line carries no indentation
+/// while every later line keeps the file's full (absolute) indentation. Returns the file's
+/// first-line indentation when `old_norm` has exactly that shape for match `m` (every non-blank
+/// tail line's indentation equals the file line it matched), so callers can re-anchor both strings.
+fn absolute_tail_first_indent<'t>(
+    text: &'t str,
+    m: &MatchedSpan,
+    old_norm: &str,
+    new_norm: &str,
+) -> Option<&'t str> {
+    fn leading_ws(line: &str) -> &str {
+        &line[..line.len() - line.trim_start_matches([' ', '\t']).len()]
+    }
+    let window: Vec<&str> = text[m.byte_start..m.byte_end].lines().collect();
+    let old_lines: Vec<&str> = old_norm.lines().collect();
+    if window.len() != old_lines.len() || window.len() < 2 {
+        return None;
+    }
+    let first_ws = leading_ws(window[0]);
+    if first_ws.is_empty()
+        || !leading_ws(old_lines[0]).is_empty()
+        || new_norm.lines().next().is_some_and(|l| !leading_ws(l).is_empty())
+    {
+        return None;
+    }
+    let mut tail = old_lines
+        .iter()
+        .zip(&window)
+        .skip(1)
+        .filter(|(o, _)| !o.trim().is_empty())
+        .peekable();
+    tail.peek()?;
+    tail.all(|(o, w)| leading_ws(o) == leading_ws(w)).then_some(first_ws)
 }
 
 /// Formats 1-based line numbers (and brief previews when few) for ambiguous edit matches.
@@ -2612,6 +2662,41 @@ mod tests {
         let outcome = apply_multi_edit("src/lib.rs", src, &specs).unwrap();
         assert_eq!(outcome.skipped_unchanged, vec![1]);
         assert_eq!(outcome.updated, "    let x = 1;\n    let y = 20;\n");
+    }
+
+    #[test]
+    fn mid_line_old_string_with_absolute_tail_indent_is_not_double_indented() {
+        // Trailing whitespace in the file forces the LineTrimmed fallback.
+        let src = "impl Foo {\n    fn bar(&self) {\n        let x = 1;  \n        self.baz(x);\n    }\n}\n";
+        let old = "fn bar(&self) {\n        let x = 1;\n        self.baz(x);\n    }";
+        let new = "fn bar(&self) {\n        let x = 2;\n        self.baz(x);\n    }";
+        let outcome = apply_edit("src/lib.rs", src, old, new, false).unwrap();
+        assert_eq!(outcome.strategy, MatchStrategy::LineTrimmed);
+        assert_eq!(
+            outcome.updated,
+            "impl Foo {\n    fn bar(&self) {\n        let x = 2;\n        self.baz(x);\n    }\n}\n"
+        );
+
+        // Same shape via BlockAnchor (one interior line differs), including a new added line.
+        let src = "mod m {\n    fn run() {\n        let a = compute(1, 2);\n        let b = a + 1;\n        finish(b);\n    }\n}\n";
+        let old = "fn run() {\n        let a = compute(1, 3);\n        let b = a + 1;\n        finish(b);\n    }";
+        let new = "fn run() {\n        let a = compute(1, 2);\n        let b = a + 1;\n        log(b);\n        finish(b);\n    }";
+        let outcome = apply_edit("src/lib.rs", src, old, new, false).unwrap();
+        assert_eq!(outcome.strategy, MatchStrategy::BlockAnchor);
+        assert_eq!(
+            outcome.updated,
+            "mod m {\n    fn run() {\n        let a = compute(1, 2);\n        let b = a + 1;\n        log(b);\n        finish(b);\n    }\n}\n"
+        );
+
+        // A window that ends on a less-indented line keeps the first line's indentation too.
+        let src = "impl Foo {\n    fn bar(&self) {\n        go();  \n    }\n}\n";
+        let old = "fn bar(&self) {\n        go();\n    }\n}";
+        let new = "fn bar(&self) {\n        go_fast();\n    }\n}";
+        let outcome = apply_edit("src/lib.rs", src, old, new, false).unwrap();
+        assert_eq!(
+            outcome.updated,
+            "impl Foo {\n    fn bar(&self) {\n        go_fast();\n    }\n}\n"
+        );
     }
 
     #[test]

@@ -136,7 +136,8 @@ pub fn is_shell_lang(lang: &str) -> bool {
 /// if it already contains non-empty content (e.g. during live streaming).
 pub fn extract_fenced_code_blocks(markdown: &str) -> Vec<(String, String)> {
     let mut blocks = Vec::new();
-    let mut active_fence: Option<(char, usize, String)> = None;
+    // (fence char, fence length, normalized lang, opening fence indentation in bytes)
+    let mut active_fence: Option<(char, usize, String, usize)> = None;
     let mut body_lines: Vec<&str> = Vec::new();
 
     for raw_line in markdown.lines() {
@@ -158,7 +159,7 @@ pub fn extract_fenced_code_blocks(markdown: &str) -> Vec<(String, String)> {
         };
 
         if let Some((fch, fcount, fence_rest)) = fence_marker {
-            if let Some((open_ch, open_count, open_lang)) = &active_fence {
+            if let Some((open_ch, open_count, open_lang, _)) = &active_fence {
                 if fch == *open_ch && fcount >= *open_count && fence_rest.trim().is_empty() {
                     let body = body_lines.join("\n").trim_end_matches(['\n', '\r']).to_string();
                     if !body.trim().is_empty() {
@@ -175,19 +176,26 @@ pub fn extract_fenced_code_blocks(markdown: &str) -> Vec<(String, String)> {
                     .unwrap_or("")
                     .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_' && c != '+' && c != '#')
                     .to_ascii_lowercase();
-                active_fence = Some((fch, fcount, lang));
+                active_fence = Some((fch, fcount, lang, raw_line.len() - trimmed.len()));
                 body_lines.clear();
                 continue;
             }
         }
 
-        if active_fence.is_some() {
-            body_lines.push(raw_line);
+        if let Some((_, _, _, indent)) = &active_fence {
+            // CommonMark: strip up to the opening fence's indentation from each content line,
+            // so a code block nested under a list item copies without the list's indent.
+            let strip = raw_line
+                .bytes()
+                .take(*indent)
+                .take_while(|&b| b == b' ' || b == b'\t')
+                .count();
+            body_lines.push(&raw_line[strip..]);
         }
     }
 
     // Preserve non-empty content from an in-progress (unclosed) streaming fence.
-    if let Some((_, _, open_lang)) = active_fence {
+    if let Some((_, _, open_lang, _)) = active_fence {
         let body = body_lines.join("\n").trim_end_matches(['\n', '\r']).to_string();
         if !body.trim().is_empty() {
             blocks.push((open_lang, body));

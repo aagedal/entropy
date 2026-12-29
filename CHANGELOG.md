@@ -2,6 +2,26 @@
 
 All notable changes to Entropy are documented in this file.
 
+## [0.21.0] - 2026-12-30
+
+### Remote SSH Workspaces, AI Guardian Approvals, Automations & Shared MCP Broker
+- **Remote SSH workspace target (`--ssh [user@]host[:port]:/remote/path`)**: Runs shell and file operations on a remote host over non-interactive SSH (IPv6 targets included) while the model, TUI, and session state stay local.
+- **AI Guardian approval reviewer & `[classifier]` role**: Added an auxiliary `[classifier]` model role (`profile`, `reasoning_effort`) used for AI Guardian approvals (`approvals_reviewer = "guardian"` / `--approvals-reviewer guardian`, failing closed to the user), commit drafting, and background memory review.
+- **Persistent mode & declarative `[[automations]]`**: Added lightweight Persistent mode (`/persistent [on|off]`, `--persistent`) that verifies edits with real build/test checks before a turn stops, plus validated cron-style `[[automations]]` routines (`/automations [list|run <name>]`, `--list-automations`, `--automation <name>`).
+- **Cross-process shared local MCP broker (`--mcp-broker`)**: Lets concurrent Entropy processes share local stdio MCP servers through a `0600` Unix socket instead of each spawning its own copies.
+- **Scripted read-only `batch` tool & BM25 `session_search`**: Opt-in `batch` (`--tools +batch`) chains read-only `glob`/`grep`/`read`/`outline`/`git_read` steps with local regex filtering, head/tail trimming, and `from_prev` file chaining; `session_search` (`--tools +session_search`) adds BM25 + prefix recall across saved project sessions. `/memory review` stages memory and skill suggestions (opt-in `background_review = true`), and skills get a staleness audit.
+- **Cache-safe context & smarter compaction**: The Step-0 system prompt is now frozen, with Plan ↔ Build switches and `/tools` changes sent as append-only `<runtime_update>` deltas that keep local and cloud prefix caches warm; compaction preserves explicit user constraints and supports `auto_compact_at` (globally or per `[profiles.<name>.compaction]`).
+- **Local model telemetry**: Live quant/VRAM/slot telemetry from `llama-server`, Ollama (`/api/ps`), and Unsloth Studio, plus local Unsloth key discovery.
+- **TUI ergonomics**: Modal Vim composer (`/vim`, `vim_composer = true`), Fish-style history ghost-text, `Q` in `Alt+V` copy mode to quote transcript lines into the composer, a live Changed-Files Git sidebar (`/sidebar files`), `/stash [pop]` for composer drafts, and an accessible / screen-reader mode (`--accessible`, `screen_reader = "on"`).
+
+### Fixes & Hardening
+- **Approvals, sandbox & hidden paths**: Closed piped here-string, Windows shell, script-wrapper, lexical root-parent, symlink-escape, and `git_read` diff bypasses; hardened bwrap ancestor renames and symlinked path rules; and stopped hidden paths leaking through custom `diff.srcPrefix`/`diff.dstPrefix`, forced `color.ui=always`, and `--stat` totals lines.
+- **Edit engine & tools**: Fuzzy edits whose `old_string` starts mid-line no longer double-indent the rest of the block; `batch` reads no longer cause later `read` calls to be deduplicated against lines the model never saw; `./`-prefixed globs and batch grep `offset` work; the C/C++ outline skips local `struct foo *p;` variables and finds next-line-brace function definitions; Rust/JS outlines handle qualifiers and `} else if` branches; and TAP output keeps `# SKIP`/`# TODO` lines.
+- **Web fetch & shell explainer**: Fetched HTML keeps `|` table separators in pretty-printed tables, list/quote markers on `<li><p>` / `<blockquote><p>` content, and readable card-link labels; the `[?]` explainer keeps `sudo rm` at High risk and no longer lets long runs of `KEY=VALUE` assignments hide the real command.
+- **Providers, MCP & import**: SGLang's native context-window error now triggers a one-step `max_tokens` clamp instead of compaction; text-completion params that providers reject are no longer sent; stdio MCP servers report their negotiated protocol, and audio/resource results are summarized instead of being sent as raw JSON; `/import` drops self-referencing `${VAR}` env entries and warns about other unexpanded placeholders; and Claude Code agent files' `model: inherit` keeps the parent model instead of being sent as a literal model ID.
+- **Engine, harnesses & sessions**: Tightened project stop, archive gates, steering resets, sub-agent cancellation, and undo; transcripts stay valid and resumable when external CLIs fail mid-turn; background threads keep their approvals, toolsets, and steer/follow-up handling isolated; and cron `*/N` day fields, leap days, and POSIX DOM/DOW semantics are correct.
+- **TUI polish**: Wrapped indented lines and diff context lines no longer start with a blank row; `/copy` strips a list-nested code fence's indentation; `/mcp add` keeps Windows backslash paths; custom pricing accepts decimal commas; and the threads overview spacing, word-wrap margin, token/duration rounding (`60.0s`, `1000k`), Vim-mode global keys, `/plan` arguments, and blank `ask_user` answers are fixed.
+
 ## [0.20.1] - 2026-12-28
 
 ### Security, Sandbox & Boundary Hardening

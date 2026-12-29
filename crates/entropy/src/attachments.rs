@@ -483,7 +483,12 @@ pub fn build_tool_message(call_id: &str, raw_result: &str) -> Value {
     if let Some((header, data_url)) = raw_result.split_once(img_marker)
         && data_url.starts_with("data:image/")
     {
+        // Notes appended by `append_tool_result_note` (e.g. the `[ctx: … (59%) …]` meter) land
+        // after the header line, so only parse the first line.
         let name = header
+            .lines()
+            .next()
+            .unwrap_or("")
             .strip_prefix("[Image: ")
             // File names may contain ` (`, e.g. `Screenshot (2).png`, so split at the last one.
             .map(|rest| rest.rsplit_once(" (").map_or(rest, |(name, _)| name))
@@ -519,6 +524,15 @@ pub fn build_tool_message(call_id: &str, raw_result: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_image_name_ignores_notes_appended_before_the_image_marker() {
+        let mut raw = encode_tool_image_result("Screenshot (2).png", "image/png", 1234, "AAAA");
+        append_tool_result_note(&mut raw, "\n[ctx: 14.2k/24.0k (59%) · 42s]");
+        let msg = build_tool_message("call_1", &raw);
+        assert_eq!(msg["content"][1]["entropy_image_name"], "Screenshot (2).png");
+        assert!(msg["content"][0]["text"].as_str().unwrap().contains("[ctx: 14.2k"));
+    }
 
     #[test]
     fn loads_png_and_builds_multimodal_user_message() {

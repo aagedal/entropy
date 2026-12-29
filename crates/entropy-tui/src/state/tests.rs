@@ -2222,6 +2222,14 @@ echo streaming_cmd";
     assert_eq!(blocks[2], ("rust".into(), "fn main() {}".into()));
     assert_eq!(blocks[3], ("zsh".into(), "echo streaming_cmd".into()));
 
+    // A fence nested under a list item copies without the list indentation
+    // (but keeps the code's own relative indentation).
+    let nested = "1. Add:\n   ```python\n   def foo():\n       return 1\n   ```\n";
+    assert_eq!(
+        extract_fenced_code_blocks(nested),
+        vec![("python".to_string(), "def foo():\n    return 1".to_string())]
+    );
+
     // 2. Empty session `/copy` shows a notice instead of opening an empty overlay.
     let mut state = test_state();
     assert!(matches!(state.handle_slash_command("/copy"), CommandAction::None));

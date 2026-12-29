@@ -379,9 +379,10 @@ fn strip_leading_wrappers_for_explain(
     let mut idx = 0usize;
     let mut rounds = 0usize;
     while idx < cur.len() && rounds < 8 {
-        rounds += 1;
         let tok = cur[idx].as_str();
-        // Skip env assignments `KEY=VALUE`.
+        // Skip env assignments `KEY=VALUE`. These always advance `idx` and never
+        // grow `cur`, so they don't count against the wrapper-round limit (which
+        // only exists to bound `env -S` re-expansion).
         if let Some((k, _)) = tok.split_once('=')
             && !k.is_empty()
             && !tok.starts_with('-')
@@ -391,6 +392,7 @@ fn strip_leading_wrappers_for_explain(
             idx += 1;
             continue;
         }
+        rounds += 1;
         let base = tok.rsplit('/').next().unwrap_or(tok).to_ascii_lowercase();
         match base.as_str() {
             "sudo" | "doas" => {
@@ -896,7 +898,8 @@ fn explain_single_segment(seg: &str) -> (String, CommandRisk, Vec<String>) {
             let forced = args.iter().any(|a| {
                 (a.starts_with('-') && !a.starts_with("--") && a.contains('f')) || *a == "--force"
             });
-            risk = if recursive || forced { CommandRisk::High } else { CommandRisk::Medium };
+            // Raise, never lower: `sudo rm` must stay High.
+            risk = risk.max(if recursive || forced { CommandRisk::High } else { CommandRisk::Medium });
             if recursive {
                 warnings.push("Recursively deletes files and directories (`rm -r`).".into());
             } else {
@@ -1128,6 +1131,25 @@ fn explain_cargo(args: &[&str], risk: &mut CommandRisk, warnings: &mut Vec<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn privileged_plain_rm_keeps_high_risk() {
+        let exp = explain_shell_command("sudo rm /etc/passwd");
+        assert_eq!(exp.risk, CommandRisk::High);
+        assert!(exp.warnings.iter().any(|w| w.contains("elevated privileges")));
+        assert_eq!(explain_shell_command("rm notes.txt").risk, CommandRisk::Medium);
+    }
+
+    #[test]
+    fn many_env_assignments_do_not_hide_the_real_command() {
+        let exp = explain_shell_command("A=1 B=2 C=3 D=4 E=5 F=6 G=7 H=8 I=9 rm -rf /");
+        assert_eq!(exp.risk, CommandRisk::High);
+        assert!(exp.warnings.iter().any(|w| w.contains("rm -r")));
+
+        let exp = explain_shell_command("A=1 B=2 C=3 D=4 E=5 F=6 G=7 H=8 sudo ls");
+        assert_eq!(exp.risk, CommandRisk::High);
+        assert!(exp.warnings.iter().any(|w| w.contains("elevated privileges")));
+    }
 
     #[test]
     fn explains_pipelines_and_flags_destructive_commands() {

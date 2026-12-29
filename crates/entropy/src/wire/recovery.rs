@@ -823,6 +823,7 @@ pub(crate) fn is_max_tokens_window_error(msg: &str) -> bool {
         "max_output_tokens",
         "maxoutputtokens",
         "in the completion",
+        "for the completion",
         "completion tokens",
     ]
     .iter()
@@ -881,12 +882,20 @@ fn parse_strict_window_room_status(msg: &str) -> ParsedStrictRoom {
         digits.parse::<u64>().ok()
     };
 
-    // Pattern A (SGLang / vLLM / OpenAI):
+    // Pattern A (vLLM / OpenAI):
     // "... maximum context length is 262144 tokens. However, you requested 262500 tokens (200000 in the messages, 62500 in the completion)"
-    if let Some(win_pos) = lower.find("maximum context length is ")
-        && let Some(window) =
-            extract_first_num(&lower[win_pos + "maximum context length is ".len()..])
-        && let Some(msg_pos) = lower.find(" in the messages")
+    // SGLang:
+    // "... maximum context length is 32768 tokens on this server. You requested a total of 34000 tokens: 26000 tokens from the input messages and 8000 tokens for the completion. ..."
+    // (older SGLang: "... maximum context length of 32768 tokens. You requested ...")
+    let window_start = ["maximum context length is ", "maximum context length of "]
+        .iter()
+        .find_map(|p| lower.find(p).map(|pos| pos + p.len()));
+    let messages_pos = lower
+        .find(" in the messages")
+        .or_else(|| lower.find(" tokens from the input messages"));
+    if let Some(ws) = window_start
+        && let Some(window) = extract_first_num(&lower[ws..])
+        && let Some(msg_pos) = messages_pos
         && let Some(input) = extract_last_num(&lower[..msg_pos])
     {
         let room = window.saturating_sub(input).saturating_sub(256);
