@@ -253,6 +253,9 @@ pub fn parse_agent_markdown(
                         }
                         "mode" | "isolation" => mode = SubagentMode::parse(&val),
                         "profile" => profile = Some(val),
+                        // Claude Code agent files use `model: inherit` for "use the parent's
+                        // model"; it is not a real model ID, so keep the parent endpoint's model.
+                        "model" if val.eq_ignore_ascii_case("inherit") => {}
                         "model" => model = Some(val),
                         "max_steps" | "max-steps" => {
                             if let Ok(n) = val.parse::<usize>()
@@ -428,6 +431,24 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.name, "real-agent");
         assert!(parsed.model.is_none());
+
+        // Claude Code's `model: inherit` means "use the parent model", not a literal model ID.
+        let inherit = parse_agent_markdown(
+            "---\nname: reviewer\nmodel: inherit\n---\nReview code.\n",
+            "reviewer",
+            AgentScope::Global,
+            PathBuf::from("reviewer.md"),
+        )
+        .unwrap();
+        assert!(inherit.model.is_none());
+        let pinned = parse_agent_markdown(
+            "---\nname: reviewer\nmodel: gpt-5-mini\n---\nReview code.\n",
+            "reviewer",
+            AgentScope::Global,
+            PathBuf::from("reviewer.md"),
+        )
+        .unwrap();
+        assert_eq!(pinned.model.as_deref(), Some("gpt-5-mini"));
 
         // Block scalars (`>` / `|`), indented `---` inside a block scalar, YAML escapes, and
         // non-ASCII frontmatter `name` falling back to filename slug.

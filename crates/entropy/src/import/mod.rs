@@ -222,7 +222,59 @@ pub fn discover_imports(
         }
     }
 
+    for srv in &mut report.servers {
+        resolve_env_placeholders(&srv.name, &mut srv.config, &mut report.warnings);
+    }
+
     report
+}
+
+/// Returns `NAME` when `value` is exactly a `${NAME}` (Claude Code / Pi) or `{env:NAME}`
+/// (OpenCode) placeholder.
+fn exact_env_placeholder(value: &str) -> Option<&str> {
+    let v = value.trim();
+    v.strip_prefix("${")
+        .or_else(|| v.strip_prefix("{env:"))
+        .and_then(|rest| rest.strip_suffix('}'))
+        .filter(|name| is_env_ident(name))
+}
+
+fn contains_env_placeholder(value: &str) -> bool {
+    value.contains("${") || value.contains("{env:")
+}
+
+/// Other harnesses expand `${VAR}` / `{env:VAR}` placeholders when launching MCP servers;
+/// Entropy passes config values through literally. Drop `KEY = "${KEY}"` env entries (the child
+/// inherits `KEY` from Entropy's environment anyway, and the literal would shadow it) and warn
+/// about every other placeholder so the user can fill it in instead of debugging failed auth.
+fn resolve_env_placeholders(name: &str, cfg: &mut McpServerConfig, warnings: &mut Vec<String>) {
+    let mut unresolved: Vec<String> = Vec::new();
+    cfg.env.retain(|k, v| {
+        let inherits = exact_env_placeholder(v).is_some_and(|var| {
+            var == k && !crate::secrets::PROVIDER_SECRET_ENV_VARS.contains(&var)
+        });
+        if !inherits && contains_env_placeholder(v) {
+            unresolved.push(format!("env `{k}`"));
+        }
+        !inherits
+    });
+    if cfg.args.iter().any(|a| contains_env_placeholder(a)) {
+        unresolved.push("args".into());
+    }
+    if cfg.url.as_deref().is_some_and(contains_env_placeholder) {
+        unresolved.push("url".into());
+    }
+    for (k, v) in &cfg.headers {
+        if contains_env_placeholder(v) {
+            unresolved.push(format!("header `{k}`"));
+        }
+    }
+    if !unresolved.is_empty() {
+        warnings.push(format!(
+            "MCP server `{name}`: {} use `${{VAR}}`/`{{env:VAR}}` placeholders, which Entropy does not expand; replace them with real values (or `bearer_token_env`) after importing",
+            unresolved.join(", ")
+        ));
+    }
 }
 
 /// Ensures a workspace-local import config path does not traverse any symlinks and resolves
@@ -757,6 +809,42 @@ fn looks_like_inline_secret(key: &str, val: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn env_placeholders_are_inherited_or_reported_not_copied_silently() {
+        let mut cfg = McpServerConfig {
+            command: "npx".into(),
+            args: vec!["--root".into(), "${HOME}/src".into()],
+            ..McpServerConfig::default()
+        };
+        cfg.env.insert("GITHUB_TOKEN".into(), "${GITHUB_TOKEN}".into());
+        cfg.env.insert("API_KEY".into(), "{env:API_KEY}".into());
+        cfg.env.insert("GITHUB_PERSONAL_ACCESS_TOKEN".into(), "${GITHUB_TOKEN}".into());
+        cfg.env.insert("OPENAI_API_KEY".into(), "${OPENAI_API_KEY}".into());
+        cfg.env.insert("LOG_LEVEL".into(), "debug".into());
+        let mut warnings = Vec::new();
+        resolve_env_placeholders("github", &mut cfg, &mut warnings);
+
+        // Self-references are dropped so the child inherits the real value…
+        assert!(!cfg.env.contains_key("GITHUB_TOKEN"));
+        assert!(!cfg.env.contains_key("API_KEY"));
+        // …except provider keys Entropy strips from MCP children, which stay visible + reported.
+        assert!(cfg.env.contains_key("OPENAI_API_KEY"));
+        assert_eq!(cfg.env.get("LOG_LEVEL").map(String::as_str), Some("debug"));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let w = &warnings[0];
+        assert!(w.contains("`github`"), "{w}");
+        assert!(w.contains("env `GITHUB_PERSONAL_ACCESS_TOKEN`"), "{w}");
+        assert!(w.contains("env `OPENAI_API_KEY`"), "{w}");
+        assert!(w.contains("args"), "{w}");
+
+        let mut clean = McpServerConfig { command: "uvx".into(), ..McpServerConfig::default() };
+        clean.env.insert("SQLITE_READONLY".into(), "1".into());
+        let mut warnings = Vec::new();
+        resolve_env_placeholders("sqlite", &mut clean, &mut warnings);
+        assert!(warnings.is_empty());
+        assert_eq!(clean.env.len(), 1);
+    }
 
     #[test]
     fn discovers_and_imports_mcp_servers_from_all_four_harnesses() {

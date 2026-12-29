@@ -15,8 +15,14 @@ const MAX_RANK_BYTES_PER_FILE: usize = 64 * 1024;
 const MAX_SYMBOL_FILE_FREQ: usize = 8;
 
 fn extract_c_cpp_declared_ident(sig: &str) -> Option<&str> {
-    let trimmed = sig.trim();
+    let sig = sig.trim();
+    let trimmed = sig.strip_prefix("typedef ").map_or(sig, str::trim_start);
     for kw in ["struct ", "class ", "enum class ", "enum ", "namespace ", "union "] {
+        // `trim_signature` drops the `{`, so anonymous `typedef struct {` / `namespace {`
+        // arrive as a bare keyword: they declare no name (never fall back to the keyword itself).
+        if trimmed == kw.trim_end() {
+            return None;
+        }
         if let Some(rest) = trimmed.strip_prefix(kw) {
             let ident = rest
                 .trim_start()
@@ -29,6 +35,7 @@ fn extract_c_cpp_declared_ident(sig: &str) -> Option<&str> {
         }
     }
     // Function signature: take the identifier immediately preceding `(` (handling `Class::method(`).
+    let trimmed = trimmed.trim_end_matches(';');
     let before_paren = trimmed.split_once('(').map_or(trimmed, |(b, _)| b).trim_end();
     let tail = before_paren
         .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -1000,7 +1007,8 @@ fn outline_go(text: &str) -> Vec<(usize, usize, String)> {
 
 fn outline_c_cpp(text: &str) -> Vec<(usize, usize, String)> {
     let mut out = Vec::new();
-    for (idx, line) in text.lines().enumerate() {
+    let lines: Vec<&str> = text.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
         let spaces = leading_spaces(line);
         if spaces > 4 {
             continue;
@@ -1009,13 +1017,29 @@ fn outline_c_cpp(text: &str) -> Vec<(usize, usize, String)> {
         if t.is_empty() || t.starts_with("//") || t.starts_with("/*") || t.starts_with('*') || t.starts_with('#') {
             continue;
         }
-        let is_decl = t.starts_with("struct ")
+        let is_type_decl = t.starts_with("struct ")
             || t.starts_with("class ")
             || t.starts_with("enum ")
             || t.starts_with("namespace ")
-            || t.starts_with("typedef ")
-            || (spaces == 0 && t.contains('(') && !t.starts_with("if") && !t.starts_with("for") && !t.starts_with("while") && t.ends_with('{'));
-        if is_decl {
+            || t.starts_with("typedef ");
+        // Indented `struct foo *p;` / `enum state st = IDLE;` are local or member variables,
+        // not nested type definitions (those open a `{`).
+        let is_type_decl = is_type_decl && !(spaces > 0 && t.ends_with(';') && !t.contains('{'));
+        let is_fn_head = spaces == 0
+            && t.contains('(')
+            && !t.starts_with("if")
+            && !t.starts_with("for")
+            && !t.starts_with("while");
+        // Same-line `{`, or K&R/GNU/kernel style with the brace alone on the next line.
+        let is_fn_def = is_fn_head
+            && (t.ends_with('{')
+                || (t.ends_with(')')
+                    && lines[idx + 1..]
+                        .iter()
+                        .map(|l| l.trim())
+                        .find(|l| !l.is_empty())
+                        == Some("{")));
+        if is_type_decl || is_fn_def {
             let level = usize::from(spaces >= 2);
             out.push((idx + 1, level, trim_signature(t)));
         }
@@ -1062,6 +1086,29 @@ mod tests {
         let js = "function f() {\n  if (a) {\n  } else if (b) {\n  } catch (e) {\n  }\n}\n";
         let out = outline_js_ts(js);
         assert!(out.iter().all(|(_, _, s)| !s.starts_with('}')), "{out:?}");
+    }
+
+    #[test]
+    fn c_outline_skips_local_type_variables_and_finds_next_line_brace_functions() {
+        let src = "struct foo_priv {\n\tint state;\n};\n\nstatic int foo_probe(struct platform_device *pdev)\n{\n\tstruct foo_priv *priv;\n\tenum foo_state st = FOO_IDLE;\n\treturn 0;\n}\n\nint main(void) {\n    struct stat sb;\n    return 0;\n}\n";
+        let sigs: Vec<String> = outline_c_cpp(src).into_iter().map(|(_, _, s)| s).collect();
+        assert_eq!(
+            sigs,
+            vec![
+                "struct foo_priv",
+                "static int foo_probe(struct platform_device *pdev)",
+                "int main(void)"
+            ]
+        );
+        // Nested definitions that open a brace are still listed.
+        let nested = "namespace app {\n    struct Point { int x; };\n    class Widget {\n    };\n}\n";
+        assert_eq!(outline_c_cpp(nested).len(), 3);
+
+        assert_eq!(extract_c_cpp_declared_ident("typedef struct"), None);
+        assert_eq!(extract_c_cpp_declared_ident("namespace"), None);
+        assert_eq!(extract_c_cpp_declared_ident("typedef struct foo_s"), Some("foo_s"));
+        assert_eq!(extract_c_cpp_declared_ident("typedef unsigned long u64_t;"), Some("u64_t"));
+        assert_eq!(extract_c_cpp_declared_ident("int Widget::render(int x)"), Some("render"));
     }
 
     #[test]
