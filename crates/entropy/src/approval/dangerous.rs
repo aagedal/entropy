@@ -798,8 +798,10 @@ pub(super) fn env_flag_takes_value(arg: &str) -> bool {
 }
 
 pub(super) fn flock_flag_takes_value(arg: &str) -> bool {
-    matches!(arg, "--wait" | "--timeout" | "--conflict-exit-code")
-        || bundled_short_flag_consumes_next(arg, b"sxeunoFvhV", b"wE")
+    matches!(
+        arg,
+        "--wait" | "--timeout" | "--conflict-exit-code" | "--start" | "--length"
+    ) || bundled_short_flag_consumes_next(arg, b"sxeunoFvhV", b"wE")
 }
 
 pub(super) fn find_env_split_string_flag(tok: &str) -> Option<usize> {
@@ -1377,9 +1379,21 @@ pub(super) fn extract_embedded_shell_commands(tokens: &[String], herestrings: &[
     } else if first_base == "script" {
         const CMD_PREFIX: &str = "--command=";
         let mut i = 1;
-        while i < tokens.len() && tokens[i].starts_with('-') {
+        let mut skipped_typescript = false;
+        while i < tokens.len() {
             let tok = tokens[i].as_str();
             if tok == "--" {
+                break;
+            }
+            if !tok.starts_with('-') {
+                // Linux util-linux `script` uses permuting getopt_long, allowing
+                // `script /dev/null -c '<cmd>'`. Skip at most one positional `<typescript>`
+                // operand before looking for a trailing `-c`/`--command`.
+                if !skipped_typescript {
+                    skipped_typescript = true;
+                    i += 1;
+                    continue;
+                }
                 break;
             }
             if tok == "-c" || tok == "--command" {
@@ -1393,7 +1407,7 @@ pub(super) fn extract_embedded_shell_commands(tokens: &[String], herestrings: &[
             } else if !tok.starts_with("--") && tok.len() > 2 {
                 let bytes = &tok.as_bytes()[1..];
                 if let Some(pos) = bytes.iter().position(|&b| b == b'c')
-                    && bytes[..pos].iter().all(|b| b"aefoqkpdFr".contains(b))
+                    && bytes[..pos].iter().all(|b| b"adefFkpqr".contains(b))
                 {
                     let after_c = &tok[1 + pos + 1..];
                     if after_c.is_empty() {
@@ -1407,17 +1421,23 @@ pub(super) fn extract_embedded_shell_commands(tokens: &[String], herestrings: &[
                 }
             }
             i += 1;
-            if matches!(
+            if (matches!(
                 tok,
                 "-I" | "-O"
                     | "-B"
                     | "-T"
+                    | "-E"
+                    | "-o"
+                    | "-m"
                     | "--log-in"
                     | "--log-out"
                     | "--log-io"
                     | "--log-timing"
                     | "--logging-format"
-            ) && i < tokens.len()
+                    | "--echo"
+                    | "--output-limit"
+            ) || bundled_short_flag_consumes_next(tok, b"adefFkpqr", b"IOBTEom"))
+                && i < tokens.len()
             {
                 i += 1;
             }

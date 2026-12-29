@@ -462,6 +462,34 @@ impl ApprovalRules {
         None
     }
 
+    /// Workspace-aware variant of [`Self::requires_human_only_review`] that also checks on-disk
+    /// symlink escapes out of `workspace_root` (or into `hidden_paths` / `write_protected_paths`)
+    /// so the AI Guardian reviewer cannot auto-approve a symlink escape it cannot inspect from
+    /// command arguments alone.
+    pub fn requires_human_only_review_in_workspace(
+        &self,
+        tool_name: &str,
+        raw_args: &str,
+        default_bash_cwd: Option<&str>,
+        workspace_root: &std::path::Path,
+        persisted_cwd: Option<&std::path::Path>,
+    ) -> Option<&'static str> {
+        if let Some(reason) = self.requires_human_only_review(tool_name, raw_args, default_bash_cwd)
+        {
+            return Some(reason);
+        }
+        if tool_name == "bash"
+            && self.bash_command_escapes_workspace_via_symlink_with_default_cwd(
+                raw_args,
+                workspace_root,
+                persisted_cwd,
+            )
+        {
+            return Some("symlink escapes workspace");
+        }
+        None
+    }
+
     /// Evaluates a shell command without executing it and explains which rule produced the
     /// decision (`allow`, `ask`, or `deny`), mirroring [`Self::evaluate`] exactly.
     pub fn explain_bash_command(
