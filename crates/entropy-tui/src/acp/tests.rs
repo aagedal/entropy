@@ -3506,3 +3506,22 @@ fn acp_effective_toolset_intersects_plan_mode_with_base_except_minimal() {
     };
     assert!(!acp_effective_toolset(&cfg, &conn, no_sub, true).subagent);
 }
+
+#[test]
+fn acp_init_expands_to_agents_md_prompt() {
+    let dir = std::env::temp_dir().join(format!("entropy-acp-init-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(commands::expand_acp_init_prompt("/review", &dir).is_none());
+    assert!(commands::expand_acp_init_prompt("init", &dir).is_none());
+    let fresh = commands::expand_acp_init_prompt("/init", &dir).unwrap();
+    assert!(fresh.contains("Create a new `AGENTS.md`"), "{fresh}");
+    std::fs::write(dir.join("CLAUDE.md"), "x").unwrap();
+    let improve = commands::expand_acp_init_prompt("/INIT  testing", &dir).unwrap();
+    assert!(
+        improve.contains("Improve `CLAUDE.md` in place"),
+        "{improve}"
+    );
+    assert!(improve.ends_with("## User focus\ntesting"), "{improve}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
