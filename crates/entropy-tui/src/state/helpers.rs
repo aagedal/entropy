@@ -155,18 +155,19 @@ pub(super) fn extract_subagent_steps_from_chat(child: &Chat) -> (String, Vec<Sub
 
 
 /// Safely loads an existing `config.toml` (refusing to clobber malformed TOML), applies `mutate`,
-/// and saves it atomically back to `path`.
+/// and saves it atomically back to `path`, preserving comments and formatting of untouched keys.
 pub(crate) fn mutate_global_config_file(
     path: &Path,
     mutate: impl FnOnce(&mut EntropyConfig),
 ) -> Result<(), String> {
-    let mut cfg = if path.exists() {
-        EntropyConfig::load_file(path).map_err(|e| format!("existing config couldn't be parsed ({e:#})"))?
-    } else {
-        EntropyConfig::default()
-    };
-    mutate(&mut cfg);
-    cfg.save_file(path).map_err(|e| format!("{e:#}"))
+    if path.exists() {
+        EntropyConfig::load_file(path).map_err(|e| format!("existing config couldn't be parsed ({e:#})"))?;
+    }
+    EntropyConfig::edit_file(path, |cfg| {
+        mutate(cfg);
+        Ok(())
+    })
+    .map_err(|e| format!("{e:#}"))
 }
 
 pub fn approval_label(policy: ApprovalPolicy) -> &'static str {
