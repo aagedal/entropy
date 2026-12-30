@@ -234,6 +234,12 @@ pub enum ModelLoadStatus {
     Loaded,
     Loading,
     Unloaded,
+    /// Loaded instance put to sleep by the router (woken transparently by the next request).
+    Sleeping,
+    /// Model files are still being downloaded by the router.
+    Downloading,
+    /// The last load attempt failed (`status.failed: true`).
+    Failed,
 }
 
 impl ModelLoadStatus {
@@ -242,8 +248,23 @@ impl ModelLoadStatus {
             "loaded" | "ready" => Some(Self::Loaded),
             "loading" => Some(Self::Loading),
             "unloaded" | "not_loaded" | "available" => Some(Self::Unloaded),
+            "sleeping" => Some(Self::Sleeping),
+            "downloading" => Some(Self::Downloading),
+            "failed" => Some(Self::Failed),
             _ => None,
         }
+    }
+
+    /// Parses a router `status` field: either a bare string or llama-server's
+    /// `{"value": "...", "failed": bool}` object (a failed flag overrides the value).
+    pub fn from_status_value(status: &Value) -> Option<Self> {
+        if status["failed"].as_bool() == Some(true) {
+            return Some(Self::Failed);
+        }
+        status["value"]
+            .as_str()
+            .or_else(|| status.as_str())
+            .and_then(Self::parse)
     }
 
     pub fn label(self) -> &'static str {
@@ -251,16 +272,26 @@ impl ModelLoadStatus {
             Self::Loaded => "loaded",
             Self::Loading => "loading",
             Self::Unloaded => "unloaded",
+            Self::Sleeping => "sleeping",
+            Self::Downloading => "downloading",
+            Self::Failed => "failed",
         }
     }
 
-    /// Sort priority: loaded first, then loading, then unloaded.
+    /// Sort priority: loaded/sleeping first, then loading, then unloaded, then unusable states.
     pub fn sort_rank(self) -> u8 {
         match self {
-            Self::Loaded => 0,
+            Self::Loaded | Self::Sleeping => 0,
             Self::Loading => 1,
             Self::Unloaded => 2,
+            Self::Downloading | Self::Failed => 3,
         }
+    }
+
+    /// Whether selecting this model should ask a router to load it ahead of the first request
+    /// (needed when `llama-server` runs with `--no-models-autoload`).
+    pub fn wants_router_load(self) -> bool {
+        matches!(self, Self::Unloaded | Self::Failed)
     }
 }
 
@@ -1165,9 +1196,8 @@ impl ModelInfo {
             return (load_tier, explicit);
         }
         let load_tier = match self.load_status {
-            Some(ModelLoadStatus::Loaded) => 0,
-            Some(ModelLoadStatus::Loading) => 1,
-            Some(ModelLoadStatus::Unloaded) | None => 2,
+            Some(status) => status.sort_rank(),
+            None => 2,
         };
         let label_lower = self
             .label
@@ -1490,6 +1520,50 @@ pub async fn fetch_models_for_wire_with_headers_and_timeout(
     Ok(parsed.into_iter().map(|(m, _)| m).collect())
 }
 
+/// Returns the `llama-server` router `POST /models/load` URL for an OpenAI-compatible base URL
+/// (router management endpoints live beside `/v1`, not under it).
+pub fn router_load_url(base_url: &str) -> String {
+    let root = strip_explicit_endpoint_root(base_url);
+    let root = root.trim_end_matches('/');
+    let server_root = root.strip_suffix("/v1").unwrap_or(root);
+    format!("{server_root}/models/load")
+}
+
+/// Asks a `llama-server` router to load `model` (`POST /models/load`), so selecting an unloaded
+/// model works even when the router runs with `--no-models-autoload`. Best-effort: callers
+/// should ignore errors (single-model servers return 404).
+pub async fn request_router_model_load(
+    base_url: &str,
+    api_key: &str,
+    custom_headers: &BTreeMap<String, String>,
+    model: &str,
+) -> anyhow::Result<()> {
+    let url = router_load_url(base_url);
+    let client = crate::wire::http_client();
+    let req = client
+        .post(&url)
+        .timeout(Duration::from_secs(10))
+        .json(&serde_json::json!({ "model": model }));
+    let req = crate::wire::apply_request_auth_and_headers(
+        req,
+        &url,
+        api_key,
+        Some(WireProtocol::OpenAiCompletions),
+        custom_headers,
+    );
+    let safe_url = crate::wire::redact_url_for_dump(&url);
+    let resp = req
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("couldn't reach {safe_url}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        bail!("POST {safe_url} returned {status}");
+    }
+    Ok(())
+}
+
 /// Parses Ollama's `GET /api/ps` payload (`{"models": [{"model": "...", "context_length": N}]}`)
 /// into a map of model ID -> active loaded context length.
 pub fn parse_ollama_ps_contexts(body: &Value) -> std::collections::HashMap<String, u64> {
@@ -1715,10 +1789,14 @@ fn parse_models_response_with_flags(body: &Value) -> Vec<(ModelInfo, bool)> {
             continue;
         };
         let id = raw_id.strip_prefix("models/").unwrap_or(raw_id);
-        let load_status = item["status"]["value"]
+        // Router entries for paused/interrupted downloads (`incomplete`) can't serve requests.
+        let raw_status = item["status"]["value"]
             .as_str()
-            .or_else(|| item["status"].as_str())
-            .and_then(ModelLoadStatus::parse);
+            .or_else(|| item["status"].as_str());
+        if raw_status.is_some_and(|s| s.trim().eq_ignore_ascii_case("incomplete")) {
+            continue;
+        }
+        let load_status = ModelLoadStatus::from_status_value(&item["status"]);
         // Filter out non-chat auxiliary GGUFs/models (multimodal projectors, embeddings,
         // rerankers, Whisper/TTS audio models) unless the user explicitly has one loaded.
         if load_status != Some(ModelLoadStatus::Loaded) && is_non_chat_model_id(id) {
@@ -2460,6 +2538,50 @@ mod tests {
         assert_eq!(router_models[2].id, "qwen3-32b");
         assert_eq!(router_models[2].load_status, Some(ModelLoadStatus::Unloaded));
 
+        // Newer router states: sleeping ranks with loaded, failed loads (`failed: true` with
+        // `value: unloaded`) and downloads sink to the bottom, incomplete downloads are hidden.
+        let router_payload = json!({
+            "data": [
+                { "id": "broken", "status": { "value": "unloaded", "failed": true, "exit_code": 1 } },
+                { "id": "fetching", "status": { "value": "downloading", "progress": {} } },
+                { "id": "partial", "status": { "value": "incomplete", "args": [] } },
+                { "id": "cold", "status": { "value": "unloaded" }, "context_length": 32768 },
+                { "id": "napping", "status": { "value": "sleeping" } }
+            ]
+        });
+        let router_models = parse_models_response(&router_payload);
+        let summary: Vec<(&str, Option<ModelLoadStatus>)> = router_models
+            .iter()
+            .map(|m| (m.id.as_str(), m.load_status))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("napping", Some(ModelLoadStatus::Sleeping)),
+                ("cold", Some(ModelLoadStatus::Unloaded)),
+                ("broken", Some(ModelLoadStatus::Failed)),
+                ("fetching", Some(ModelLoadStatus::Downloading)),
+            ]
+        );
+        assert_eq!(router_models[1].context_window, Some(32768));
+        assert!(ModelLoadStatus::Unloaded.wants_router_load());
+        assert!(ModelLoadStatus::Failed.wants_router_load());
+        assert!(!ModelLoadStatus::Loaded.wants_router_load());
+        assert!(!ModelLoadStatus::Sleeping.wants_router_load());
+        assert!(!ModelLoadStatus::Downloading.wants_router_load());
+        assert_eq!(
+            router_load_url("http://127.0.0.1:8080/v1"),
+            "http://127.0.0.1:8080/models/load"
+        );
+        assert_eq!(
+            router_load_url("http://127.0.0.1:8080/v1/chat/completions"),
+            "http://127.0.0.1:8080/models/load"
+        );
+        assert_eq!(
+            router_load_url("http://gpu-box:8080/llama/v1/"),
+            "http://gpu-box:8080/llama/models/load"
+        );
+
         // Native Google Gemini `/v1beta/models` format strips `models/`, reads `inputTokenLimit`,
         // and filters out embedding-only models.
         let gemini_payload = json!({
@@ -2995,5 +3117,41 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn request_router_model_load_posts_model_to_router() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !String::from_utf8_lossy(&raw).contains("qwen3-32b") {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 16\r\n\r\n{\"success\":true}",
+            )
+            .await
+            .unwrap();
+            String::from_utf8_lossy(&raw).into_owned()
+        });
+        request_router_model_load(
+            &format!("http://{addr}/v1"),
+            "",
+            &BTreeMap::new(),
+            "qwen3-32b",
+        )
+        .await
+        .unwrap();
+        let request = server.await.unwrap();
+        assert!(request.starts_with("POST /models/load HTTP/1.1"), "{request}");
+        assert!(request.contains(r#"{"model":"qwen3-32b"}"#), "{request}");
     }
 }

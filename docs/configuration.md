@@ -79,6 +79,10 @@ All custom endpoints are stored as standard `[profiles.<name>]` entries in `~/.c
 | **Cloud** (OpenAI-compatible) | `openrouter`, `deepseek`, `groq`, `cerebras`, `xai`, `mistral`, `moonshot` (`kimi`), `zai` (`glm`/`zhipu`), `minimax`, `dashscope` (`qwen`), `together`, `fireworks`, `nvidia` (`nim`), `sambanova`, `deepinfra`, `nebius`, `huggingface` (`hf`), `vercel` (`ai-gateway`), `github-models`, `chutes`, `venice`, `baseten`, `ollama-cloud` | Reads standard `<PROVIDER>_API_KEY` env vars (and common aliases such as `GOOGLE_API_KEY`, `KIMI_API_KEY`, `ZHIPU_API_KEY`, `QWEN_API_KEY`, `HUGGINGFACE_HUB_TOKEN`) automatically. |
 | **External CLI Harnesses** (uses your CLI subscription) | `claude-code` (`claude`), `codex` (`codex app-server`), `antigravity` / `agy` (`agy acp`), `opencode` (`opencode acp`), `gemini-cli` (`gemini --experimental-acp`), `claude-acp`, `codex-acp` | Delegates turns to an installed external CLI over native drivers (`claude` stream-json, `codex app-server`) or ACP v1 stdio. |
 
+### llama-server Router Mode
+
+When `llama-server` runs as a model router (`llama-server --models-dir …` or a `--models-preset` file), `/model` lists every model the router knows, with a status badge: `loaded`, `sleeping`, `loading`, `unloaded`, `downloading` or `failed`. Loaded and sleeping models are listed first, and paused downloads (`incomplete`) are hidden. When you pick an `unloaded` or `failed` model, Entropy sends a best-effort `POST /models/load` to the router, so the model starts loading while you type and selection also works on routers started with `--no-models-autoload`. Single-model servers are unaffected. A model's context window comes from the router's `context_length`, which the router reports even before the model is loaded.
+
 ### External CLI Harness Backends (Subscriptions via Entropy TUI)
 
 You can drive external subscription-backed CLI coding harnesses through the Entropy TUI without configuring API keys in Entropy — authentication uses your existing CLI login (`claude login`, `codex login`, `gemini`, `opencode`, etc.).

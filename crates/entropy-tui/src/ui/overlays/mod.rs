@@ -752,8 +752,11 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                     if let Some(status) = m.load_status {
                         let badge_col = match status {
                             entropy::ModelLoadStatus::Loaded => c_ok(),
-                            entropy::ModelLoadStatus::Loading => c_warn(),
-                            entropy::ModelLoadStatus::Unloaded => c_muted(),
+                            entropy::ModelLoadStatus::Loading
+                            | entropy::ModelLoadStatus::Downloading => c_warn(),
+                            entropy::ModelLoadStatus::Unloaded
+                            | entropy::ModelLoadStatus::Sleeping => c_muted(),
+                            entropy::ModelLoadStatus::Failed => c_err(),
                         };
                         spans.push(Span::styled(
                             format!(" [{}]", status.label()),
