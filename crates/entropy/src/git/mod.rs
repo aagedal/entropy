@@ -3,6 +3,7 @@
 mod cmd;
 mod diff_review;
 mod patch;
+mod split;
 mod worktree;
 
 #[cfg(test)]
@@ -28,6 +29,10 @@ pub use diff_review::{
 pub use patch::{
     PreparedPatch, apply_patch_file, apply_patch_file_with_options, apply_patch_file_with_rules,
     apply_prepared_patch, check_prepared_patch, patch_contains_symlink_entries, prepare_patch_file,
+};
+pub use split::{
+    COMMIT_SPLIT_BACKUP_REF, CommitSplitOutcome, CommitSplitReport, WorkingTreeSnapshot,
+    repo_operation_in_progress, snapshot_working_tree, verify_commit_split,
 };
 #[cfg(test)]
 pub(crate) use worktree::{

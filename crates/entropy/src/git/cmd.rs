@@ -156,7 +156,7 @@ pub(crate) fn apply_hardened_git_config(cmd: &mut std::process::Command) {
 
 /// Applies secret-hygiene and minimum safety flags for explicit user-initiated `git` actions
 /// (`commit`, `push`) without disabling user-configured hooks, LFS filters, or system config.
-fn apply_user_git_env(cmd: &mut std::process::Command) {
+pub(super) fn apply_user_git_env(cmd: &mut std::process::Command) {
     cmd.args(["-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never"])
         .env("GIT_TERMINAL_PROMPT", "0")
         .env_remove("OSC7577_TOKEN");
