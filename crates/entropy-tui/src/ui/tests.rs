@@ -6513,3 +6513,121 @@ fn multi_thread_archive_preserves_disk_state_close_clears_draft_and_tools_overla
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn command_palette_renders_keys_right_aligned_scrollbar_footer_and_accessible_mode() {
+    let root = std::env::temp_dir().join(format!("entropy-tui-ui-palette-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::create_dir_all(&root);
+    let store = ChatStore::at(root.join("chats"));
+    let conn = Connection {
+        base_url: "http://127.0.0.1:8787/v1".into(),
+        api_key: String::new(),
+        model: "qwen3-coder".into(),
+        context_window: 65_536,
+        available_models: vec![ModelInfo::new("qwen3-coder", Some(65_536))],
+        source_label: "local".into(),
+        profile: None,
+        provider: None,
+        wire: entropy::WireProtocol::OpenAiCompletions,
+        reasoning_effort: entropy::ReasoningEffort::Auto,
+        reasoning_summary: entropy::ReasoningSummary::Auto,
+        cache_warming: entropy::CacheWarmingMode::Off,
+        stream_idle_timeout_secs: None,
+        request_overrides: entropy::RequestOverrides::default(),
+        cli_headers: Default::default(),
+        first_step_effort: None,
+        api_key_env: None,
+        reachable: true,
+        connecting: false,
+        auto_detected: false,
+        startup_warning: None,
+        external_harness: None,
+    };
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        conn,
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        Chat::new("p1"),
+    );
+    let render = |st: &AppState, w: u16, h: u16| -> (String, ratatui::buffer::Buffer) {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| draw(f, st)).unwrap();
+        let buf = t.backend().buffer().clone();
+        (render_buf_text(&buf), buf)
+    };
+
+    // Unfiltered: title with position, rows with kind tags, right-aligned key chips, scrollbar.
+    state.open_command_palette();
+    let (screen, buf) = render(&state, 120, 32);
+    assert!(screen.contains("Command Palette (1/"), "palette title missing:\n{screen}");
+    assert!(screen.contains("Toggle Plan / Build mode"), "action row missing:\n{screen}");
+    let plan_line = screen
+        .lines()
+        .find(|l| l.contains("Toggle Plan / Build mode"))
+        .unwrap();
+    assert!(plan_line.contains("action"), "kind tag missing: {plan_line}");
+    assert!(plan_line.contains("/plan"), "slash alias missing: {plan_line}");
+    let keys_at = plan_line.find(" Shift+Tab ").expect("keybinding chip missing");
+    let label_at = plan_line.find("Toggle Plan").unwrap();
+    assert!(
+        keys_at > label_at + 40,
+        "keybinding should be right-aligned: {plan_line}"
+    );
+    assert!(screen.contains("Enter runs `toggle_plan_mode`"), "footer missing:\n{screen}");
+    assert!(screen.contains("╭ Command Palette"), "rounded border expected in normal mode");
+    // Unified scrollbar thumb (accent) on the overflowing list's right edge.
+    let thumb = (0..buf.area.height).any(|y| {
+        (0..buf.area.width).any(|x| {
+            let cell = &buf[(x, y)];
+            cell.symbol() == "█" && cell.fg == c_accent()
+        })
+    });
+    assert!(thumb, "palette list should render the unified scrollbar:\n{screen}");
+
+    // Filtered to a command needing an argument: footer explains insertion.
+    if let Some(Overlay::Palette(p)) = &mut state.overlay {
+        p.filter = "/goal".into();
+        p.selected = 0;
+    }
+    let (screen, _) = render(&state, 120, 32);
+    assert!(screen.contains("/goal"), "filtered row missing:\n{screen}");
+    assert!(
+        screen.contains("Enter inserts `/goal` into the composer"),
+        "insert footer missing:\n{screen}"
+    );
+
+    // No matches.
+    if let Some(Overlay::Palette(p)) = &mut state.overlay {
+        p.filter = "zzqqxx".into();
+    }
+    let (screen, _) = render(&state, 120, 32);
+    assert!(screen.contains("No commands or actions match"), "empty state missing:\n{screen}");
+
+    // Accessible mode: plain borders and an ASCII selection marker; narrow terminals don't panic.
+    state.accessible_mode = true;
+    if let Some(Overlay::Palette(p)) = &mut state.overlay {
+        p.filter = "model".into();
+    }
+    let (screen, _) = render(&state, 90, 24);
+    assert!(
+        screen.contains("┌ Command Palette"),
+        "accessible mode must use plain borders:\n{screen}"
+    );
+    assert!(screen.contains("> action Switch model"), "accessible marker missing:\n{screen}");
+    let _ = render(&state, 40, 12);
+
+    // `/keys` viewer lists the palette shortcut.
+    state.overlay = Some(Overlay::Shortcuts { scroll: 0 });
+    let (screen, _) = render(&state, 120, 40);
+    assert!(screen.contains("Ctrl+P") && screen.contains("Command palette"), "shortcut missing:\n{screen}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

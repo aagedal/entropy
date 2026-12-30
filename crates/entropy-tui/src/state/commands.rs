@@ -1680,7 +1680,11 @@ impl AppState {
                 CommandAction::McpReconnect
             }
             "keys" | "shortcuts" | "keybindings" | "?" => {
-                self.overlay = Some(Overlay::Shortcuts { scroll: 0 });
+                self.open_shortcuts_overlay();
+                CommandAction::None
+            }
+            "palette" | "command-palette" => {
+                self.open_command_palette();
                 CommandAction::None
             }
             "plan" => {

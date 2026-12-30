@@ -942,6 +942,7 @@ pub(super) fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, state: &App
                 (model_keys.as_str(), "Filter & switch active model"),
                 (threads_keys.as_str(), "Open multi-thread overview (switch, close, archive)"),
                 ("Ctrl+S", "Open hierarchical sessions tree"),
+                ("Ctrl+P", "Command palette: fuzzy-search every command, skill, agent & action"),
                 ("? / F1", "Open this keyboard shortcuts viewer (when input empty / anytime)"),
                 ("Remote Mac Opt", "Set `macos_option_shortcuts = true` in config.toml (or use F2–F5)"),
                 ("Ctrl+Q", "Quit Entropy (or double-tap Ctrl+C)"),

@@ -3028,6 +3028,7 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState, has_ongoing_comm
         push_hint(&mut left, ALT_M_LABEL, "model");
         push_hint(&mut left, "Ctrl+S", "sessions");
         if area.width >= 155 {
+            push_hint(&mut left, "Ctrl+P", "palette");
             push_hint(&mut left, ALT_T_LABEL, "threads");
             push_hint(&mut left, "Ctrl+F", "find");
         }

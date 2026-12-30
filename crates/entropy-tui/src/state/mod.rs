@@ -7,6 +7,7 @@ mod composer;
 mod copy;
 mod events;
 mod helpers;
+mod palette;
 mod threads;
 mod tools_inspect;
 mod tree;
@@ -33,6 +34,9 @@ pub use helpers::{approval_label, fmt_duration_ms, parse_context_window_arg, tru
 pub(crate) use helpers::{
     canonicalize_workspace_path, mutate_global_config_file, parse_mcp_command_line,
 };
+#[cfg(test)]
+pub use palette::PALETTE_MRU_CAP;
+pub use palette::{CommandPaletteState, PaletteEntry, PaletteKind, PaletteTarget};
 pub use threads::{BackgroundThread, ThreadStatus};
 pub(crate) use threads::{ensure_title_from_prompt, restore_queued_prompt_to_bg_draft};
 pub use tools_inspect::{
@@ -306,6 +310,8 @@ pub struct AppState {
     /// When true, collapses the right-hand docked Sub-agents / Commands sidebars on wide terminals
     /// (falling back to compact status pills until toggled back with `F7` or `/sidebar`).
     pub sidebar_hidden: bool,
+    /// Recently run command-palette entry keys for this session, most recent first.
+    pub palette_mru: Vec<String>,
     /// Single-slot composer prompt stash (`/stash` to save/pop a draft without losing it).
     pub prompt_stash: Option<String>,
     pub inline_mode: bool,
@@ -593,6 +599,7 @@ impl AppState {
             transcript_hit_rows: RefCell::new(Vec::new()),
             visible_plain_lines: RefCell::new((0, Vec::new())),
             sidebar_hidden: false,
+            palette_mru: Vec::new(),
             prompt_stash: None,
             inline_mode: false,
             raw_mode: false,
@@ -2059,6 +2066,46 @@ impl AppState {
             }
         }
         now_expanded
+    }
+
+    /// `Ctrl+T`: collapse / expand model reasoning blocks.
+    pub fn toggle_thinking_visibility(&mut self) {
+        self.show_thinking = !self.show_thinking;
+        self.transcript_selection = None;
+    }
+
+    /// `Ctrl+E` (empty composer): toggle compact vs. full tool cards.
+    pub fn toggle_expand_tools(&mut self) {
+        self.expand_tools = !self.expand_tools;
+        self.transcript_selection = None;
+    }
+
+    /// `F7`: collapse / restore the docked right-hand sidebars.
+    pub fn toggle_docked_sidebars(&mut self) {
+        self.sidebar_hidden = !self.sidebar_hidden;
+        self.transcript_selection = None;
+        self.set_toast(if self.sidebar_hidden {
+            "Docked sidebars hidden (F7 to restore)."
+        } else {
+            "Docked sidebars visible."
+        });
+    }
+
+    /// `Ctrl+R`: open reverse prompt-history search (or explain that history is empty).
+    pub fn open_history_search(&mut self) {
+        if self.composer.history.is_empty() {
+            self.set_toast("No prompt history yet.");
+        } else {
+            self.overlay = Some(Overlay::HistorySearch {
+                query: String::new(),
+                selected: 0,
+            });
+        }
+    }
+
+    /// `?` / `F1` / `/keys`: open the keyboard shortcuts viewer.
+    pub fn open_shortcuts_overlay(&mut self) {
+        self.overlay = Some(Overlay::Shortcuts { scroll: 0 });
     }
 
     /// Explicitly stashes `draft` into the prompt stash (used by `/stash <draft>`).

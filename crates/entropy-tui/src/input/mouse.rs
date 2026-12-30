@@ -314,6 +314,14 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
                 }
             }
         }
+        Overlay::Palette(palette) => {
+            let len = palette.filtered_indices().len();
+            if up {
+                palette.selected = palette.selected.min(len.saturating_sub(1)).saturating_sub(1);
+            } else if len > 0 {
+                palette.selected = (palette.selected + 1).min(len - 1);
+            }
+        }
         Overlay::Search { hits, selected, .. } => {
             if up {
                 *selected = selected.saturating_sub(1);

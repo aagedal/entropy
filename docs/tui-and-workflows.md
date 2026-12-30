@@ -16,6 +16,8 @@
 - **Reasoning effort** (`/think auto|off|low|medium|high|xhigh`, `/think first <level>`, `/think summary <mode>`): Control thinking budgets on cloud and local reasoning models.
 - **Live themes & in-TUI theme creator (`/theme`, `/theme new`, `/theme edit`)**: Interactive live-preview picker with `dark`, `tokyo`, `catppuccin`, `gruvbox`, `synthwave`, `nord`, `rose-pine`, `light`, `ansi`, `mono`, plus custom themes saved to `~/.config/entropy/themes/<id>.toml`. Press `n` (new), `e` (edit/fork), or `d` (delete custom) inside `/theme` to open the split-pane Theme Editor with HSL/RGB channel sliders, `#RRGGBB` input/paste, live WCAG contrast ratios, and live preview.
 
+- **Fuzzy command palette** (`Ctrl+P`, `/palette`): One searchable list of every built-in slash command, discovered skill, custom agent, MCP prompt command, and named keybinding action (toggle Plan/Build, switch provider/model, toggle thinking, expand tool cards, sub-agents, commands view, sidebars, copy picker/mode, transcript & history search, rewind, theme picker, …). Each row shows its keybinding right-aligned, so the palette doubles as a shortcut cheat sheet. Matching is tiered (prefix → word prefix → substring → description/keyword → subsequence) and entries you ran earlier in the session rank first. `Enter` runs the entry: argument-free commands and actions execute immediately (through the same code path as their keybinding, so they behave identically while a turn is busy); commands that need an argument (e.g. `/goal`, `/agent <name>`) are inserted into the composer as `/name ` ready for typing (a replaced draft is recoverable with `Ctrl+Z`). `↑`/`↓` (or `Ctrl+P`/`Ctrl+N`) select, `PgUp`/`PgDn` page, `Ctrl+U`/`Ctrl+W` clear the filter, `Esc` clears the filter then closes. Works in accessible/screen-reader mode (plain borders, `>` marker, and a footer describing what `Enter` will do). While a `/` or `@` autocomplete popup is open, `Ctrl+P` keeps moving its selection up instead.
+
 ---
 
 ## Sessions, Navigation & Checkpoints
@@ -75,6 +77,7 @@
 
 | Shortcut | Action |
 | :--- | :--- |
+| `Ctrl+P` *(or `/palette`)* | Open fuzzy command palette (every command, skill, agent & keybinding action, with shortcuts shown) |
 | `Shift+Tab` | Toggle Plan / Build mode |
 | `Opt+P` / `Alt+P` *(or `F2`)* | Switch provider / profile, or manage custom API endpoints (`/provider`; `+ Add custom endpoint…` / `Ctrl+A` add with live `Ctrl+T` test, `Ctrl+E` edit/fork, `Ctrl+D` delete, `Ctrl+K` set/rotate key) |
 | `Opt+M` / `Alt+M` *(or `F3`)* | Switch model (`/model`) |

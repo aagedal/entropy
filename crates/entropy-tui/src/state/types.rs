@@ -1726,6 +1726,8 @@ pub enum Overlay {
     Shortcuts {
         scroll: usize,
     },
+    /// Fuzzy command palette (`Ctrl+P` / `/palette`).
+    Palette(Box<super::CommandPaletteState>),
     Entropy {
         anim_tick: usize,
         /// Remaining frames for one-shot playback (`None` loops infinitely in fullscreen mode).

@@ -6315,3 +6315,314 @@ fn rename_command_sanitizes_persists_and_suggests() {
     assert_eq!(state.chat.title, "Parser fix");
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+fn palette_ref(state: &AppState) -> &CommandPaletteState {
+    match &state.overlay {
+        Some(Overlay::Palette(p)) => p,
+        other => panic!("expected Overlay::Palette, got {other:?}"),
+    }
+}
+
+fn palette_select_key(state: &mut AppState, key: &str) {
+    let Some(Overlay::Palette(p)) = &mut state.overlay else {
+        panic!("palette not open");
+    };
+    let indices = p.filtered_indices();
+    p.selected = indices
+        .iter()
+        .position(|&i| p.entries[i].key == key)
+        .unwrap_or_else(|| panic!("palette entry `{key}` not visible for filter `{}`", p.filter));
+}
+
+fn test_custom_agent(name: &str) -> entropy::CustomAgent {
+    entropy::CustomAgent {
+        name: name.into(),
+        description: "Reviews code for bugs".into(),
+        instructions: String::new(),
+        mode: entropy::SubagentMode::default(),
+        profile: None,
+        model: None,
+        max_steps: None,
+        scope: entropy::AgentScope::Project,
+        path: std::path::PathBuf::from("reviewer.md"),
+    }
+}
+
+#[test]
+fn named_actions_have_unique_stable_ids_and_valid_slash_aliases() {
+    let mut seen = HashSet::new();
+    for action in crate::input::NAMED_ACTIONS {
+        assert!(seen.insert(action.id), "duplicate action id `{}`", action.id);
+        assert!(
+            action.id.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+            "action id `{}` must be snake_case",
+            action.id
+        );
+        assert!(!action.label.is_empty() && !action.detail.is_empty());
+        if let Some(slash) = action.slash {
+            assert!(
+                super::composer::is_builtin_slash_command(slash),
+                "action `{}` aliases unknown slash command `/{slash}`",
+                action.id
+            );
+        }
+        assert!(crate::input::named_action(action.id).is_some());
+    }
+    for id in [
+        "toggle_plan_mode",
+        "open_provider_picker",
+        "open_model_picker",
+        "toggle_thinking",
+        "toggle_tool_cards",
+        "open_subagents",
+        "open_commands_view",
+        "toggle_sidebar",
+        "open_copy_picker",
+        "enter_copy_mode",
+        "open_transcript_search",
+        "open_rewind",
+        "open_theme_picker",
+    ] {
+        assert!(seen.contains(id), "missing named action `{id}`");
+    }
+}
+
+#[test]
+fn palette_lists_every_command_skill_agent_and_action_with_keys() {
+    let mut state = test_state();
+    state.skills = vec![entropy::Skill {
+        name: "release-notes".into(),
+        description: "Draft release notes from git log".into(),
+        instructions: String::new(),
+        scope: entropy::skills::SkillScope::Project,
+        path: std::path::PathBuf::from("SKILL.md"),
+    }];
+    let entries = state.build_palette_entries(&[test_custom_agent("reviewer")]);
+
+    // Every built-in slash command is reachable: as its own row or folded into a named action.
+    for &(name, ..) in super::composer::builtin_slash_commands() {
+        if name == "palette" {
+            assert!(!entries.iter().any(|e| e.key == "cmd:palette"));
+            continue;
+        }
+        let as_row = entries.iter().any(|e| e.key == format!("cmd:{name}"));
+        let as_action = crate::input::NAMED_ACTIONS
+            .iter()
+            .any(|a| a.slash == Some(name));
+        assert!(as_row ^ as_action, "`/{name}` must appear exactly once (row={as_row}, action={as_action})");
+    }
+
+    let plan = entries.iter().find(|e| e.key == "action:toggle_plan_mode").unwrap();
+    assert_eq!(plan.keys, "Shift+Tab");
+    assert_eq!(plan.hint, "/plan");
+    assert_eq!(plan.target, PaletteTarget::Action("toggle_plan_mode"));
+    let commands = entries.iter().find(|e| e.key == "action:open_commands_view").unwrap();
+    assert_eq!(commands.keys, "Ctrl+B / F6");
+
+    let goal = entries.iter().find(|e| e.key == "cmd:goal").unwrap();
+    assert_eq!(goal.target, PaletteTarget::Insert("/goal ".into()));
+    let status = entries.iter().find(|e| e.key == "cmd:status").unwrap();
+    assert_eq!(status.target, PaletteTarget::Run("/status".into()));
+    assert!(status.keys.is_empty());
+
+    let skill = entries.iter().find(|e| e.key == "skill:release-notes").unwrap();
+    assert_eq!(skill.kind, PaletteKind::Skill);
+    assert_eq!(skill.target, PaletteTarget::Run("/release-notes".into()));
+    let agent = entries.iter().find(|e| e.key == "agent:reviewer").unwrap();
+    assert_eq!(agent.kind, PaletteKind::Agent);
+    assert_eq!(agent.target, PaletteTarget::Insert("/agent reviewer ".into()));
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn palette_fuzzy_ranking_prefers_prefix_then_words_then_descriptions_then_subsequence() {
+    let state = test_state();
+    let entries = state.build_palette_entries(&[]);
+    let top = |filter: &str| -> String {
+        let palette = CommandPaletteState {
+            entries: entries.clone(),
+            filter: filter.into(),
+            selected: 0,
+        };
+        let indices = palette.filtered_indices();
+        palette.entries[indices[0]].key.clone()
+    };
+    // Slash alias prefix of an action.
+    assert_eq!(top("model"), "action:open_model_picker");
+    assert_eq!(top("/mod"), "action:open_model_picker");
+    // Plain command prefix.
+    assert_eq!(top("/goal"), "cmd:goal");
+    assert_eq!(top("stat"), "cmd:status");
+    // Word prefix inside an action label.
+    assert_eq!(top("thinking"), "action:toggle_thinking");
+    // Keybinding text and multi-word queries.
+    assert_eq!(top("shift+tab"), "action:toggle_plan_mode");
+    assert_eq!(top("expand tool"), "action:toggle_tool_cards");
+    // Subsequence fallback.
+    assert_eq!(top("rwnd"), "action:open_rewind");
+    // No match.
+    let palette = CommandPaletteState {
+        entries,
+        filter: "zzqqxx".into(),
+        selected: 0,
+    };
+    assert!(palette.filtered_indices().is_empty());
+    assert!(palette.selected_entry().is_none());
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[tokio::test]
+async fn ctrl_p_opens_palette_unless_autocomplete_popup_is_open() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use tokio::sync::mpsc;
+
+    let mut state = test_state();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let ctrl_p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
+
+    // With a `/` popup open, Ctrl+P keeps navigating the popup.
+    state.composer.insert_str("/co");
+    state.on_composer_edited();
+    assert!(state.has_slash_suggestions());
+    crate::input::handle_key_event(&mut state, ctrl_p, &tx);
+    assert!(state.overlay.is_none());
+    assert!(state.slash_navigated);
+
+    // Otherwise it opens the palette (also while a turn is busy), keeping the draft intact.
+    state.composer.clear();
+    state.composer.insert_str("draft text");
+    state.on_composer_edited();
+    state.busy = true;
+    crate::input::handle_key_event(&mut state, ctrl_p, &tx);
+    assert!(palette_ref(&state).entries.len() > 60);
+    assert_eq!(state.composer.text, "draft text");
+
+    // `/palette` opens it too.
+    state.overlay = None;
+    let action = state.handle_slash_command("/palette");
+    assert!(matches!(action, CommandAction::None));
+    assert!(matches!(state.overlay, Some(Overlay::Palette(_))));
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[tokio::test]
+async fn palette_enter_runs_actions_commands_and_inserts_arg_commands() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use tokio::sync::mpsc;
+
+    let mut state = test_state();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let type_str = |state: &mut AppState, s: &str| {
+        for ch in s.chars() {
+            crate::input::handle_key_event(state, key(KeyCode::Char(ch)), &tx);
+        }
+    };
+
+    // Action: same code path as Ctrl+T, and works while busy.
+    state.busy = true;
+    let before = state.show_thinking;
+    state.open_command_palette();
+    type_str(&mut state, "thinking");
+    palette_select_key(&mut state, "action:toggle_thinking");
+    crate::input::handle_key_event(&mut state, key(KeyCode::Enter), &tx);
+    assert!(state.overlay.is_none());
+    assert_eq!(state.show_thinking, !before);
+    state.busy = false;
+
+    // Action that opens another overlay (Shift+Tab equivalent flips Plan mode).
+    let plan_before = state.plan_mode;
+    state.open_command_palette();
+    palette_select_key(&mut state, "action:toggle_plan_mode");
+    crate::input::handle_key_event(&mut state, key(KeyCode::Enter), &tx);
+    assert_eq!(state.plan_mode, !plan_before);
+
+    // Argument-free command runs immediately.
+    state.open_command_palette();
+    type_str(&mut state, "/status");
+    palette_select_key(&mut state, "cmd:status");
+    crate::input::handle_key_event(&mut state, key(KeyCode::Enter), &tx);
+    assert!(matches!(state.overlay, Some(Overlay::Status { .. })));
+    state.overlay = None;
+
+    // Command needing an argument is inserted into the composer with the cursor at the end.
+    state.composer.insert_str("old draft");
+    state.open_command_palette();
+    type_str(&mut state, "goal");
+    palette_select_key(&mut state, "cmd:goal");
+    crate::input::handle_key_event(&mut state, key(KeyCode::Enter), &tx);
+    assert!(state.overlay.is_none());
+    assert_eq!(state.composer.text, "/goal ");
+    assert_eq!(state.composer.cursor, state.composer.text.len());
+    assert!(state.composer.undo(), "replaced draft must be recoverable with Ctrl+Z");
+    assert_eq!(state.composer.text, "old draft");
+
+    // Recently used entries rank first (most recent first), also within a filter tier.
+    assert_eq!(state.palette_mru[0], "cmd:goal");
+    assert_eq!(state.palette_mru[1], "cmd:status");
+    state.open_command_palette();
+    let palette = palette_ref(&state);
+    let order: Vec<&str> = palette
+        .filtered_indices()
+        .iter()
+        .take(4)
+        .map(|&i| palette.entries[i].key.as_str())
+        .collect();
+    assert_eq!(
+        order,
+        ["cmd:goal", "cmd:status", "action:toggle_plan_mode", "action:toggle_thinking"]
+    );
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[tokio::test]
+async fn palette_filter_editing_esc_paste_mouse_and_mru_cap() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use tokio::sync::mpsc;
+
+    let mut state = test_state();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let key = |code, mods| KeyEvent::new(code, mods);
+
+    state.open_command_palette();
+    assert!(crate::input::handle_overlay_paste(&mut state, "side  bar", &tx));
+    assert_eq!(palette_ref(&state).filter, "side bar");
+    crate::input::handle_key_event(&mut state, key(KeyCode::Char('w'), KeyModifiers::CONTROL), &tx);
+    assert_eq!(palette_ref(&state).filter, "side ");
+    crate::input::handle_key_event(&mut state, key(KeyCode::Backspace, KeyModifiers::NONE), &tx);
+    assert_eq!(palette_ref(&state).filter, "side");
+
+    // Navigation clamps to the filtered list.
+    crate::input::handle_key_event(&mut state, key(KeyCode::Char('u'), KeyModifiers::CONTROL), &tx);
+    assert!(palette_ref(&state).filter.is_empty());
+    crate::input::handle_key_event(&mut state, key(KeyCode::Down, KeyModifiers::NONE), &tx);
+    crate::input::handle_key_event(&mut state, key(KeyCode::Char('n'), KeyModifiers::CONTROL), &tx);
+    assert_eq!(palette_ref(&state).selected, 2);
+    crate::input::handle_key_event(&mut state, key(KeyCode::Char('p'), KeyModifiers::CONTROL), &tx);
+    assert_eq!(palette_ref(&state).selected, 1);
+    crate::input::handle_overlay_mouse_scroll(&mut state, false);
+    assert_eq!(palette_ref(&state).selected, 2);
+    crate::input::handle_key_event(&mut state, key(KeyCode::PageDown, KeyModifiers::NONE), &tx);
+    assert_eq!(palette_ref(&state).selected, 12);
+
+    // Esc clears a non-empty filter first, then closes.
+    crate::input::handle_key_event(&mut state, key(KeyCode::Char('x'), KeyModifiers::NONE), &tx);
+    crate::input::handle_key_event(&mut state, key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert!(palette_ref(&state).filter.is_empty());
+    crate::input::handle_key_event(&mut state, key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert!(state.overlay.is_none());
+
+    for i in 0..(PALETTE_MRU_CAP + 5) {
+        state.record_palette_use(&format!("cmd:{i}"));
+    }
+    state.record_palette_use("cmd:3");
+    assert_eq!(state.palette_mru.len(), PALETTE_MRU_CAP);
+    assert_eq!(state.palette_mru[0], "cmd:3");
+    assert_eq!(state.palette_mru.iter().filter(|k| *k == "cmd:3").count(), 1);
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}

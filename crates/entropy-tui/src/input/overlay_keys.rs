@@ -9,8 +9,8 @@ use tokio::sync::mpsc;
 
 use crate::connect::ConnectionSpec;
 use crate::state::{
-    AgentDetailView, AppState, CommandAction, CommandDetailView, Overlay, TuiEvent,
-    filtered_models, filtered_providers,
+    AgentDetailView, AppState, CommandAction, CommandDetailView, Overlay, PaletteEntry,
+    PaletteTarget, TuiEvent, filtered_models, filtered_providers,
 };
 use crate::{spawn_git_probe, spawn_model_refresh};
 
@@ -173,6 +173,12 @@ pub(super) fn handle_overlay_key(
             Overlay::HistorySearch { query, selected } if !query.is_empty() => {
                 query.clear();
                 *selected = 0;
+                state.overlay = Some(overlay);
+                return LoopEffect::None;
+            }
+            Overlay::Palette(palette) if !palette.filter.is_empty() => {
+                palette.filter.clear();
+                palette.selected = 0;
                 state.overlay = Some(overlay);
                 return LoopEffect::None;
             }
@@ -3064,6 +3070,55 @@ pub(super) fn handle_overlay_key(
                 }
             }
         }
+        Overlay::Palette(palette) => {
+            let len = palette.filtered_indices().len();
+            let last = len.saturating_sub(1);
+            const PAGE: usize = 10;
+            palette.selected = palette.selected.min(last);
+            if is_ctrl_shortcut(key.modifiers) {
+                match key.code {
+                    KeyCode::Char('p') | KeyCode::Char('k') => {
+                        palette.selected = palette.selected.saturating_sub(1);
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('j') => {
+                        palette.selected = (palette.selected + 1).min(last);
+                    }
+                    KeyCode::Char('u') => {
+                        palette.filter.clear();
+                        palette.selected = 0;
+                    }
+                    KeyCode::Char('w') => {
+                        pop_filter_word(&mut palette.filter);
+                        palette.selected = 0;
+                    }
+                    _ => {}
+                }
+            } else {
+                match key.code {
+                    KeyCode::Up => palette.selected = palette.selected.saturating_sub(1),
+                    KeyCode::Down => palette.selected = (palette.selected + 1).min(last),
+                    KeyCode::PageUp => palette.selected = palette.selected.saturating_sub(PAGE),
+                    KeyCode::PageDown => palette.selected = (palette.selected + PAGE).min(last),
+                    KeyCode::Backspace => {
+                        pop_grapheme(&mut palette.filter);
+                        palette.selected = 0;
+                    }
+                    KeyCode::Enter => {
+                        let chosen = palette.selected_entry().cloned();
+                        state.overlay_scroll = 0;
+                        if let Some(entry) = chosen {
+                            return run_palette_entry(state, &entry, tx);
+                        }
+                        return LoopEffect::None;
+                    }
+                    KeyCode::Char(ch) if is_text_char_modifiers(key.modifiers) => {
+                        palette.filter.push(ch);
+                        palette.selected = 0;
+                    }
+                    _ => {}
+                }
+            }
+        }
         Overlay::HistorySearch { query, selected } => {
             let match_indices = state.cached_history_search_indices(query);
             let len = match_indices.len();
@@ -3973,6 +4028,29 @@ pub(super) fn handle_overlay_key(
     LoopEffect::None
 }
 
+/// Runs the chosen palette entry and records it as recently used.
+fn run_palette_entry(
+    state: &mut AppState,
+    entry: &PaletteEntry,
+    tx: &mpsc::UnboundedSender<TuiEvent>,
+) -> LoopEffect {
+    state.record_palette_use(&entry.key);
+    match &entry.target {
+        PaletteTarget::Action(id) => match super::named_actions::named_action(id) {
+            Some(action) => (action.handler)(state, tx),
+            None => LoopEffect::None,
+        },
+        PaletteTarget::Run(command) => {
+            let action = state.handle_slash_command(command);
+            dispatch_action(state, action, tx)
+        }
+        PaletteTarget::Insert(text) => {
+            state.insert_palette_command(text);
+            LoopEffect::None
+        }
+    }
+}
+
 /// Routes bracketed-paste text into filterable/searchable overlays instead of silently dropping it.
 pub(crate) fn handle_overlay_paste(
     state: &mut AppState,
@@ -4079,6 +4157,11 @@ pub(crate) fn handle_overlay_paste(
         Overlay::HistorySearch { query, selected } => {
             query.push_str(&single);
             *selected = 0;
+            true
+        }
+        Overlay::Palette(palette) => {
+            palette.filter.push_str(&single);
+            palette.selected = 0;
             true
         }
         _ => false,
