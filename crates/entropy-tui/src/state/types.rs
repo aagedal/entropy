@@ -1443,6 +1443,82 @@ pub struct QueuedPrompt {
     pub images: Vec<ImageAttachment>,
 }
 
+/// A mid-turn steer or follow-up shown in the queued strip while a turn is running.
+#[derive(Debug, Clone)]
+pub struct QueuedTurnItem {
+    pub is_steer: bool,
+    pub preview: String,
+    /// Full follow-up payload (`None` for steers) so "send now" can withdraw queued follow-ups
+    /// from the engine and re-send them merged into a single message.
+    pub follow_up: Option<QueuedPrompt>,
+}
+
+impl QueuedTurnItem {
+    pub fn steer(preview: String) -> Self {
+        Self {
+            is_steer: true,
+            preview,
+            follow_up: None,
+        }
+    }
+
+    pub fn follow_up(preview: String, payload: QueuedPrompt) -> Self {
+        Self {
+            is_steer: false,
+            preview,
+            follow_up: Some(payload),
+        }
+    }
+}
+
+/// Removes the queued steer/follow-up that a just-injected user `message` corresponds to.
+/// Follow-ups are only removed when their payload text matches, so engine-generated user nudges
+/// never drop a still-queued follow-up (whose payload "send now" would otherwise lose).
+pub(crate) fn pop_consumed_queued_item(items: &mut Vec<QueuedTurnItem>, message: &Value) {
+    let Some(first) = items.first() else {
+        return;
+    };
+    if let Some(payload) = &first.follow_up {
+        let text = match &message["content"] {
+            Value::String(s) => s.as_str(),
+            Value::Array(parts) => parts
+                .iter()
+                .find(|p| p["type"] == "text" && p.get("entropy_meta").is_none())
+                .and_then(|p| p["text"].as_str())
+                .unwrap_or(""),
+            _ => "",
+        };
+        if text != payload.text {
+            return;
+        }
+    }
+    items.remove(0);
+}
+
+/// Joins prompt fragments (queued follow-ups first, then the live draft) into one message,
+/// skipping blank parts and capping images at `MAX_IMAGES_PER_MESSAGE`.
+pub(crate) fn merge_queued_prompts(parts: impl IntoIterator<Item = QueuedPrompt>) -> QueuedPrompt {
+    let mut merged = QueuedPrompt {
+        text: String::new(),
+        images: Vec::new(),
+    };
+    for part in parts {
+        let text = part.text.trim();
+        if !text.is_empty() {
+            if !merged.text.is_empty() {
+                merged.text.push_str("\n\n");
+            }
+            merged.text.push_str(text);
+        }
+        for img in part.images {
+            if merged.images.len() < entropy::MAX_IMAGES_PER_MESSAGE {
+                merged.images.push(img);
+            }
+        }
+    }
+    merged
+}
+
 /// Explicit target kind for a `/provider` overlay entry so built-in auto-detect or presets
 /// never collide with identically named user profiles (e.g. `[profiles.local]`).
 #[derive(Debug, Clone, PartialEq, Eq)]

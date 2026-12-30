@@ -6626,3 +6626,239 @@ async fn palette_filter_editing_esc_paste_mouse_and_mru_cap() {
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+mod composer_ergonomics {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    fn finish_active_turn(state: &mut AppState) {
+        state.apply_event(TuiEvent::TurnFinished {
+            project_id: state.project_id.clone(),
+            chat_id: state.chat.id.clone(),
+            turn_id: 0,
+            error: None,
+            checkpoint: None,
+            chat: None,
+        });
+    }
+
+    #[test]
+    fn send_now_stops_turn_and_merges_queued_follow_ups_with_draft() {
+        let mut state = test_state();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (stop_rx, _steer_rx, mut follow_up_rx) = state
+            .sessions
+            .begin_turn(&state.chat.id, &state.project_id)
+            .unwrap();
+        state.busy = true;
+
+        // Nothing queued and an empty composer: send-now is a no-op (does not stop the turn).
+        crate::input::handle_key_event(&mut state, key(KeyCode::Char('x'), KeyModifiers::CONTROL), &tx);
+        assert!(!*stop_rx.borrow());
+        assert!(state.queued_prompt.is_none());
+
+        assert!(state.queue_follow_up("first follow-up"));
+        assert!(state.queue_follow_up("second follow-up"));
+        assert!(state.steer_running_turn_with_images("a steer", &[]));
+        state.composer.insert_str("final words");
+
+        // `Ctrl+Enter` (kitty protocol) and `Ctrl+X` share the send-now action.
+        crate::input::handle_key_event(&mut state, key(KeyCode::Enter, KeyModifiers::CONTROL), &tx);
+        assert!(*stop_rx.borrow(), "send-now must stop the running turn like Esc");
+        assert!(state.send_now_armed);
+        assert!(state.composer.text.is_empty());
+        assert_eq!(state.composer.history.last().map(String::as_str), Some("final words"));
+        assert_eq!(state.queued_prompt.as_ref().unwrap().text, "final words");
+        // The engine still holds the follow-ups but has been told to drop them on exit.
+        assert!(follow_up_rx.try_recv().is_ok());
+
+        // Once the turn has actually ended, withdrawn follow-ups (not steers) are merged in order
+        // ahead of the draft, ready for `flush_queued_work` to send as ONE message.
+        state.sessions.end_turn(&state.chat.id);
+        finish_active_turn(&mut state);
+        assert!(!state.busy);
+        assert!(!state.send_now_armed);
+        assert!(state.queued_turn_items.is_empty());
+        assert_eq!(
+            state.queued_prompt.as_ref().unwrap().text,
+            "first follow-up\n\nsecond follow-up\n\nfinal words"
+        );
+    }
+
+    #[test]
+    fn send_now_skips_follow_ups_already_consumed_and_restores_them_when_cancelled() {
+        let mut state = test_state();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_stop_rx, _steer_rx, _follow_up_rx) = state
+            .sessions
+            .begin_turn(&state.chat.id, &state.project_id)
+            .unwrap();
+        state.busy = true;
+        assert!(state.queue_follow_up("consumed by engine"));
+        assert!(state.queue_follow_up("still queued"));
+        state.composer.insert_str("draft");
+        crate::input::handle_key_event(&mut state, key(KeyCode::Char('x'), KeyModifiers::CONTROL), &tx);
+
+        // The engine injected the first follow-up before it saw the stop (FIFO event order).
+        state.apply_event(TuiEvent::Harness {
+            turn_id: 0,
+            event: HarnessEvent::Message {
+                chat: state.chat.id.clone(),
+                message: json!({"role": "user", "content": "consumed by engine"}),
+            },
+        });
+        assert_eq!(state.queued_turn_items.len(), 1);
+
+        // Esc cancels the pending send-now message back into the composer…
+        crate::input::handle_key_event(&mut state, key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        assert!(state.queued_prompt.is_none());
+        assert_eq!(state.composer.text, "draft");
+
+        // …and the withdrawn follow-up is restored there too instead of being lost or auto-sent.
+        state.sessions.end_turn(&state.chat.id);
+        finish_active_turn(&mut state);
+        assert!(state.queued_prompt.is_none());
+        assert_eq!(state.composer.expanded_text(), "still queued\n\ndraft");
+    }
+
+    #[test]
+    fn absorb_withdrawn_follow_ups_merges_or_returns_leftovers() {
+        let item = |text: &str| {
+            QueuedTurnItem::follow_up(
+                text.into(),
+                QueuedPrompt {
+                    text: text.into(),
+                    images: Vec::new(),
+                },
+            )
+        };
+        let mut pending = Some(QueuedPrompt {
+            text: "draft".into(),
+            images: Vec::new(),
+        });
+        let items = vec![QueuedTurnItem::steer("steer".into()), item("a"), item("b")];
+        assert!(absorb_withdrawn_follow_ups(&mut pending, items).is_none());
+        assert_eq!(pending.as_ref().unwrap().text, "a\n\nb\n\ndraft");
+
+        let mut cancelled = None;
+        let leftover = absorb_withdrawn_follow_ups(&mut cancelled, vec![item("a")]).unwrap();
+        assert_eq!(leftover.text, "a");
+        assert!(cancelled.is_none());
+        assert!(absorb_withdrawn_follow_ups(&mut cancelled, vec![QueuedTurnItem::steer("s".into())]).is_none());
+    }
+
+    #[test]
+    fn engine_user_nudges_do_not_pop_queued_follow_ups() {
+        let follow_up = |text: &str| {
+            QueuedTurnItem::follow_up(
+                text.into(),
+                QueuedPrompt {
+                    text: text.into(),
+                    images: Vec::new(),
+                },
+            )
+        };
+        let mut items = vec![follow_up("run tests"), follow_up("then lint")];
+        // An engine-generated user nudge leaves the queued follow-ups alone…
+        pop_consumed_queued_item(&mut items, &json!({"role": "user", "content": "Please act now."}));
+        assert_eq!(items.len(), 2);
+        // …while the matching injected follow-up (plain or multimodal) is removed.
+        pop_consumed_queued_item(&mut items, &json!({"role": "user", "content": "run tests"}));
+        assert_eq!(items.len(), 1);
+        pop_consumed_queued_item(
+            &mut items,
+            &json!({"role": "user", "content": [{"type": "text", "text": "then lint"}]}),
+        );
+        assert!(items.is_empty());
+        // Steers are matched positionally as before (previews may be truncated).
+        let mut items = vec![QueuedTurnItem::steer("focus…".into()), follow_up("later")];
+        pop_consumed_queued_item(&mut items, &json!({"role": "user", "content": "focus on the parser"}));
+        assert_eq!(items.len(), 1);
+        assert!(!items[0].is_steer);
+    }
+
+    #[test]
+    fn cleared_draft_is_restored_by_up_on_empty_composer() {
+        let mut state = test_state();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        state.composer.history = vec!["older prompt".into()];
+
+        // Esc clears a draft (including a collapsed large paste); Up brings it back intact.
+        let big_paste = (1..=8).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        state.composer.insert_str("review this: ");
+        state.composer.insert_paste(&big_paste);
+        let original_text = state.composer.text.clone();
+        let original_expanded = state.composer.expanded_text();
+        assert!(original_text.contains("[Pasted #1"));
+        crate::input::handle_key_event(&mut state, key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        assert!(state.composer.text.is_empty());
+        assert!(state.toast.as_ref().is_some_and(|(msg, ..)| msg.contains("↑ to restore")));
+        crate::input::handle_key_event(&mut state, key(KeyCode::Up, KeyModifiers::NONE), &tx);
+        assert_eq!(state.composer.text, original_text);
+        assert_eq!(state.composer.expanded_text(), original_expanded);
+        assert!(state.composer.history_idx.is_none());
+
+        // Ctrl+C on an idle composer also keeps the draft; the next Up falls back to history.
+        crate::input::handle_key_event(&mut state, key(KeyCode::Char('c'), KeyModifiers::CONTROL), &tx);
+        assert!(state.composer.text.is_empty());
+        crate::input::handle_key_event(&mut state, key(KeyCode::Up, KeyModifiers::NONE), &tx);
+        assert_eq!(state.composer.text, original_text);
+        state.composer.clear();
+        crate::input::handle_key_event(&mut state, key(KeyCode::Up, KeyModifiers::NONE), &tx);
+        assert_eq!(state.composer.text, "older prompt");
+
+        // Submitting a new prompt forgets the cleared draft.
+        let mut c = Composer::default();
+        c.insert_str("stale draft");
+        assert!(c.clear_recoverable());
+        c.insert_str("new prompt");
+        assert_eq!(c.take_and_record(), "new prompt");
+        assert!(!c.restore_cleared_draft());
+        // Whitespace-only drafts are not worth keeping.
+        c.insert_str("   ");
+        assert!(!c.clear_recoverable());
+        assert!(!c.restore_cleared_draft());
+    }
+
+    #[test]
+    fn slash_argument_completion_covers_subforms_and_new_commands() {
+        let mut state = test_state();
+        state.overlay = None;
+        let suggest = |state: &mut AppState, text: &str| -> Vec<String> {
+            state.composer.clear();
+            state.composer.insert_str(text);
+            state.slash_suggestions().into_iter().map(|s| s.insert).collect()
+        };
+
+        let think = suggest(&mut state, "/think ");
+        assert!(think.contains(&"/think high".to_string()));
+        assert!(think.contains(&"/think first ".to_string()));
+        assert!(think.contains(&"/think summary ".to_string()));
+        let first = suggest(&mut state, "/think first ");
+        assert!(first.contains(&"/think first xhigh".to_string()));
+        assert!(first.contains(&"/think first clear".to_string()));
+        assert_eq!(suggest(&mut state, "/think summary c"), vec!["/think summary concise"]);
+        // Tab on a partial subform fills it in and keeps completing.
+        state.composer.clear();
+        state.composer.insert_str("/think su");
+        let chosen = state.apply_slash_suggestion().unwrap();
+        assert!(chosen.needs_more_input);
+        assert_eq!(state.composer.text, "/think summary ");
+
+        assert_eq!(suggest(&mut state, "/fold "), vec!["/fold all", "/fold none"]);
+        assert_eq!(suggest(&mut state, "/check l"), vec!["/check lsp"]);
+        assert!(suggest(&mut state, "/check cargo check").is_empty());
+        assert_eq!(suggest(&mut state, "/web-search on b"), vec!["/web-search on brave"]);
+        assert_eq!(suggest(&mut state, "/web st"), vec!["/web-search status"]);
+        assert_eq!(suggest(&mut state, "/mcp "), vec!["/mcp auth ", "/mcp reconnect"]);
+        assert!(suggest(&mut state, "/agent ").contains(&"/agent list".to_string()));
+        assert!(suggest(&mut state, "/agent reviewer do the thing").is_empty());
+        // Table-driven commands keep their alias handling.
+        assert_eq!(suggest(&mut state, "/approve nev"), vec!["/approvals never"]);
+        assert_eq!(suggest(&mut state, "/minimal-context st"), vec!["/minimal status"]);
+    }
+}

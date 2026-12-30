@@ -43,7 +43,7 @@ use ratatui::widgets::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::state::{
-    AppState, PendingApproval, SlashSuggestion, approval_label, truncate_inline,
+    AppState, PendingApproval, QueuedTurnItem, SlashSuggestion, approval_label, truncate_inline,
 };
 use format::{fmt_tokens, sanitize_terminal_text, truncate_display};
 use overlays::draw_overlay;
@@ -82,6 +82,9 @@ pub const ALT_T_LABEL: &str = "Alt+T";
 pub const ALT_ENTER_LABEL: &str = "Opt+Enter";
 #[cfg(not(target_os = "macos"))]
 pub const ALT_ENTER_LABEL: &str = "Alt+Enter";
+
+/// "Send now" fallback chord (`Ctrl+Enter` also works on kitty-protocol terminals).
+pub const SEND_NOW_LABEL: &str = "Ctrl+X";
 
 #[cfg(target_os = "macos")]
 pub const ALT_ARROWS_LABEL: &str = "Opt+← / Opt+→";
@@ -714,7 +717,16 @@ fn draw_tasks_strip(frame: &mut Frame, area: Rect, state: &AppState) {
 fn draw_queued_prompt_strip(frame: &mut Frame, area: Rect, state: &AppState) {
     let spin = spinner_glyph(state);
     if let Some(queued) = &state.queued_prompt {
-        let max_preview = area.width.saturating_sub(48) as usize;
+        let suffix = if !state.busy {
+            " · waiting for backend (Esc cancels)".to_string()
+        } else if state.send_now_armed {
+            " · sends as soon as the turn stops (Esc cancels)".to_string()
+        } else {
+            format!(" · runs after this turn · {SEND_NOW_LABEL} send now")
+        };
+        let max_preview = area
+            .width
+            .saturating_sub(16 + suffix.chars().count() as u16) as usize;
         let preview = truncate_inline(&queued.text, max_preview.max(12));
         let spans = vec![
             Span::raw(" "),
@@ -726,23 +738,30 @@ fn draw_queued_prompt_strip(frame: &mut Frame, area: Rect, state: &AppState) {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(format!(" \"{preview}\""), Style::default().fg(c_text_fg())),
-            Span::styled(
-                " · waiting for backend (Esc cancels)",
-                Style::default().fg(c_muted()),
-            ),
+            Span::styled(suffix, Style::default().fg(c_muted())),
         ];
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
         return;
     }
-    if let Some((is_steer, preview)) = state.queued_turn_items.first() {
+    if let Some(QueuedTurnItem {
+        is_steer, preview, ..
+    }) = state.queued_turn_items.first()
+    {
         let total = state.queued_turn_items.len();
         let kind_label = if *is_steer { "Steer" } else { "Follow-up" };
-        let extra = if total > 1 {
+        let mut extra = if total > 1 {
             format!(" (+{} more)", total - 1)
         } else {
             String::new()
         };
-        let max_preview = area.width.saturating_sub(36 + extra.len() as u16) as usize;
+        if state
+            .queued_turn_items
+            .iter()
+            .any(|item| item.follow_up.is_some())
+        {
+            extra.push_str(&format!(" · {SEND_NOW_LABEL} send now"));
+        }
+        let max_preview = area.width.saturating_sub(36 + extra.chars().count() as u16) as usize;
         let spans = vec![
             Span::raw(" "),
             Span::styled(

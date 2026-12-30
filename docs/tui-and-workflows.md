@@ -13,6 +13,9 @@
 - **Modal Vim composer & history ghost-text** (`/vim [on|off]`, `vim_composer = true`): Full Normal/Insert Vim editing in the prompt box (`hjkl`/`wb`/`0$`/`x`/`dd`/`dw`/`u`/`Ctrl+R`), Fish-style inline prompt history ghost-text (`Right`/`End` to accept), and `Q` in `Alt+V` copy mode to quote lines straight into the composer.
 - **Accessible / screen-reader mode** (`--accessible`, `screen_reader = "on"`): Disables animations/spinners, uses plain borders, and turns off terminal title and progress updates unless set explicitly.
 - **Terminal attention signals** (`[terminal]`): Desktop notifications when a turn finishes or an approval / `ask_user` question is waiting while the terminal is unfocused (background threads included). Also a status window title (`● entropy — <project>` working, `? …` waiting), `OSC 9;4` tab progress, and `OSC 7501` program status. Each one can be turned off; see [Configuration](configuration.md#terminal-attention-signals).
+- **Mid-turn steer, follow-up & send now**: While a turn runs, `Enter` sends a steer and `Opt+Enter` / `Alt+Enter` queues a follow-up. `Ctrl+Enter` (kitty-keyboard-protocol terminals such as kitty, Ghostty, WezTerm, foot) or `Ctrl+X` (every terminal) **sends now**: it stops the turn exactly like `Esc` (checkpoints and `/undo` unchanged) and, once the turn has actually ended, sends every queued follow-up plus the current draft (and pending images) merged into a single message. Press `Esc` before the turn stops to cancel the merged message back into the composer. The queued strip above the composer shows the `Ctrl+X send now` hint.
+- **Cleared-draft recovery**: Clearing a non-empty draft with `Esc` or `Ctrl+C` keeps it (text and collapsed `[Pasted #N]` chips); press `↑` on the empty composer to restore it before falling back to prompt history. The draft is forgotten once you submit another prompt. `Ctrl+Z` / `Ctrl+Y` composer undo/redo also recovers it; pending image attachments are never cleared by `Esc`/`Ctrl+C` (use `/detach`).
+- **Slash-command argument completion**: After `/command `, the same popup offers `Tab`-completable arguments for `/think` (levels plus `first <level|clear>` and `summary <mode>`), `/theme`, `/provider` & `/connect` (profiles + presets), `/model` (loaded model list), `/tools`, `/approvals`, `/sandbox`, `/sidebar`, `/fold`, `/vim`, `/persistent`, `/minimal`, `/export`, `/context`, `/skills`, `/agent <name>`, `/automations run <name>`, `/mcp auth <server>`, `/web-search on <provider>`, `/check`, `/trust`, `/width`, `/diff`, `/config`, `/copy`, `/goal`, `/stats`, `/import`, `/memory`, `/review`, `/update`, and `/cd` directories.
 - **Reasoning effort** (`/think auto|off|low|medium|high|xhigh`, `/think first <level>`, `/think summary <mode>`): Control thinking budgets on cloud and local reasoning models.
 - **Live themes & in-TUI theme creator (`/theme`, `/theme new`, `/theme edit`)**: Interactive live-preview picker with `dark`, `tokyo`, `catppuccin`, `gruvbox`, `synthwave`, `nord`, `rose-pine`, `light`, `ansi`, `mono`, plus custom themes saved to `~/.config/entropy/themes/<id>.toml`. Press `n` (new), `e` (edit/fork), or `d` (delete custom) inside `/theme` to open the split-pane Theme Editor with HSL/RGB channel sliders, `#RRGGBB` input/paste, live WCAG contrast ratios, and live preview.
 
@@ -83,6 +86,7 @@
 | `Opt+M` / `Alt+M` *(or `F3`)* | Switch model (`/model`) |
 | `Enter` *(while busy)* | Send mid-turn steer |
 | `Opt+Enter` / `Alt+Enter` | Queue follow-up message *(while busy)* / insert newline *(idle)* |
+| `Ctrl+Enter` *(kitty protocol)* / `Ctrl+X` | Send now: stop the turn and send queued follow-ups + draft as one message *(while busy)* / submit *(idle)* |
 | `Opt+R` / `Alt+R` *(or `F4`)* | Open plain scrollback view *(or toggle borderless raw mode under `--inline`)* |
 | `Ctrl+T` | Toggle reasoning / thinking blocks |
 | `Ctrl+E` *(empty composer)* | Expand / collapse tool cards |
@@ -91,6 +95,7 @@
 | `F7` | Collapse / restore docked right-hand Sub-agents & Commands sidebars (`/sidebar`) |
 | `Alt+Up` | Pop queued prompt back into composer for editing |
 | `Alt+S` *(or `/stash [draft]`)* | Stash / pop the current composer draft |
+| `↑` *(empty composer)* | Restore the draft last cleared by `Esc` / `Ctrl+C`, then browse prompt history |
 | `?` *(during `bash` approval)* | Open plain-English command breakdown & risk warnings |
 | `Ctrl+F` | Search in transcript |
 | `Ctrl+R` | Reverse prompt history search |
