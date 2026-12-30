@@ -230,6 +230,10 @@ impl BudgetStopReason {
     }
 }
 
+/// Sub-agent result text when the parent session's `[budget]` spending cap is reached.
+const SPEND_CAP_STOP: &str =
+    "Sub-agent stopped: the session spending cap was reached before its next model request.";
+
 fn budget_exhausted_reason(
     sub_budget: SubagentBudget,
     est_cumulative_tokens: u64,
@@ -323,6 +327,9 @@ pub struct SubagentCapabilities {
     /// Maximum sub-agent nesting depth (`0` or `1` = no nested sub-agents; `2` = depth-1
     /// sub-agents may fan out focused read-only child sub-agents). Clamped to `1..=2`.
     pub max_depth: u8,
+    /// Optional shared session spending tracker (`[budget]`): sub-agent requests are recorded
+    /// against the parent session's cap and the sub-agent stops once the cap is reached.
+    pub spend: Option<Arc<crate::budget::SpendTracker>>,
 }
 
 impl SubagentCapabilities {
@@ -1570,6 +1577,9 @@ async fn run_subagent_loop_with_capabilities_body(
             if *subagent_cancel.borrow() {
                 return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string()));
             }
+            if caps.spend.as_ref().is_some_and(|s| s.is_exhausted()) {
+                return Ok(SubagentOutcome::Cancelled(SPEND_CAP_STOP.to_string()));
+            }
             if let Some(rx) = steer_rx.as_mut() {
                 let mut steers = Vec::new();
                 while let Ok(msg) = rx.try_recv() {
@@ -1696,6 +1706,8 @@ async fn run_subagent_loop_with_capabilities_body(
                 &mut run_usage,
                 &mut has_run_usage,
                 observer,
+                caps.spend.as_deref(),
+                endpoint,
             );
             own_steps = own_steps.saturating_add(1);
             if let Some(u) = reply.usage {
@@ -2381,6 +2393,7 @@ async fn run_subagent_loop_with_capabilities_body(
                                         secret_env_vars: caps_ref.secret_env_vars.clone(),
                                         direct_secrets: caps_ref.direct_secrets.clone(),
                                         max_depth: 1,
+                                        spend: caps_ref.spend.clone(),
                                     };
                                     let max_steps_ceiling = sub_budget.max_steps.clamp(1, 8);
                                     let remaining_dur = deadline.map(|dl| {
@@ -2646,6 +2659,7 @@ async fn run_subagent_loop_with_capabilities_body(
                                     secret_env_vars: caps.secret_env_vars.clone(),
                                     direct_secrets: caps.direct_secrets.clone(),
                                     max_depth: 1,
+                                    spend: caps.spend.clone(),
                                 };
                                 let max_steps_ceiling = sub_budget.max_steps.clamp(1, 8);
                                 let remaining_dur = deadline.map(|dl| {
@@ -3018,6 +3032,9 @@ async fn run_subagent_loop_with_capabilities_body(
         if *subagent_cancel.borrow() {
             return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string()));
         }
+        if caps.spend.as_ref().is_some_and(|s| s.is_exhausted()) {
+            return Ok(SubagentOutcome::Cancelled(SPEND_CAP_STOP.to_string()));
+        }
         let late_steers = close_and_drain_bg_steers(sessions, &mut steer_rx);
         if !late_steers.is_empty() {
             let masked_body = secret_masker.mask(&late_steers.join("\n")).into_owned();
@@ -3141,6 +3158,8 @@ async fn run_subagent_loop_with_capabilities_body(
                                 &mut run_usage,
                                 &mut has_run_usage,
                                 observer,
+                                caps.spend.as_deref(),
+                                endpoint,
                             );
                             own_steps = own_steps.saturating_add(1);
                             if let Some(u) = r.usage {
@@ -3203,6 +3222,8 @@ async fn run_subagent_loop_with_capabilities_body(
             &mut run_usage,
             &mut has_run_usage,
             observer,
+            caps.spend.as_deref(),
+            endpoint,
         );
         own_steps = own_steps.saturating_add(1);
         if let Some(u) = synth_reply.usage {
@@ -3822,13 +3843,19 @@ fn combine_persisted_usage(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_usage(
     sub_id: &str,
     step_usage: Option<TokenUsage>,
     cumulative: &mut TokenUsage,
     has_usage: &mut bool,
     observer: Option<&dyn SubagentObserver>,
+    spend: Option<&crate::budget::SpendTracker>,
+    endpoint: &ModelEndpoint,
 ) {
+    if let Some(spend) = spend {
+        spend.record_usage(&endpoint.model, &endpoint.completions_url, step_usage);
+    }
     let Some(u) = step_usage else { return };
     *has_usage = true;
     cumulative.prompt_tokens = cumulative.prompt_tokens.saturating_add(u.prompt_tokens);

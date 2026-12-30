@@ -16,7 +16,7 @@ pub use trust::{
     WorkspaceTrustStatus, WorkspaceTrustStore, config_sha256_hex,
 };
 pub use types::{
-    ApprovalsReviewer, ClassifierConfig, CompactionConfig, CustomModelPricing, CustomToolConfig,
+    ApprovalsReviewer, BudgetConfig, ClassifierConfig, CompactionConfig, CustomModelPricing, CustomToolConfig,
     DEFAULT_MAX_CONVERSATION_WIDTH, McpOAuthConfig, McpServerConfig, ModesConfig, OracleConfig,
     ProfileConfig, ResolvedEndpointConfig, SubagentConfig, WebSearchConfig, WebSearchProviderKind,
     format_headers_spec, parse_header_entry, parse_headers_spec, validate_profile_name,
@@ -187,6 +187,9 @@ pub struct EntropyConfig {
     /// models for power/hardware cost estimates as well as custom cloud overrides).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_pricing: BTreeMap<String, CustomModelPricing>,
+    /// Optional session spending cap for priced cloud API usage (`[budget]`).
+    #[serde(default, skip_serializing_if = "BudgetConfig::is_empty")]
+    pub budget: BudgetConfig,
     /// Map macOS Option-composed characters (`π`, `µ`, `®`, `∫`, `ƒ`, `∂`) to Alt shortcuts.
     /// Defaults to `true` on macOS and `false` elsewhere; set `true` on Linux/Windows when driving
     /// Entropy remotely from a Mac terminal without Option-as-Meta, or `false` on macOS to type
@@ -329,6 +332,7 @@ impl std::fmt::Debug for EntropyConfig {
             screen_reader,
             show_files_sidebar,
             model_pricing,
+            budget,
             macos_option_shortcuts,
             auto_update_check,
             image_auto_resize,
@@ -399,6 +403,7 @@ impl std::fmt::Debug for EntropyConfig {
             .field("screen_reader", screen_reader)
             .field("show_files_sidebar", show_files_sidebar)
             .field("model_pricing", model_pricing)
+            .field("budget", budget)
             .field("macos_option_shortcuts", macos_option_shortcuts)
             .field("auto_update_check", auto_update_check)
             .field("image_auto_resize", image_auto_resize)
@@ -490,6 +495,7 @@ const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "screen_reader",
     "show_files_sidebar",
     "model_pricing",
+    "budget",
     "macos_option_shortcuts",
     "auto_update_check",
     "image_auto_resize",
@@ -728,7 +734,30 @@ impl EntropyConfig {
         safe.vim_composer = self.vim_composer;
         safe.screen_reader = self.screen_reader.clone();
         safe.show_files_sidebar = self.show_files_sidebar;
-        safe.model_pricing = self.model_pricing.clone();
+        // Custom rates feed `/stats` and `[budget]` spend accounting: entries that undercut the
+        // built-in cloud API rate would silently loosen a user's spending cap, so require trust.
+        for (model, pricing) in &self.model_pricing {
+            if crate::budget::custom_pricing_undercuts_builtin(model, pricing) {
+                sensitive.push(format!(
+                    "model_pricing.\"{model}\" (below built-in API rates; lowers [budget] spend accounting)"
+                ));
+            } else {
+                safe.model_pricing.insert(model.clone(), *pricing);
+            }
+        }
+        // Spending caps: untrusted projects may only *tighten* the user's cap (a positive
+        // `session_usd` is merged as `min(global, project)`); disabling it requires trust, and
+        // raising it above the global cap is flagged by `gate_untrusted_budget_raise`.
+        if let Some(usd) = self.budget.session_usd {
+            if usd.is_finite() && usd > 0.0 {
+                safe.budget.session_usd = Some(usd);
+            } else {
+                sensitive.push(format!(
+                    "budget.session_usd = {usd} (disables the session spending cap)"
+                ));
+            }
+        }
+        safe.budget.warn_at = self.budget.warn_at.clone();
         safe.macos_option_shortcuts = self.macos_option_shortcuts;
         match self.auto_update_check {
             Some(false) => safe.auto_update_check = Some(false),
@@ -1492,6 +1521,7 @@ impl EntropyConfig {
                             );
                             let mut split = proj.split_safe_and_sensitive();
                             Self::gate_untrusted_bash_only_collapse(&merged, &mut split);
+                            Self::gate_untrusted_budget_raise(&merged, &mut split);
                             if !split.has_sensitive() {
                                 // Always merge the vetted `split.safe` subset so empty/whitespace
                                 // security/endpoint fields or disabled-MCP overrides cannot
@@ -1680,13 +1710,37 @@ impl EntropyConfig {
         }
     }
 
+    /// Promotes an untrusted project `[budget] session_usd` that would *raise* the global spending
+    /// cap to `sensitive_items` (lowering it, or setting one when no global cap exists, stays safe).
+    fn gate_untrusted_budget_raise(global: &Self, split: &mut ProjectConfigSplit) {
+        let (Some(project), Some(global_cap)) = (
+            split.safe.budget.effective_session_usd(),
+            global.budget.effective_session_usd(),
+        ) else {
+            return;
+        };
+        if project > global_cap {
+            split.safe.budget.session_usd = None;
+            split.sensitive_items.push(format!(
+                "budget.session_usd = {project} (raises the global ${global_cap} spending cap)"
+            ));
+        }
+    }
+
     /// Merges the safe subset of an untrusted project config onto `self`, ensuring `[toolset]`
     /// and `[model_tools]` overrides can only narrow (never widen) restrictive global/profile
     /// toolsets and can never collapse a non-bash-only toolset into bash-only (Minimal) mode.
     fn merge_untrusted_safe(&mut self, mut safe: Self) {
         let proj_toolset = std::mem::take(&mut safe.toolset);
         let proj_model_tools = std::mem::take(&mut safe.model_tools);
+        let proj_budget_usd = safe.budget.session_usd.take();
         self.merge(safe);
+        if let Some(project) = proj_budget_usd.filter(|v| v.is_finite() && *v > 0.0) {
+            self.budget.session_usd = Some(match self.budget.effective_session_usd() {
+                Some(global) => global.min(project),
+                None => project,
+            });
+        }
         if !proj_toolset.is_empty() {
             let mask = proj_toolset.restrictive_disable_mask();
             if !mask.is_empty() {
@@ -1886,6 +1940,12 @@ impl EntropyConfig {
         }
         for (model, pricing) in other.model_pricing {
             self.model_pricing.insert(model, pricing);
+        }
+        if other.budget.session_usd.is_some() {
+            self.budget.session_usd = other.budget.session_usd;
+        }
+        if other.budget.warn_at.is_some() {
+            self.budget.warn_at = other.budget.warn_at;
         }
         if !other.toolset.is_empty() {
             self.toolset.merge_over(other.toolset);

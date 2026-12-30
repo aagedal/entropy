@@ -856,6 +856,9 @@ pub struct TurnConfig {
     /// to verify file edits with real build/test checks before stopping.
     pub persistent: bool,
     pub max_steps: usize,
+    /// Optional shared session spending tracker (`[budget]` / `--max-cost`). Every priced model
+    /// request is recorded; once the cap is reached the turn stops at the next step boundary.
+    pub spend: Option<Arc<crate::budget::SpendTracker>>,
 }
 
 impl TurnConfig {
@@ -887,7 +890,14 @@ impl TurnConfig {
             guardian_endpoint: None,
             persistent: false,
             max_steps: MAX_STEPS,
+            spend: None,
         }
+    }
+
+    /// Attaches a shared session [`crate::budget::SpendTracker`] enforcing a spending cap.
+    pub fn with_spend_tracker(mut self, spend: Option<Arc<crate::budget::SpendTracker>>) -> Self {
+        self.spend = spend;
+        self
     }
 
     pub fn with_guardian_endpoint(mut self, endpoint: Option<ModelEndpoint>) -> Self {
