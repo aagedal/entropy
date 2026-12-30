@@ -1156,7 +1156,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("new", "", "Start a fresh session", false),
     ("clear", "", "Reset model context in-thread while keeping scrollback history", false),
     ("fork", "", "Branch the current chat into a new session", false),
-    ("compact", "[focus]", "Compact earlier turns into a summary checkpoint (optional focus)", false),
+    ("compact", "[focus|before <N>]", "Compact earlier turns into a summary checkpoint (optional focus; `before N` keeps turn N onward)", false),
     ("handoff", "<next goal>", "Distill session into a fresh linked chat for the next goal", true),
     ("export", "[md|json] [path]", "Export full session transcript to Markdown or JSON", false),
     ("copy", "[bash|outputs|code|last|#]", COPY_CMD_DESC, false),

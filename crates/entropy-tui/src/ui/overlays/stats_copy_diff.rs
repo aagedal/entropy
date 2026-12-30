@@ -965,7 +965,7 @@ pub(super) fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, state: &App
             &[
                 ("Ctrl+F", "Search inside current transcript (Enter / Shift+Enter to jump)"),
                 ("Ctrl+R", "Reverse search prompt history"),
-                ("Esc × 2", "Rewind or fork from any prior user turn (restores checkpoints)"),
+                ("Esc × 2", "Rewind, fork, or compact up to any prior user turn (restores checkpoints)"),
                 ("Ctrl+T", "Collapse / expand model reasoning blocks"),
                 ("Ctrl+E", "Expand / collapse tool activity rows & cards (when composer empty; else line end)"),
                 ("Ctrl+O", "Copy last assistant response to clipboard (OSC 52 + OS)"),

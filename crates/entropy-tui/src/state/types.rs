@@ -1458,6 +1458,8 @@ pub struct RewindTurn {
     pub turn_number: usize,
     pub prompt: String,
     pub has_checkpoint: bool,
+    /// Already folded into the active summary checkpoint (or hidden behind `/clear`).
+    pub compacted: bool,
 }
 
 /// Ephemeral status notice shown inline in the transcript (not persisted to `chat.messages`).
@@ -1936,6 +1938,9 @@ pub enum CommandAction {
     },
     Compact {
         focus: Option<String>,
+        /// Partial compaction: summarize only the turns before the user message at this index,
+        /// keeping it and everything after verbatim (rewind picker `c` / `/compact before <N>`).
+        before_index: Option<usize>,
     },
     Handoff {
         goal: String,

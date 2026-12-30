@@ -4977,3 +4977,119 @@ fn seen_call_ids_incrementally_deduplicates_and_resets_on_truncation() {
     seen.ensure_unique(&msgs, &mut calls2);
     assert_eq!(calls2[0].id, "call_1");
 }
+
+#[tokio::test]
+async fn compact_chat_before_summarizes_only_turns_before_selected_user_turn() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_prompt = Arc::new(std::sync::Mutex::new(String::new()));
+    let seen_clone = Arc::clone(&seen_prompt);
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = sock.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let hdr = String::from_utf8_lossy(&buf[..pos]);
+                let content_len: usize = hdr
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                let body_start = pos + 4;
+                while buf.len() < body_start + content_len {
+                    let m = sock.read(&mut tmp).await.unwrap();
+                    if m == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..m]);
+                }
+                let body: Value =
+                    serde_json::from_slice(&buf[body_start..body_start + content_len]).unwrap();
+                *seen_clone.lock().unwrap() = body["messages"][1]["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                break;
+            }
+        }
+        let ok_body = r#"{"choices":[{"message":{"content":"- Goal: set up the parser"}}]}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            ok_body.len(),
+            ok_body
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+    });
+
+    let dir = std::env::temp_dir().join(format!("entropy-compact-before-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p1");
+    chat.messages = vec![
+        json!({"role": "user", "content": "first_turn_marker: set up the parser"}),
+        json!({"role": "assistant", "content": "parser ready"}),
+        json!({"role": "user", "content": "second_turn_marker: add tests"}),
+        json!({"role": "assistant", "content": "tests added"}),
+        json!({"role": "user", "content": "third_turn_marker: ship it"}),
+        json!({"role": "assistant", "content": "shipped"}),
+    ];
+    let tail_before = chat.messages[2..].to_vec();
+
+    // Only user-turn boundaries strictly after the active start are valid cut points.
+    assert!(crate::context::plan_compaction_before(&chat, 0).is_none());
+    assert!(crate::context::plan_compaction_before(&chat, 1).is_none());
+    assert!(crate::context::plan_compaction_before(&chat, 6).is_none());
+    let plan = crate::context::plan_compaction_before(&chat, 2).unwrap();
+    assert_eq!(plan.split_index, 2);
+    assert!(!plan.is_split_turn);
+
+    let ep = ModelEndpoint::new(
+        format!("http://{addr}/v1/chat/completions"),
+        "",
+        "local-model",
+        32_768,
+    );
+    let summary = super::compact_chat_before(&store, &ep, &mut chat, 2, None)
+        .await
+        .unwrap()
+        .expect("partial compaction should produce a summary");
+    assert!(summary.contains("parser"), "{summary}");
+    let prompt = seen_prompt.lock().unwrap().clone();
+    assert!(prompt.contains("first_turn_marker"), "{prompt}");
+    assert!(
+        !prompt.contains("second_turn_marker") && !prompt.contains("third_turn_marker"),
+        "later turns must stay verbatim, not be summarized: {prompt}"
+    );
+    let comp = chat
+        .compaction
+        .as_ref()
+        .expect("summary checkpoint recorded");
+    assert_eq!(comp.before_index, 2);
+    assert_eq!(chat.messages.len(), 6, "messages are never deleted");
+    assert_eq!(&chat.messages[2..], tail_before.as_slice());
+    assert_eq!(chat.active_start_index(), 2);
+    // Nothing new to compact before (or at) the existing checkpoint.
+    assert!(
+        super::compact_chat_before(&store, &ep, &mut chat, 2, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    server.await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

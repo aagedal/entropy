@@ -27,8 +27,9 @@
   - `/handoff`: Create a linked-child session handoff with carried context.
   - `/export [md|json] [path]`: Export the full session transcript (including turns prior to compaction or `/clear`, with configured secrets redacted) to Markdown or JSON.
   - `/compact [focus|cancel]`: Compact earlier turns into a summary checkpoint; if entered while a turn is busy, queues automatically for right after the turn finishes.
+  - `/compact before <N> [focus]` (or `c` in the `Esc×2` / `/rewind` picker): "Summarize up to here" — folds only the turns *before* turn #N (numbered as in the picker) into the same summary checkpoint and keeps turn #N onward verbatim, without touching files. Resume, `/export`, `/undo` and `/continue` keep working as with a regular `/compact`; the model's prompt prefix changes once (as with any compaction). Turns already behind the checkpoint show `[compacted]` in the picker. Requires an idle turn and isn't available for external CLI harnesses.
 - **Per-turn file checkpoints**: Persisted across restarts (including async Git snapshots around `bash` commands):
-  - `/undo`, `/redo`, and `Esc×2` (`/rewind`).
+  - `/undo`, `/redo`, and `Esc×2` (`/rewind`: `Enter` fork + edit, `r` rewind + restore files, `f` fork, `c` compact everything before the selected turn).
 - **Workspace switching (`/cd <dir>`)**: Switch project directories mid-session with directory autocomplete and full security-boundary isolation (resets workspace trust, approvals, and workspace-scoped MCP/LSP servers).
 - **Inspect & copy**:
   - `/status`: Tabbed status overview with quick hotkeys (`[p]` provider, `[m]` model, `[t]` theme, `[e]` edit config with live hot-reload) plus live provider rate-limit telemetry.
@@ -95,4 +96,4 @@
 | `Alt+C` / `F5` | Open `/copy` picker |
 | `Alt+V` / `F8` | Enter keyboard-only Vim transcript copy/browse mode (`/select`) |
 | `Esc` *(while busy)* | Stop turn (restores last prompt into empty composer for quick edit if no files mutated yet) |
-| `Esc×2` | Rewind to an earlier turn checkpoint (`/rewind`) |
+| `Esc×2` | Rewind to, fork from, or compact up to an earlier turn (`/rewind`) |

@@ -2966,6 +2966,34 @@ impl AppState {
                     }
                     return CommandAction::None;
                 }
+                // `/compact before <N> [focus]`: summarize only turns before turn #N (as numbered
+                // in the `Esc Esc` rewind picker), keeping turn #N onward verbatim.
+                let mut words = trimmed.splitn(3, char::is_whitespace);
+                if words
+                    .next()
+                    .is_some_and(|w| w.eq_ignore_ascii_case("before"))
+                    && let Some(turn_number) = words.next().and_then(|n| n.parse::<usize>().ok())
+                {
+                    let focus = words
+                        .next()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let turns = self.collect_rewind_turns();
+                    let Some(turn) = turns.iter().find(|t| t.turn_number == turn_number) else {
+                        self.push_notice(
+                            format!(
+                                "Usage: `/compact before <N> [focus]` with N in 1..={} (turn numbers as shown in `/rewind`).",
+                                turns.len().max(1)
+                            ),
+                            true,
+                        );
+                        return CommandAction::None;
+                    };
+                    return self
+                        .prepare_compact_before_turn(turn.message_index, focus)
+                        .unwrap_or(CommandAction::None);
+                }
                 let focus = (!trimmed.is_empty()).then(|| trimmed.to_string());
                 if self.busy {
                     if self.busy_label.as_deref() == Some("compacting…") {
@@ -2991,7 +3019,10 @@ impl AppState {
                 } else {
                     self.push_notice("Compacting earlier turns…", false);
                 }
-                CommandAction::Compact { focus }
+                CommandAction::Compact {
+                    focus,
+                    before_index: None,
+                }
             }
             "export" => {
                 if self.chat.messages.is_empty() && self.chat.compaction.is_none() {

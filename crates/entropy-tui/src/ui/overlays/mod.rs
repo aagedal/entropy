@@ -179,7 +179,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             };
             let block = Block::default()
                 .title(Span::styled(title_pos, Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)))
-                .title_bottom(Span::styled(" Enter fork+edit · r rewind+restore · f fork · Esc close ", Style::default().fg(c_muted())))
+                .title_bottom(Span::styled(" Enter fork+edit · r rewind+restore · f fork · c compact before · Esc close ", Style::default().fg(c_muted())))
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(c_border_focus()))
@@ -189,7 +189,8 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 .iter()
                 .map(|t| {
                     let turn_tag = format!("Turn #{:<2}", t.turn_number);
-                    let ckpt_w = if t.has_checkpoint { 7 } else { 0 };
+                    let ckpt_w =
+                        if t.has_checkpoint { 7 } else { 0 } + if t.compacted { 12 } else { 0 };
                     let preview = truncate_inline(
                         &t.prompt,
                         inner_w.saturating_sub(turn_tag.len() + ckpt_w + 4),
@@ -200,6 +201,9 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                     )];
                     if t.has_checkpoint {
                         spans.push(Span::styled(" [ckpt]", Style::default().fg(c_ok())));
+                    }
+                    if t.compacted {
+                        spans.push(Span::styled(" [compacted]", Style::default().fg(c_muted())));
                     }
                     spans.push(Span::raw("  "));
                     spans.push(Span::styled(preview, Style::default().fg(c_surface_fg())));

@@ -6719,3 +6719,28 @@ fn grouped_tool_activity_shows_live_action_and_refreshes_rows_as_runs_grow() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn rewind_picker_shows_compact_before_hint_and_compacted_turns() {
+    let (mut state, root) = selection_test_state("rewind-compact-hint");
+    state.chat.messages = vec![
+        json!({ "role": "user", "content": "first prompt" }),
+        json!({ "role": "assistant", "content": "one" }),
+        json!({ "role": "user", "content": "second prompt" }),
+        json!({ "role": "assistant", "content": "two" }),
+    ];
+    state.chat.set_compaction(2, "- summary".into());
+    state.open_rewind_overlay();
+    let mut term = Terminal::new(TestBackend::new(140, 40)).unwrap();
+    term.draw(|f| draw(f, &state)).unwrap();
+    let screen = render_buf_text(term.backend().buffer());
+    assert!(
+        screen.contains("c compact before"),
+        "rewind footer should advertise summarize-up-to-here:\n{screen}"
+    );
+    assert!(
+        screen.contains("[compacted]") && screen.contains("first prompt"),
+        "turns behind the summary checkpoint are tagged:\n{screen}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

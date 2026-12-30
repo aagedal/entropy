@@ -353,6 +353,35 @@ pub async fn compact_chat_with_config(
     Ok(Some(summary))
 }
 
+/// Partial manual compaction ("summarize up to here" from the rewind picker or
+/// `/compact before <N>`): summarizes every active message before the user turn at
+/// `before_index` into the standard summary checkpoint and keeps that turn and all later turns
+/// verbatim. Files are never touched. Returns `Ok(None)` when there is nothing new to compact
+/// before `before_index` (see [`context::plan_compaction_before`]).
+pub async fn compact_chat_before(
+    store: &ChatStore,
+    endpoint: &ModelEndpoint,
+    chat: &mut Chat,
+    before_index: usize,
+    focus_instructions: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    let Some(plan) = context::plan_compaction_before(chat, before_index) else {
+        return Ok(None);
+    };
+    let client = crate::wire::http_client();
+    let summary =
+        run_compaction_summary_with_plan(&client, endpoint, chat, &plan, focus_instructions, None)
+            .await?;
+    chat.set_compaction_with_files(
+        plan.split_index,
+        summary.clone(),
+        plan.read_files,
+        plan.modified_files,
+    );
+    store.save_async(chat).await?;
+    Ok(Some(summary))
+}
+
 /// Computes the actual `max_tokens` budget that [`crate::wire::build_cached_prefix_text_request`]
 /// will send for cached-prefix compaction, including the `+ 1_024` thinking-headroom bump on
 /// Anthropic, OpenAI reasoning, local thinking, and Gemini 2.5+/3 models.

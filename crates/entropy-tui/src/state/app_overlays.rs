@@ -171,6 +171,7 @@ impl AppState {
     }
 
     pub fn collect_rewind_turns(&self) -> Vec<RewindTurn> {
+        let active_start = self.chat.active_start_index();
         let mut turns = Vec::new();
         for (idx, msg) in self.chat.messages.iter().enumerate() {
             if msg["role"].as_str() != Some("user") {
@@ -186,9 +187,73 @@ impl AppState {
                 turn_number: turns.len() + 1,
                 prompt,
                 has_checkpoint,
+                compacted: idx < active_start,
             });
         }
         turns
+    }
+
+    /// Validates a partial "summarize up to here" compaction that folds every turn before the user
+    /// message at `msg_idx` into the summary checkpoint (keeping that turn and all later turns
+    /// verbatim, never touching files). Pushes a notice and returns the action to dispatch, or
+    /// `None` (with an explanatory notice) when it can't run.
+    pub fn prepare_compact_before_turn(
+        &mut self,
+        msg_idx: usize,
+        focus: Option<String>,
+    ) -> Option<CommandAction> {
+        if !self.connection.is_ready() {
+            self.push_notice("No model selected. Run `/model` first.", true);
+            return None;
+        }
+        if self.busy {
+            self.push_notice(
+                "Wait for the current turn to finish before compacting up to an earlier turn.",
+                true,
+            );
+            return None;
+        }
+        if self.connection.is_external_harness() {
+            self.push_notice(
+                format!(
+                    "Partial compaction isn't available for external CLI harness `{}` (use `/compact`).",
+                    self.connection.source_label
+                ),
+                true,
+            );
+            return None;
+        }
+        if self
+            .chat
+            .messages
+            .get(msg_idx)
+            .is_none_or(|m| m["role"].as_str() != Some("user"))
+        {
+            return None;
+        }
+        let turn_number = self.chat.messages[..=msg_idx]
+            .iter()
+            .filter(|m| m["role"].as_str() == Some("user"))
+            .count();
+        if msg_idx <= self.chat.active_start_index() {
+            self.push_notice(
+                format!(
+                    "Nothing to compact before turn #{turn_number}: earlier turns are already summarized or cleared."
+                ),
+                false,
+            );
+            return None;
+        }
+        self.push_notice(
+            format!(
+                "Compacting turns before #{turn_number} into a summary checkpoint (turn #{turn_number} onward stays verbatim)…"
+            ),
+            false,
+        );
+        Some(CommandAction::Compact {
+            focus,
+            before_index: Some(msg_idx),
+        })
     }
 
     /// Rewinds (in-place with optional checkpoint restore) or forks from a prior user turn at `msg_idx`.

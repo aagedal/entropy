@@ -2548,6 +2548,17 @@ pub(super) fn handle_overlay_key(
                     }
                     return LoopEffect::None;
                 }
+                KeyCode::Char('c') if no_ctrl_alt => {
+                    // "Summarize up to here": compact every turn before the selected one, keeping
+                    // it and later turns verbatim (no file changes).
+                    if let Some(turn) = turns.get(*selected).cloned()
+                        && let Some(action) =
+                            state.prepare_compact_before_turn(turn.message_index, None)
+                    {
+                        return dispatch_action(state, action, tx);
+                    }
+                    return LoopEffect::None;
+                }
                 KeyCode::Char('q') if no_ctrl_alt => {
                     return LoopEffect::None;
                 }
