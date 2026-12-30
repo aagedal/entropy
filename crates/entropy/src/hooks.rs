@@ -1216,6 +1216,21 @@ fn withheld_notice(summary: &str) -> String {
     format!("[withheld: post-tool rewrite hook failed ({summary})]")
 }
 
+/// Hook runner for a sub-agent launched outside a model turn (`/agent`, `/review`): keeps the
+/// `post-tool` rewrite (redaction) hooks, so the child's tool results are redacted like the
+/// parent's, and the `subagent-stop` hooks. Returns `None` when neither is configured.
+pub fn standalone_subagent_hooks(
+    hooks: &[HookConfig],
+    runner: Arc<dyn CommandRunner>,
+) -> Option<HookRunner> {
+    let kept: Vec<HookConfig> = hooks
+        .iter()
+        .filter(|h| h.enabled && (h.rewrite || h.event == HookEvent::SubagentStop))
+        .cloned()
+        .collect();
+    (!kept.is_empty()).then(|| HookRunner::new(kept, runner))
+}
+
 /// Builds the bounded JSON context passed to `subagent-stop` hooks.
 pub fn subagent_stop_context(
     id: &str,

@@ -2053,7 +2053,7 @@ pub(crate) fn build_turn_config_with_host(
                 direct_secrets: config_direct_secrets.clone(),
                 max_depth: config.subagent.max_depth.unwrap_or(1),
                 spend: spend.clone(),
-                // Model-spawned sub-agents get the parent's hooks per call (`run_with_hooks`).
+                // Model-spawned sub-agents get the parent's full hook runner per call (`run_with_hooks`).
                 hooks: None,
             },
             swarm_enabled: effective_toolset.swarm,

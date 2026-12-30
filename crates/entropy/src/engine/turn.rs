@@ -2901,7 +2901,7 @@ async fn run_turn_inner(
                         let sem = sem.clone();
                         let ws_main = cfg.workspace.main().to_path_buf();
                         let masker = secret_masker.clone();
-                        let subagent_hooks = subagent_stop_hooks(&cfg);
+                        let subagent_hooks = subagent_hooks(&cfg);
                         async move {
                             let mut stopped = stopped;
                             match auth {
@@ -3135,7 +3135,7 @@ async fn run_turn_inner(
                                 chat.id.clone(),
                                 call.clone(),
                                 stopped.clone(),
-                                subagent_stop_hooks(&cfg),
+                                subagent_hooks(&cfg),
                             )
                             .await;
                         mask_and_offload_tool_output(
@@ -3966,11 +3966,10 @@ fn relative_persisted_bash_cwd(
     Some(persisted.to_string_lossy().into_owned())
 }
 
-/// Returns the hook runner when `subagent-stop` hooks are configured.
-fn subagent_stop_hooks(cfg: &TurnConfig) -> Option<crate::hooks::HookRunner> {
-    cfg.hooks
-        .clone()
-        .filter(|h| h.has_event(HookEvent::SubagentStop))
+/// Hooks handed to model-spawned sub-agents: the parent's full runner, so `post-tool` rewrite
+/// (redaction) hooks apply to the child's tool results and `subagent-stop` fires when it ends.
+pub(super) fn subagent_hooks(cfg: &TurnConfig) -> Option<crate::hooks::HookRunner> {
+    cfg.hooks.clone().filter(|h| !h.is_empty())
 }
 
 /// Max bytes of tool arguments embedded in `needs-input` hook context.
@@ -4252,7 +4251,7 @@ async fn execute_readonly_call_raw(
                 chat_id.to_string(),
                 call.clone(),
                 stopped,
-                subagent_stop_hooks(cfg),
+                subagent_hooks(cfg),
             )
             .await;
         let out = mask_and_offload_tool_output(

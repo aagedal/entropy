@@ -5655,3 +5655,23 @@ async fn rewrite_hook_runs_before_large_output_is_offloaded() {
     assert!(!saved.contains("SECRET-TOKEN"), "offloaded file leaked the secret");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Regression: model-spawned sub-agents only received the parent's hooks when a `subagent-stop`
+/// hook existed, so a lone redaction hook never covered the child's tool results.
+#[cfg(unix)]
+#[test]
+fn model_spawned_subagents_receive_rewrite_hooks_without_subagent_stop() {
+    let (dir, runner, hooks) = redaction_test_setup("subagent-hooks");
+    let store = ChatStore::at(dir.join("chats"));
+    let cfg = TurnConfig::new(
+        store,
+        ModelEndpoint::new("http://127.0.0.1:9", "", "mock", 32_768),
+        "sys",
+        redaction_test_ws(&dir, runner),
+    );
+    assert!(subagent_hooks(&cfg).is_none());
+    let cfg = cfg.with_hooks(hooks);
+    let passed = subagent_hooks(&cfg).expect("rewrite-only hooks must reach sub-agents");
+    assert!(passed.has_rewrite_for_tool("read") && !passed.has_event(HookEvent::SubagentStop));
+    let _ = std::fs::remove_dir_all(&dir);
+}
