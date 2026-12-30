@@ -178,6 +178,98 @@ fn harness_ledger_key(model_key: &str, harness: &str) -> String {
     format!("{model_key} [{harness}]")
 }
 
+/// Days of per-day history kept in [`UsageLedger::daily`].
+pub const DAILY_HISTORY_DAYS: u64 = 400;
+/// Hours of per-hour history kept in [`UsageLedger::hourly`].
+pub const HOURLY_HISTORY_HOURS: u64 = 48;
+
+/// Where a usage row's tokens came from, for `/stats` breakdowns and stacked bars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageSource {
+    /// Entropy's own engine against a cloud API endpoint.
+    Api,
+    /// An external CLI harness (Claude Code, Codex, ACP agents).
+    Harness,
+    /// Entropy's own engine against a local/LAN endpoint.
+    Local,
+}
+
+impl ModelUsageRecord {
+    /// Source bucket for this row: harness rows first, then local vs. API endpoints.
+    pub fn source(&self) -> UsageSource {
+        if !self.harness.is_empty() {
+            UsageSource::Harness
+        } else if self.is_local {
+            UsageSource::Local
+        } else {
+            UsageSource::Api
+        }
+    }
+}
+
+/// Token usage within one time bucket (a UTC day or hour), split by [`UsageSource`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageBucket {
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub turns: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub prompt_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub completion_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub cached_tokens: u64,
+    /// Prompt + completion tokens served by cloud APIs through Entropy's engine.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub api_tokens: u64,
+    /// Prompt + completion tokens served through external CLI harnesses.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub harness_tokens: u64,
+    /// Prompt + completion tokens served by local/LAN endpoints.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub local_tokens: u64,
+}
+
+impl UsageBucket {
+    /// Prompt + completion tokens across all sources.
+    pub fn total_tokens(&self) -> u64 {
+        self.prompt_tokens.saturating_add(self.completion_tokens)
+    }
+
+    fn add_delta(&mut self, delta: &UsageDelta, source: UsageSource) {
+        let tokens = delta.prompt_tokens.saturating_add(delta.completion_tokens);
+        self.turns = self.turns.saturating_add(delta.turns);
+        self.prompt_tokens = self.prompt_tokens.saturating_add(delta.prompt_tokens);
+        self.completion_tokens = self.completion_tokens.saturating_add(delta.completion_tokens);
+        self.cached_tokens = self.cached_tokens.saturating_add(delta.cached_tokens);
+        let slot = match source {
+            UsageSource::Api => &mut self.api_tokens,
+            UsageSource::Harness => &mut self.harness_tokens,
+            UsageSource::Local => &mut self.local_tokens,
+        };
+        *slot = slot.saturating_add(tokens);
+    }
+
+    fn merge(&mut self, other: &UsageBucket) {
+        self.turns = self.turns.saturating_add(other.turns);
+        self.prompt_tokens = self.prompt_tokens.saturating_add(other.prompt_tokens);
+        self.completion_tokens = self.completion_tokens.saturating_add(other.completion_tokens);
+        self.cached_tokens = self.cached_tokens.saturating_add(other.cached_tokens);
+        self.api_tokens = self.api_tokens.saturating_add(other.api_tokens);
+        self.harness_tokens = self.harness_tokens.saturating_add(other.harness_tokens);
+        self.local_tokens = self.local_tokens.saturating_add(other.local_tokens);
+    }
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+/// UTC calendar date (`YYYY-MM-DD`) of a Unix timestamp; the key of [`UsageLedger::daily`].
+pub fn utc_date_key(secs: u64) -> String {
+    format_unix_utc(secs)[..10].to_string()
+}
+
 /// On-disk JSON ledger of cumulative per-model token usage.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageLedger {
@@ -187,6 +279,18 @@ pub struct UsageLedger {
     pub backfilled: bool,
     #[serde(default)]
     pub models: BTreeMap<String, ModelUsageRecord>,
+    /// Per-UTC-day usage (`YYYY-MM-DD` → bucket), pruned to [`DAILY_HISTORY_DAYS`]. Ledgers
+    /// written before time buckets existed load with this empty and start accumulating.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub daily: BTreeMap<String, UsageBucket>,
+    /// Per-hour usage keyed by the hour's index since the Unix epoch (`unix_secs / 3600`),
+    /// pruned to the last [`HOURLY_HISTORY_HOURS`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hourly: BTreeMap<u64, UsageBucket>,
+    /// Earliest timestamp covered by the time buckets (0 = none yet). Lets `/stats` say when
+    /// the history is shorter than the requested range.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub history_since: u64,
 }
 
 fn default_ledger_version() -> u32 {
@@ -199,6 +303,9 @@ impl Default for UsageLedger {
             version: LEDGER_VERSION,
             backfilled: false,
             models: BTreeMap::new(),
+            daily: BTreeMap::new(),
+            hourly: BTreeMap::new(),
+            history_since: 0,
         }
     }
 }
@@ -244,6 +351,65 @@ impl UsageLedger {
                 entry.last_used_at = src.last_used_at;
             }
         }
+        for (day, bucket) in &other.daily {
+            self.daily.entry(day.clone()).or_default().merge(bucket);
+        }
+        for (hour, bucket) in &other.hourly {
+            self.hourly.entry(*hour).or_default().merge(bucket);
+        }
+        if other.history_since > 0
+            && (self.history_since == 0 || other.history_since < self.history_since)
+        {
+            self.history_since = other.history_since;
+        }
+        self.prune_history();
+    }
+
+    /// Adds `delta` to the day and hour buckets containing `ts`, then prunes old buckets.
+    fn record_buckets(&mut self, delta: &UsageDelta, source: UsageSource, ts: u64) {
+        if ts == 0 {
+            return;
+        }
+        self.daily
+            .entry(utc_date_key(ts))
+            .or_default()
+            .add_delta(delta, source);
+        self.hourly
+            .entry(ts / 3_600)
+            .or_default()
+            .add_delta(delta, source);
+        if self.history_since == 0 || ts < self.history_since {
+            self.history_since = ts;
+        }
+        self.prune_history();
+    }
+
+    /// Drops day buckets older than [`DAILY_HISTORY_DAYS`] and hour buckets older than
+    /// [`HOURLY_HISTORY_HOURS`], measured from the newest bucket (so backfilling old chats never
+    /// evicts recent history).
+    fn prune_history(&mut self) {
+        if let Some(&newest_hour) = self.hourly.keys().next_back() {
+            let cutoff = newest_hour.saturating_sub(HOURLY_HISTORY_HOURS - 1);
+            self.hourly = self.hourly.split_off(&cutoff);
+        }
+        let newest_day = self
+            .hourly
+            .keys()
+            .next_back()
+            .map(|h| utc_date_key(h * 3_600))
+            .into_iter()
+            .chain(self.daily.keys().next_back().cloned())
+            .max();
+        if let Some(newest_day) = newest_day
+            && let Some(newest_secs) = parse_utc_date_key(&newest_day)
+        {
+            let cutoff_secs = newest_secs.saturating_sub((DAILY_HISTORY_DAYS - 1) * 86_400);
+            self.daily = self.daily.split_off(&utc_date_key(cutoff_secs));
+            // Pruned days are no longer covered by the history.
+            if self.history_since > 0 && self.history_since < cutoff_secs {
+                self.history_since = cutoff_secs;
+            }
+        }
     }
 
     /// Applies one completed turn or sub-agent usage delta to the ledger.
@@ -256,6 +422,12 @@ impl UsageLedger {
         let provider = infer_provider_label(&delta.endpoint_url, is_local);
         let entry = self.entry_for(model_key.clone(), &model_key, "", is_local, &provider, now_unix);
         Self::apply(entry, delta, is_local, provider, now_unix);
+        let source = if entry.is_local {
+            UsageSource::Local
+        } else {
+            UsageSource::Api
+        };
+        self.record_buckets(delta, source, now_unix);
     }
 
     /// Applies one completed external harness turn. Harness turns have no HTTP endpoint, so the
@@ -291,6 +463,7 @@ impl UsageLedger {
             ..usage.clone()
         };
         Self::apply(entry, &usage, false, harness, now_unix);
+        self.record_buckets(&usage, UsageSource::Harness, now_unix);
     }
 
     fn entry_for(
@@ -387,6 +560,116 @@ pub struct ModelStatsView {
     pub token_share: f64,
 }
 
+/// Accumulated totals for one [`UsageSource`] in a [`UsageStatsSummary`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SourceTotals {
+    pub models: usize,
+    pub turns: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cached_tokens: u64,
+    pub total_tokens: u64,
+    /// Summed cost of this source's priced rows (an estimate for harnesses and local models).
+    pub cost_usd: f64,
+    /// Rows of this source with no rate and no reported cost.
+    pub unpriced_models: usize,
+}
+
+impl SourceTotals {
+    fn add(&mut self, rec: &ModelUsageRecord, cost: Option<f64>) {
+        self.models += 1;
+        self.turns = self.turns.saturating_add(rec.turns);
+        self.prompt_tokens = self.prompt_tokens.saturating_add(rec.prompt_tokens);
+        self.completion_tokens = self.completion_tokens.saturating_add(rec.completion_tokens);
+        self.cached_tokens = self.cached_tokens.saturating_add(rec.cached_tokens);
+        self.total_tokens = self.total_tokens.saturating_add(rec.total_tokens());
+        match cost {
+            Some(usd) => self.cost_usd += usd,
+            None => self.unpriced_models += 1,
+        }
+    }
+}
+
+/// Time range of the `/stats` usage graph.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UsageRange {
+    /// Last 24 hours, one bucket per UTC hour.
+    Day,
+    /// Last 7 UTC days, one bucket per day.
+    #[default]
+    Week,
+    /// Last 30 UTC days, one bucket per day.
+    Month,
+}
+
+impl UsageRange {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Day => "Day",
+            Self::Week => "Week",
+            Self::Month => "Month",
+        }
+    }
+
+    /// Short description for chart titles (`"last 24 hours"`).
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Day => "last 24 hours",
+            Self::Week => "last 7 days",
+            Self::Month => "last 30 days",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Day => Self::Week,
+            Self::Week => Self::Month,
+            Self::Month => Self::Day,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Day => Self::Month,
+            Self::Week => Self::Day,
+            Self::Month => Self::Week,
+        }
+    }
+}
+
+/// One bar of a [`UsageSeries`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageSeriesPoint {
+    /// Axis label: `"HH"` (UTC hour) for [`UsageRange::Day`], `"MM-DD"` (UTC date) otherwise.
+    pub label: String,
+    pub bucket: UsageBucket,
+}
+
+/// Bucketed token usage over a [`UsageRange`], oldest first, ending at the current hour/day.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageSeries {
+    pub range: UsageRange,
+    pub points: Vec<UsageSeriesPoint>,
+    /// Unix timestamp where the range starts (start of its first bucket).
+    pub range_start: u64,
+    /// `true` when the recorded history begins after `range_start` (older usage isn't bucketed).
+    pub history_truncated: bool,
+}
+
+impl UsageSeries {
+    pub fn total_tokens(&self) -> u64 {
+        self.points.iter().map(|p| p.bucket.total_tokens()).sum()
+    }
+
+    pub fn max_tokens(&self) -> u64 {
+        self.points
+            .iter()
+            .map(|p| p.bucket.total_tokens())
+            .max()
+            .unwrap_or(0)
+    }
+}
+
 /// Aggregated overview across all recorded models plus sorted per-model breakdowns.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct UsageStatsSummary {
@@ -400,13 +683,29 @@ pub struct UsageStatsSummary {
     pub total_cache_write_tokens: u64,
     pub total_tokens: u64,
     pub total_llm_ms: u64,
+    /// API + local + harness-estimated cost.
     pub total_cost_usd: f64,
+    /// Actual pay-per-token API spend through Entropy's engine (excludes harness estimates).
     pub api_cost_usd: f64,
     pub local_cost_usd: f64,
+    /// Cost of external harness turns: reported by the harness (Claude Code) or priced from the
+    /// table (Codex). Usually theoretical: subscription plans aren't billed per token.
+    pub harness_estimated_cost_usd: f64,
     pub has_any_priced_model: bool,
     pub unpriced_local_models: usize,
+    /// Unpriced API rows (harness rows are counted in [`Self::harness`] instead).
     pub unpriced_api_models: usize,
+    /// Totals per source.
+    pub api: SourceTotals,
+    pub harness: SourceTotals,
+    pub local: SourceTotals,
     pub models: Vec<ModelStatsView>,
+    /// Per-UTC-day buckets copied from the ledger (see [`UsageLedger::daily`]).
+    pub daily: BTreeMap<String, UsageBucket>,
+    /// Per-hour buckets copied from the ledger (see [`UsageLedger::hourly`]).
+    pub hourly: BTreeMap<u64, UsageBucket>,
+    /// Earliest bucketed timestamp (0 = no history yet).
+    pub history_since: u64,
 }
 
 impl UsageStatsSummary {
@@ -471,18 +770,26 @@ impl UsageStatsSummary {
                 }
                 Some(rec.reported_cost_usd + rest_cost.unwrap_or(0.0))
             };
+            let source = rec.source();
             if let Some(usd) = estimated_cost_usd {
                 summary.has_any_priced_model = true;
                 summary.total_cost_usd += usd;
-                if rec.is_local {
-                    summary.local_cost_usd += usd;
-                } else {
-                    summary.api_cost_usd += usd;
+                match source {
+                    UsageSource::Api => summary.api_cost_usd += usd,
+                    UsageSource::Harness => summary.harness_estimated_cost_usd += usd,
+                    UsageSource::Local => summary.local_cost_usd += usd,
                 }
-            } else if rec.is_local {
-                summary.unpriced_local_models += 1;
             } else {
-                summary.unpriced_api_models += 1;
+                match source {
+                    UsageSource::Api => summary.unpriced_api_models += 1,
+                    UsageSource::Harness => {}
+                    UsageSource::Local => summary.unpriced_local_models += 1,
+                }
+            }
+            match source {
+                UsageSource::Api => summary.api.add(&rec, estimated_cost_usd),
+                UsageSource::Harness => summary.harness.add(&rec, estimated_cost_usd),
+                UsageSource::Local => summary.local.add(&rec, estimated_cost_usd),
             }
             let token_share = if summary.total_tokens > 0 {
                 rec.total_tokens() as f64 / denom
@@ -497,8 +804,60 @@ impl UsageStatsSummary {
                 token_share,
             });
         }
+        summary.daily = ledger.daily.clone();
+        summary.hourly = ledger.hourly.clone();
+        summary.history_since = ledger.history_since;
 
         summary
+    }
+
+    /// Totals for one source.
+    pub fn source_totals(&self, source: UsageSource) -> &SourceTotals {
+        match source {
+            UsageSource::Api => &self.api,
+            UsageSource::Harness => &self.harness,
+            UsageSource::Local => &self.local,
+        }
+    }
+
+    /// Buckets usage over `range` ending at `now_unix` (UTC hours for a day, UTC days otherwise).
+    pub fn usage_series(&self, range: UsageRange, now_unix: u64) -> UsageSeries {
+        let points: Vec<UsageSeriesPoint>;
+        let range_start;
+        match range {
+            UsageRange::Day => {
+                let now_hour = now_unix / 3_600;
+                let first = now_hour.saturating_sub(23);
+                range_start = first * 3_600;
+                points = (first..=now_hour)
+                    .map(|h| UsageSeriesPoint {
+                        label: format_unix_utc(h * 3_600)[11..13].to_string(),
+                        bucket: self.hourly.get(&h).copied().unwrap_or_default(),
+                    })
+                    .collect();
+            }
+            UsageRange::Week | UsageRange::Month => {
+                let days = if range == UsageRange::Week { 7 } else { 30 };
+                let today = now_unix / 86_400;
+                let first = today.saturating_sub(days - 1);
+                range_start = first * 86_400;
+                points = (first..=today)
+                    .map(|d| {
+                        let key = utc_date_key(d * 86_400);
+                        UsageSeriesPoint {
+                            label: key[5..].to_string(),
+                            bucket: self.daily.get(&key).copied().unwrap_or_default(),
+                        }
+                    })
+                    .collect();
+            }
+        }
+        UsageSeries {
+            range,
+            points,
+            range_start,
+            history_truncated: self.history_since == 0 || self.history_since > range_start,
+        }
     }
 
     pub fn overall_cache_hit_ratio(&self) -> Option<f64> {
@@ -792,10 +1151,29 @@ pub fn format_stats_json(summary: &UsageStatsSummary) -> anyhow::Result<String> 
             "estimated_cost_usd": summary.has_any_priced_model.then_some(summary.total_cost_usd),
             "api_cost_usd": summary.api_cost_usd,
             "local_cost_usd": summary.local_cost_usd,
+            "harness_estimated_cost_usd": summary.harness_estimated_cost_usd,
+            "by_source": {
+                "api": source_totals_json(&summary.api),
+                "harness": source_totals_json(&summary.harness),
+                "local": source_totals_json(&summary.local),
+            },
         },
         "models": models,
+        "daily_utc": summary.daily,
     });
     Ok(serde_json::to_string_pretty(&payload)?)
+}
+
+fn source_totals_json(t: &SourceTotals) -> serde_json::Value {
+    json!({
+        "models": t.models,
+        "turns": t.turns,
+        "prompt_tokens": t.prompt_tokens,
+        "completion_tokens": t.completion_tokens,
+        "cached_tokens": t.cached_tokens,
+        "total_tokens": t.total_tokens,
+        "cost_usd": t.cost_usd,
+    })
 }
 
 /// Writes exported stats to `dest` (creating parent directories if needed).
@@ -1219,6 +1597,26 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Parses a `YYYY-MM-DD` UTC date key back to the Unix timestamp of its midnight.
+fn parse_utc_date_key(key: &str) -> Option<u64> {
+    let mut parts = key.splitn(3, '-');
+    let y: i64 = parts.next()?.parse().ok()?;
+    let m: i64 = parts.next()?.parse().ok()?;
+    let d: i64 = parts.next()?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    // Inverse of the civil-from-days conversion in `format_unix_utc`.
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days).ok().map(|d| d * 86_400)
+}
+
 /// Formats a Unix timestamp (seconds since 1970-01-01 UTC) as ISO-8601 `YYYY-MM-DDTHH:MM:SSZ`.
 pub fn format_unix_utc(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
@@ -1519,9 +1917,15 @@ mod tests {
         assert!((harness_row.estimated_cost_usd.unwrap() - 1.0).abs() < 1e-12);
         let api_row = summary.models.iter().find(|m| m.record.harness.is_empty()).unwrap();
         assert_eq!(api_row.pricing_source, PricingSource::BuiltInApi);
-        let expected_total = 1.0 + api_row.estimated_cost_usd.unwrap();
+        let api_cost = api_row.estimated_cost_usd.unwrap();
+        let expected_total = 1.0 + api_cost;
         assert!((summary.total_cost_usd - expected_total).abs() < 1e-9);
-        assert!((summary.api_cost_usd - expected_total).abs() < 1e-9);
+        // Harness cost is an estimate kept apart from actual API spend.
+        assert!((summary.api_cost_usd - api_cost).abs() < 1e-9);
+        assert!((summary.harness_estimated_cost_usd - 1.0).abs() < 1e-12);
+        assert_eq!((summary.api.models, summary.harness.models, summary.local.models), (1, 1, 0));
+        assert_eq!(summary.harness.total_tokens, 170_000);
+        assert_eq!(summary.harness.turns, 2);
 
         // Exports name the harness and the reported cost.
         let csv = format_stats_csv(&summary);
@@ -1538,6 +1942,141 @@ mod tests {
             .unwrap();
         assert_eq!(row["pricing_source"], "reported");
         assert_eq!(row["reported_cost_usd"], 1.0);
+        // Totals keep their old fields and add the API / harness split.
+        assert_eq!(json["totals"]["harness_estimated_cost_usd"], 1.0);
+        assert!((json["totals"]["api_cost_usd"].as_f64().unwrap() - api_cost).abs() < 1e-9);
+        assert!(
+            (json["totals"]["estimated_cost_usd"].as_f64().unwrap() - expected_total).abs() < 1e-9
+        );
+        assert_eq!(json["totals"]["by_source"]["harness"]["total_tokens"], 170_000);
+    }
+
+    const DAY: u64 = 86_400;
+    // 2026-12-30T12:00:00Z
+    const NOON: u64 = 1_798_632_000;
+
+    fn api_delta(prompt: u64) -> UsageDelta {
+        UsageDelta {
+            chat_id: "c".into(),
+            model: "claude-sonnet-4-5".into(),
+            endpoint_url: "https://api.anthropic.com/v1/messages".into(),
+            turns: 1,
+            steps: 1,
+            prompt_tokens: prompt,
+            completion_tokens: 10,
+            cached_tokens: 5,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn utc_date_keys_round_trip() {
+        assert_eq!(utc_date_key(NOON), "2026-12-30");
+        for secs in [0, DAY - 1, NOON, 951_782_400 /* 2000-02-29 */, 4_107_542_400] {
+            let key = utc_date_key(secs);
+            assert_eq!(parse_utc_date_key(&key), Some(secs / DAY * DAY), "{key}");
+        }
+        assert_eq!(parse_utc_date_key("2026-13-01"), None);
+        assert_eq!(parse_utc_date_key("junk"), None);
+    }
+
+    #[test]
+    fn ledger_buckets_usage_by_utc_day_hour_and_source() {
+        let mut ledger = UsageLedger::default();
+        ledger.record(&api_delta(100), NOON);
+        ledger.record(&api_delta(200), NOON + 60);
+        ledger.record_harness(&harness_delta("Claude Code", 1_000, Some(0.1)), NOON + 3_600);
+        let mut local = api_delta(50);
+        local.model = "qwen".into();
+        local.endpoint_url = "http://127.0.0.1:8080/v1".into();
+        ledger.record(&local, NOON - DAY);
+
+        let today = &ledger.daily["2026-12-30"];
+        assert_eq!(today.turns, 3);
+        assert_eq!(today.prompt_tokens, 1_300);
+        assert_eq!(today.completion_tokens, 10_020);
+        assert_eq!(today.cached_tokens, 10);
+        assert_eq!(today.api_tokens, 320);
+        assert_eq!(today.harness_tokens, 11_000);
+        assert_eq!(today.local_tokens, 0);
+        assert_eq!(ledger.daily["2026-12-29"].local_tokens, 60);
+        assert_eq!(ledger.hourly[&(NOON / 3_600)].api_tokens, 320);
+        assert_eq!(ledger.hourly[&(NOON / 3_600 + 1)].harness_tokens, 11_000);
+        assert_eq!(ledger.history_since, NOON - DAY);
+
+        let summary = UsageStatsSummary::build(&ledger, &BTreeMap::new());
+        let week = summary.usage_series(UsageRange::Week, NOON + 7_200);
+        assert_eq!(week.points.len(), 7);
+        assert_eq!(week.points[6].label, "12-30");
+        assert_eq!(week.points[5].label, "12-29");
+        assert_eq!(week.total_tokens(), 320 + 11_000 + 60);
+        assert_eq!(week.max_tokens(), 11_320);
+        assert!(week.history_truncated, "history began yesterday");
+
+        let day = summary.usage_series(UsageRange::Day, NOON + 7_200);
+        assert_eq!(day.points.len(), 24);
+        assert_eq!(day.points[23].label, "14");
+        assert_eq!(day.points[21].bucket.api_tokens, 320);
+        assert_eq!(day.points[22].bucket.harness_tokens, 11_000);
+        assert_eq!(day.total_tokens(), 11_320, "yesterday's local turn is >24h old");
+
+        let month = summary.usage_series(UsageRange::Month, NOON);
+        assert_eq!(month.points.len(), 30);
+        assert_eq!(month.points[0].label, "12-01");
+    }
+
+    #[test]
+    fn ledger_history_is_pruned_and_backfill_keeps_recent_buckets() {
+        let mut ledger = UsageLedger::default();
+        ledger.record(&api_delta(1), NOON);
+        // 50 hours later: the first hour falls out of the 48-hour window.
+        ledger.record(&api_delta(1), NOON + 50 * 3_600);
+        assert_eq!(ledger.hourly.len(), 1);
+        assert_eq!(ledger.daily.len(), 2);
+        // Very old usage (e.g. backfilled chats) is pruned against the newest bucket, never the
+        // other way around.
+        ledger.record(&api_delta(1), NOON - 500 * DAY);
+        assert_eq!(ledger.daily.len(), 2);
+        assert_eq!(ledger.hourly.len(), 1);
+        assert!(ledger.history_since >= NOON - 400 * DAY, "pruned days aren't history");
+        ledger.record(&api_delta(1), NOON - 300 * DAY);
+        assert_eq!(ledger.daily.len(), 3);
+        // A year later the old days roll off.
+        ledger.record(&api_delta(1), NOON + 400 * DAY);
+        assert_eq!(ledger.daily.keys().next().unwrap(), &utc_date_key(NOON + 2 * DAY));
+        assert!(ledger.daily.len() <= DAILY_HISTORY_DAYS as usize);
+
+        // Merging (one-time backfill into an existing ledger) sums buckets.
+        let mut a = UsageLedger::default();
+        a.record(&api_delta(100), NOON);
+        let mut b = UsageLedger::default();
+        b.record(&api_delta(50), NOON + 10);
+        b.record(&api_delta(50), NOON - DAY);
+        a.merge_from(&b);
+        assert_eq!(a.daily["2026-12-30"].prompt_tokens, 150);
+        assert_eq!(a.daily["2026-12-29"].prompt_tokens, 50);
+        assert_eq!(a.hourly[&(NOON / 3_600)].prompt_tokens, 150);
+        assert_eq!(a.history_since, NOON - DAY);
+    }
+
+    #[test]
+    fn ledgers_without_time_buckets_load_and_start_accumulating() {
+        let old = r#"{"version":1,"backfilled":true,"models":{"gpt-5":{"model":"gpt-5",
+            "provider":"openai","turns":3,"prompt_tokens":10,"completion_tokens":5}}}"#;
+        let mut ledger: UsageLedger = serde_json::from_str(old).unwrap();
+        assert!(ledger.daily.is_empty() && ledger.hourly.is_empty());
+        assert_eq!(ledger.history_since, 0);
+        let summary = UsageStatsSummary::build(&ledger, &BTreeMap::new());
+        let week = summary.usage_series(UsageRange::Week, NOON);
+        assert_eq!(week.total_tokens(), 0);
+        assert!(week.history_truncated);
+
+        ledger.record(&api_delta(10), NOON);
+        let json = serde_json::to_string(&ledger).unwrap();
+        let back: UsageLedger = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, ledger);
+        assert_eq!(back.models["gpt-5"].turns, 3, "cumulative totals are untouched");
+        assert_eq!(back.daily["2026-12-30"].prompt_tokens, 10);
     }
 
     #[test]
@@ -1611,6 +2150,9 @@ mod tests {
         let claude = &ledger.models[&format!("{LEGACY_UNKNOWN_MODEL} [Claude Code]")];
         assert!((claude.reported_cost_usd - 0.2).abs() < 1e-12);
         assert_eq!(ledger.models.len(), 2);
+        // Historical chats are bucketed by their `updated` day.
+        assert_eq!(ledger.daily["1970-01-01"].harness_tokens, 2_200);
+        assert_eq!(ledger.history_since, 100);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

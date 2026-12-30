@@ -242,8 +242,9 @@ pub use update::{
     verify_executable_magic,
 };
 pub use usage_stats::{
-    HarnessUsageDelta, ModelStatsView, ModelUsageRecord, PricingSource, StatsExportFormat,
-    UsageDelta, UsageLedger, UsageStatsSummary, UsageStore, format_stats_csv, format_stats_json,
+    HarnessUsageDelta, ModelStatsView, ModelUsageRecord, PricingSource, SourceTotals,
+    StatsExportFormat, UsageBucket, UsageDelta, UsageLedger, UsageRange, UsageSeries,
+    UsageSeriesPoint, UsageSource, UsageStatsSummary, UsageStore, utc_date_key, format_stats_csv, format_stats_json,
     format_unix_utc, harness_label, lookup_custom_pricing, parse_custom_pricing_input, resolve_model_pricing, write_stats_export,
 };
 
