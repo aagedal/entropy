@@ -123,6 +123,11 @@
     },
     "show_thinking": { "type": "boolean" },
     "expand_tools": { "type": "boolean" },
+    "transcript_verbosity": {
+      "type": "string",
+      "enum": ["grouped", "normal", "verbose"],
+      "description": "TUI tool-activity verbosity: grouped (default; consecutive tool calls collapse into one expandable activity row), normal (compact per-call cards), or verbose (fully expanded cards, same as expand_tools = true)."
+    },
     "theme": { "type": "string" },
     "max_conversation_width": {
       "type": "integer",

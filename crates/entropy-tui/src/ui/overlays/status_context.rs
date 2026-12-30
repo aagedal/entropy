@@ -322,7 +322,7 @@ pub(super) fn draw_status_overlay(
                 format!(
                     "thinking={} · tools={}",
                     if state.show_thinking { "shown" } else { "collapsed" },
-                    if state.expand_tools { "full" } else { "compact" },
+                    state.transcript_verbosity().as_str(),
                 ),
                 c_surface_fg(),
                 "Ctrl+T (/thinking) · Ctrl+E (/tools)",

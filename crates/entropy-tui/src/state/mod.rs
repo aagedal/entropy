@@ -1,5 +1,6 @@
 //! TUI application state, multi-line composer, overlays, and slash-command controller.
 
+pub(crate) mod activity;
 mod app_overlays;
 mod caches;
 mod commands;
@@ -47,7 +48,7 @@ pub use types::{
     ProviderTarget, QueuedPrompt, RewindTurn, ScreenSelection, SelectionMode, SelectionPoint,
     SlashSuggestion, StatsCostPrompt, SubagentStep, ThreadConfirmAction, ToastKind, ToolSaveTarget,
     ToolVisibility, TrackedBashCommand, TranscriptCopyMode, TranscriptRowAction, TranscriptSearch,
-    TranscriptSelection, TuiEvent, TuiEventSink, TuiSubagentObserver, UpdateProgressState,
+    TranscriptSelection, TranscriptVerbosity, TuiEvent, TuiEventSink, TuiSubagentObserver, UpdateProgressState,
     VimVisualKind, WorkspaceCapabilities, WorktreeSessionEntry,
     compute_approval_diff_preview_with_rules, compute_approval_full_preview_with_rules,
 };
@@ -284,6 +285,11 @@ pub struct AppState {
     pub overlay: Option<Overlay>,
     pub show_thinking: bool,
     pub expand_tools: bool,
+    /// Collapse consecutive tool calls within a turn into one expandable activity row
+    /// (`transcript_verbosity = "grouped"`). Only effective while `expand_tools` is off.
+    pub group_tool_activity: bool,
+    /// Start message indices of grouped tool-activity rows the user expanded in place.
+    pub expanded_activity_groups: HashSet<usize>,
     pub tool_visibility: ToolVisibility,
     /// User-message indices of completed multi-step turns whose intermediate work is folded.
     pub folded_turns: HashSet<usize>,
@@ -419,7 +425,12 @@ impl AppState {
         let project_id = initial_chat.project.clone();
         let usage_size = connection.context_window;
         let show_thinking = config.show_thinking.unwrap_or(false);
-        let expand_tools = config.expand_tools.unwrap_or(false);
+        let verbosity = TranscriptVerbosity::from_config(
+            config.transcript_verbosity.as_deref(),
+            config.expand_tools,
+        );
+        let expand_tools = verbosity == TranscriptVerbosity::Verbose;
+        let group_tool_activity = verbosity == TranscriptVerbosity::Grouped;
         let post_edit_check = config
             .post_edit_check
             .clone()
@@ -576,6 +587,8 @@ impl AppState {
             pending_minimal_save: None,
             show_thinking,
             expand_tools,
+            group_tool_activity,
+            expanded_activity_groups: HashSet::new(),
             tool_visibility: ToolVisibility::ShowAll,
             folded_turns: HashSet::new(),
             expanded_tool_calls: HashSet::new(),
@@ -2026,6 +2039,60 @@ impl AppState {
         }
     }
 
+    /// Effective transcript verbosity derived from `expand_tools` + `group_tool_activity`.
+    pub fn transcript_verbosity(&self) -> TranscriptVerbosity {
+        if self.expand_tools {
+            TranscriptVerbosity::Verbose
+        } else if self.group_tool_activity {
+            TranscriptVerbosity::Grouped
+        } else {
+            TranscriptVerbosity::Normal
+        }
+    }
+
+    /// Applies a transcript verbosity level (`/tools grouped|normal|verbose`).
+    pub fn set_transcript_verbosity(&mut self, verbosity: TranscriptVerbosity) {
+        self.expand_tools = verbosity == TranscriptVerbosity::Verbose;
+        self.group_tool_activity = verbosity == TranscriptVerbosity::Grouped;
+        if verbosity == TranscriptVerbosity::Grouped {
+            // Grouping only applies to the unfiltered view; leave errors/none/zen filters behind.
+            self.tool_visibility = ToolVisibility::ShowAll;
+        }
+        self.expanded_activity_groups.clear();
+        self.fold_state_gen = self.fold_state_gen.wrapping_add(1);
+        self.transcript_selection = None;
+    }
+
+    /// Whether the transcript currently collapses tool runs into activity rows. Grouping steps
+    /// aside whenever the user asked to see more (`Ctrl+E` / verbose), filtered tool cards, raw
+    /// mode, inline scrollback mode, or an active `Ctrl+F` search (so matches inside tool output
+    /// stay findable and visible).
+    pub fn activity_grouping_active(&self) -> bool {
+        self.group_tool_activity
+            && !self.expand_tools
+            && !self.raw_mode
+            && !self.inline_mode
+            && self.tool_visibility == ToolVisibility::ShowAll
+            && self
+                .transcript_search
+                .as_ref()
+                .is_none_or(|s| s.query.trim().is_empty())
+    }
+
+    /// Toggles in-place expansion of the grouped tool-activity row starting at `group_start`.
+    /// Returns `true` if the group is now expanded.
+    pub fn toggle_activity_group(&mut self, group_start: usize) -> bool {
+        let now_expanded = if self.expanded_activity_groups.remove(&group_start) {
+            false
+        } else {
+            self.expanded_activity_groups.insert(group_start);
+            true
+        };
+        self.fold_state_gen = self.fold_state_gen.wrapping_add(1);
+        self.transcript_selection = None;
+        now_expanded
+    }
+
     /// Toggles individual expansion for a specific tool call ID (e.g. one read inside a stacked
     /// read-only tool group). Returns `true` if now individually expanded.
     pub fn toggle_tool_call_expanded(&mut self, call_id: &str) -> bool {
@@ -2190,6 +2257,7 @@ impl AppState {
         self.bash_command_seq = 0;
         self.folded_turns.clear();
         self.expanded_tool_calls.clear();
+        self.expanded_activity_groups.clear();
         self.fold_state_gen = self.fold_state_gen.wrapping_add(1);
         self.transcript_hit_rows.borrow_mut().clear();
         if clear_checkpoints {

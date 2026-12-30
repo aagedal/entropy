@@ -6069,3 +6069,42 @@ fn plan_explicit_args_vim_normal_global_keys_empty_ask_user_custom_and_stats_alt
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+#[test]
+fn transcript_verbosity_resolves_config_and_toggles_grouping() {
+    use super::TranscriptVerbosity as V;
+    assert_eq!(V::from_config(None, None), V::Grouped);
+    assert_eq!(V::from_config(None, Some(false)), V::Grouped);
+    assert_eq!(
+        V::from_config(None, Some(true)),
+        V::Verbose,
+        "legacy expand_tools"
+    );
+    assert_eq!(V::from_config(Some("normal"), Some(true)), V::Normal);
+    assert_eq!(V::from_config(Some("bogus"), None), V::Grouped);
+
+    let mut state = test_state();
+    assert_eq!(state.transcript_verbosity(), V::Grouped);
+    assert!(state.activity_grouping_active());
+    // `Ctrl+E` expands everything; grouping comes back when toggled off again.
+    state.expand_tools = true;
+    assert_eq!(state.transcript_verbosity(), V::Verbose);
+    assert!(!state.activity_grouping_active());
+    state.expand_tools = false;
+    // Explicit tool filters and raw mode bypass grouping.
+    state.tool_visibility = ToolVisibility::HideSuccessful;
+    assert!(!state.activity_grouping_active());
+    let _ = state.handle_slash_command("/tools grouped");
+    assert_eq!(state.tool_visibility, ToolVisibility::ShowAll);
+    assert!(state.activity_grouping_active());
+    state.raw_mode = true;
+    assert!(!state.activity_grouping_active());
+    state.raw_mode = false;
+
+    assert!(state.toggle_activity_group(3));
+    let _ = state.handle_slash_command("/tools normal");
+    assert_eq!(state.transcript_verbosity(), V::Normal);
+    assert!(state.expanded_activity_groups.is_empty());
+    let _ = state.handle_slash_command("/tools verbose");
+    assert!(state.expand_tools && !state.group_tool_activity);
+}

@@ -161,6 +161,11 @@ pub struct EntropyConfig {
     pub show_thinking: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expand_tools: Option<bool>,
+    /// TUI transcript tool-activity verbosity: `"grouped"` (default; consecutive tool calls collapse
+    /// into one expandable activity row per run), `"normal"` (compact per-call cards), or
+    /// `"verbose"` (fully expanded cards, same as `expand_tools = true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_verbosity: Option<String>,
     /// Persisted TUI theme preset (`dark` | `tokyo` | `catppuccin` | `gruvbox` | `synthwave` | `nord` | `rose-pine` | `light` | `ansi` | `mono` | custom theme slug).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
@@ -322,6 +327,7 @@ impl std::fmt::Debug for EntropyConfig {
             sandbox_writable_paths,
             show_thinking,
             expand_tools,
+            transcript_verbosity,
             theme,
             max_conversation_width,
             welcome_animation_loop,
@@ -392,6 +398,7 @@ impl std::fmt::Debug for EntropyConfig {
             .field("sandbox_writable_paths", sandbox_writable_paths)
             .field("show_thinking", show_thinking)
             .field("expand_tools", expand_tools)
+            .field("transcript_verbosity", transcript_verbosity)
             .field("theme", theme)
             .field("max_conversation_width", max_conversation_width)
             .field("welcome_animation_loop", welcome_animation_loop)
@@ -483,6 +490,7 @@ const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "sandbox_writable_paths",
     "show_thinking",
     "expand_tools",
+    "transcript_verbosity",
     "theme",
     "max_conversation_width",
     "welcome_animation_loop",
@@ -722,6 +730,7 @@ impl EntropyConfig {
         // Always-safe UI preferences.
         safe.show_thinking = self.show_thinking;
         safe.expand_tools = self.expand_tools;
+        safe.transcript_verbosity = self.transcript_verbosity.clone();
         safe.theme = self.theme.clone();
         safe.max_conversation_width = self.max_conversation_width;
         safe.welcome_animation_loop = self.welcome_animation_loop;
@@ -1865,6 +1874,9 @@ impl EntropyConfig {
         }
         if other.expand_tools.is_some() {
             self.expand_tools = other.expand_tools;
+        }
+        if let Some(verbosity) = non_empty(other.transcript_verbosity) {
+            self.transcript_verbosity = Some(verbosity);
         }
         if let Some(theme) = non_empty(other.theme) {
             self.theme = Some(theme);

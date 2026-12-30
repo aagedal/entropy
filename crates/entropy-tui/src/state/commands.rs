@@ -193,6 +193,7 @@ impl AppState {
         apply_reasoning_to_config(&self.connection, &mut to_save);
         to_save.show_thinking = Some(self.show_thinking);
         to_save.expand_tools = Some(self.expand_tools);
+        to_save.transcript_verbosity = Some(self.transcript_verbosity().as_str().to_string());
         if self.config.theme.is_some() {
             to_save.theme = self.config.theme.clone();
         }
@@ -305,8 +306,13 @@ impl AppState {
         if let Some(show) = merged.show_thinking {
             self.show_thinking = show;
         }
-        if let Some(expand) = merged.expand_tools {
-            self.expand_tools = expand;
+        if merged.transcript_verbosity.is_some() || merged.expand_tools.is_some() {
+            let verbosity = super::TranscriptVerbosity::from_config(
+                merged.transcript_verbosity.as_deref(),
+                merged.expand_tools,
+            );
+            self.expand_tools = verbosity == super::TranscriptVerbosity::Verbose;
+            self.group_tool_activity = verbosity == super::TranscriptVerbosity::Grouped;
         }
         if !cfg!(test) {
             crate::ui::reload_custom_themes();
@@ -3455,6 +3461,24 @@ impl AppState {
                     self.set_toast(format!("Tool visibility: {}", vis.label()));
                     return CommandAction::None;
                 }
+                if let Some(verbosity) = match arg.to_ascii_lowercase().as_str() {
+                    "grouped" | "group" => Some(super::TranscriptVerbosity::Grouped),
+                    "normal" | "cards" => Some(super::TranscriptVerbosity::Normal),
+                    "verbose" => Some(super::TranscriptVerbosity::Verbose),
+                    _ => None,
+                } {
+                    self.set_transcript_verbosity(verbosity);
+                    self.set_toast(match verbosity {
+                        super::TranscriptVerbosity::Grouped => {
+                            "Tool activity: grouped (click a row or Ctrl+E to expand)"
+                        }
+                        super::TranscriptVerbosity::Normal => "Tool activity: one card per call",
+                        super::TranscriptVerbosity::Verbose => {
+                            "Tool activity: fully expanded cards"
+                        }
+                    });
+                    return CommandAction::None;
+                }
                 if arg.eq_ignore_ascii_case("compact") || arg.eq_ignore_ascii_case("expand") {
                     self.expand_tools = arg.eq_ignore_ascii_case("expand");
                     self.transcript_selection = None;
@@ -3501,7 +3525,7 @@ impl AppState {
                     };
                 }
                 self.push_notice(
-                    "Usage: `/tools` (open tools & presets overlay), `/tools <default|lean|minimal|read-only|chat-only|all-tools>`, or `/tools <all|errors|none|zen|compact|expand [id]>`.",
+                    "Usage: `/tools` (open tools & presets overlay), `/tools <default|lean|minimal|read-only|chat-only|all-tools>`, or `/tools <grouped|normal|verbose|all|errors|none|zen|compact|expand [id]>`.",
                     true,
                 );
                 CommandAction::None
