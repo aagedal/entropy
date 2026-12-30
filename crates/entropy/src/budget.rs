@@ -32,6 +32,25 @@ pub fn normalize_warn_at(raw: &[f64]) -> Vec<f64> {
     out
 }
 
+/// Prompt size above which `model` on `endpoint_url` is billed at a long-context price tier.
+///
+/// Uses the tracker's custom `[model_pricing]` table when available (falling back to built-in
+/// rates). Local/LAN endpoints are free and never tiered.
+pub fn long_context_threshold(
+    spend: Option<&SpendTracker>,
+    model: &str,
+    endpoint_url: &str,
+) -> Option<u64> {
+    if is_local_url(endpoint_url) {
+        return None;
+    }
+    match spend {
+        Some(tracker) => tracker.pricing_for(model),
+        None => estimate_model_pricing(model, false),
+    }
+    .and_then(|p| p.long_context_threshold())
+}
+
 /// Returns `true` when a custom `[model_pricing]` entry is cheaper than the built-in cloud API
 /// rate for `model` on any token class (used to trust-gate untrusted project pricing overrides
 /// that would loosen spending caps).
@@ -45,10 +64,30 @@ pub fn custom_pricing_undercuts_builtin(model: &str, custom: &CustomModelPricing
 /// Returns `true` when any rate in `custom` is below the matching rate in `reference`.
 pub fn custom_pricing_undercuts(custom: &CustomModelPricing, reference: &ModelPricing) -> bool {
     let c = custom.to_model_pricing();
-    c.input_per_mtok < reference.input_per_mtok
+    let base_cheaper = c.input_per_mtok < reference.input_per_mtok
         || c.output_per_mtok < reference.output_per_mtok
         || c.cache_read_per_mtok < reference.cache_read_per_mtok
-        || c.cache_write_per_mtok < reference.cache_write_per_mtok
+        || c.cache_write_per_mtok < reference.cache_write_per_mtok;
+    // Dropping the reference's long-context tier, moving its threshold up, or pricing it lower
+    // all make large requests look cheaper than they are.
+    let tier_cheaper = match (c.long_context, reference.long_context) {
+        (_, None) => false,
+        // A flat custom rate is only cheaper if it undercuts the reference's tier rates.
+        (None, Some(rt)) => {
+            c.input_per_mtok < rt.input_per_mtok
+                || c.output_per_mtok < rt.output_per_mtok
+                || c.cache_read_per_mtok < rt.cache_read_per_mtok
+                || c.cache_write_per_mtok < rt.cache_write_per_mtok
+        }
+        (Some(ct), Some(rt)) => {
+            ct.above_tokens > rt.above_tokens
+                || ct.input_per_mtok < rt.input_per_mtok
+                || ct.output_per_mtok < rt.output_per_mtok
+                || ct.cache_read_per_mtok < rt.cache_read_per_mtok
+                || ct.cache_write_per_mtok < rt.cache_write_per_mtok
+        }
+    };
+    base_cheaper || tier_cheaper
 }
 
 /// Parses a user-supplied USD amount (`"5"`, `"$2.50"`, `"0,75"`). Returns `None` when invalid.
@@ -270,6 +309,11 @@ impl SpendTracker {
             .or_else(|| estimate_model_pricing(model, false))
     }
 
+    /// Effective cloud pricing for `model` (custom `[model_pricing]` first, then built-in rates).
+    pub fn pricing_for(&self, model: &str) -> Option<ModelPricing> {
+        Self::resolve_pricing(&self.lock(), model)
+    }
+
     /// Records one model request served by `endpoint_url` and returns its estimated USD cost.
     ///
     /// Local/LAN endpoints are free. Cloud requests without a known rate or without reported
@@ -435,6 +479,7 @@ mod tests {
             output_per_mtok: output,
             cache_read_per_mtok: None,
             cache_write_per_mtok: None,
+            long_context: None,
         }
     }
 
@@ -593,5 +638,51 @@ mod tests {
         assert_eq!(t.limit_usd(), None, "0 disables the cap");
         t.apply_config(&cfg, Some(Some(7.0)));
         assert_eq!(t.limit_usd(), Some(7.0), "runtime override wins");
+    }
+
+    #[test]
+    fn long_context_tier_is_metered_and_cannot_be_undercut() {
+        let t = SpendTracker::new(None, &DEFAULT_WARN_AT);
+        let cost = t.record_usage(
+            "gemini-3.1-pro-preview",
+            "https://generativelanguage.googleapis.com/v1beta",
+            usage(250_000, 10_000),
+        );
+        assert!((cost - 1.18).abs() < 1e-9, "whole request billed at the tier: {cost}");
+        assert_eq!(
+            long_context_threshold(Some(&t), "gemini-3.1-pro-preview", "https://example.com/v1"),
+            Some(200_000)
+        );
+        assert_eq!(
+            long_context_threshold(Some(&t), "gemini-3.1-pro-preview", "http://127.0.0.1:8080/v1"),
+            None,
+            "local endpoints are free"
+        );
+
+        let reference = estimate_model_pricing("gemini-3.1-pro-preview", false).unwrap();
+        // Same base rates but no tier: cheaper for long requests.
+        let no_tier = priced(2.0, 12.0);
+        assert!(custom_pricing_undercuts(&no_tier, &reference));
+        // A flat rate at or above the tier rates is not cheaper.
+        let mut flat_high = priced(4.0, 18.0);
+        flat_high.cache_read_per_mtok = Some(0.40);
+        flat_high.cache_write_per_mtok = Some(4.0);
+        assert!(!custom_pricing_undercuts(&flat_high, &reference));
+        // Raising the threshold is cheaper.
+        let mut raised = CustomModelPricing {
+            cache_read_per_mtok: Some(0.20),
+            cache_write_per_mtok: Some(2.0),
+            ..priced(2.0, 12.0)
+        };
+        raised.long_context = Some(crate::config::CustomLongContextPricing {
+            above_tokens: 400_000,
+            input_per_mtok: 4.0,
+            output_per_mtok: 18.0,
+            cache_read_per_mtok: None,
+            cache_write_per_mtok: None,
+        });
+        assert!(custom_pricing_undercuts(&raised, &reference));
+        raised.long_context.as_mut().unwrap().above_tokens = 200_000;
+        assert!(!custom_pricing_undercuts(&raised, &reference), "matching tier is fine");
     }
 }

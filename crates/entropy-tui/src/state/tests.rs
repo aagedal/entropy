@@ -4232,6 +4232,7 @@ fn stats_overlay_navigates_models_edits_local_cost_and_exports_csv_json() {
             completion_tokens: 60_000,
             cached_tokens: 100_000,
             cache_write_tokens: 0,
+            long_context: Default::default(),
             llm_ms: 8_000,
         })
         .unwrap();
@@ -4247,6 +4248,7 @@ fn stats_overlay_navigates_models_edits_local_cost_and_exports_csv_json() {
             completion_tokens: 20_000,
             cached_tokens: 120_000,
             cache_write_tokens: 20_000,
+            long_context: Default::default(),
             llm_ms: 5_000,
         })
         .unwrap();

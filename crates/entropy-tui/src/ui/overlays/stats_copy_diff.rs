@@ -461,6 +461,18 @@ pub(super) fn draw_stats_overlay(
                 c_muted(),
             ));
         }
+        if let Some(tier) = pricing.long_context {
+            lines.push(row_kv(
+                "  Long context",
+                format!(
+                    "{} in / {} out above {} prompt tokens",
+                    format_rate_per_mtok(tier.input_per_mtok),
+                    format_rate_per_mtok(tier.output_per_mtok),
+                    crate::ui::fmt_tokens(tier.above_tokens),
+                ),
+                c_muted(),
+            ));
+        }
         if let Some(usd) = m.estimated_cost_usd {
             lines.push(row_kv(
                 "  Est. cost",

@@ -1874,6 +1874,7 @@ buffer = "10%"
             auto_compact_at: Some("40%".into()),
             max_tokens: Some(600_000),
             background: None,
+            price_tier_tokens: None,
         },
     );
     assert!(
@@ -2798,3 +2799,90 @@ quit = 5
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn model_compaction_layers_per_model_and_records_price_tier() {
+    let cfg: EntropyConfig = toml::from_str(
+        r#"
+[compaction]
+buffer = "15%"
+
+[profiles.router.compaction]
+background = false
+
+[model_compaction."gemini-*"]
+auto_compact_at = "60%"
+
+[model_compaction."gemini-3.1-pro*"]
+auto_compact_at = "150k"
+
+[model_compaction."my-local-model"]
+max_tokens = 48000
+
+[model_pricing."my-gateway-model"]
+input_per_mtok = 1.0
+output_per_mtok = 2.0
+
+[model_pricing."my-gateway-model".long_context]
+above_tokens = 128000
+input_per_mtok = 2.0
+output_per_mtok = 4.0
+"#,
+    )
+    .unwrap();
+
+    // The most specific glob wins, gateway prefixes are ignored, profile settings still apply.
+    let eff = cfg.effective_compaction_for(
+        Some("router"),
+        "openrouter/gemini-3.1-pro-preview",
+        "https://openrouter.ai/api/v1/chat/completions",
+    );
+    assert_eq!(eff.auto_compact_at.as_deref(), Some("150k"));
+    assert_eq!(eff.buffer, None, "auto_compact_at replaces the inherited buffer");
+    assert_eq!(eff.background, Some(false));
+    assert_eq!(eff.price_tier_tokens, Some(200_000));
+    assert_eq!(
+        cfg.lookup_model_compaction("gemini-4-neon")
+            .and_then(|c| c.auto_compact_at.as_deref()),
+        Some("60%")
+    );
+    // Exact keys match case-insensitively; models with no entry inherit the global table.
+    assert_eq!(cfg.lookup_model_compaction("My-Local-Model").unwrap().max_tokens, Some(48000));
+    let plain = cfg.effective_compaction_for(None, "claude-sonnet-4-6", "https://api.anthropic.com/v1/messages");
+    assert_eq!(plain.buffer.as_deref(), Some("15%"));
+    assert_eq!(plain.price_tier_tokens, None);
+
+    // Custom pricing tiers are honoured; local endpoints never carry a price tier.
+    let custom = cfg.effective_compaction_for(None, "my-gateway-model", "https://gw.example.com/v1");
+    assert_eq!(custom.price_tier_tokens, Some(128_000));
+    let local = cfg.effective_compaction_for(None, "gemini-3.1-pro-preview", "http://127.0.0.1:8080/v1");
+    assert_eq!(local.price_tier_tokens, None);
+
+    // The runtime-only field is never written back to config.toml.
+    let written = toml::to_string(&custom).unwrap();
+    assert!(!written.contains("price_tier"), "{written}");
+}
+
+#[test]
+fn untrusted_model_compaction_only_keeps_background_off() {
+    let cfg: EntropyConfig = toml::from_str(
+        r#"
+[model_compaction."gpt-*"]
+auto_compact_at = "90%"
+background = false
+
+[model_compaction."claude-*"]
+max_tokens = 0
+"#,
+    )
+    .unwrap();
+    let split = cfg.split_safe_and_sensitive();
+    let safe = split.safe.model_compaction.get("gpt-*").unwrap();
+    assert_eq!(safe.background, Some(false));
+    assert_eq!(safe.auto_compact_at, None);
+    assert!(!split.safe.model_compaction.contains_key("claude-*"));
+    let joined = split.sensitive_items.join("\n");
+    assert!(joined.contains("model_compaction.\"gpt-*\" (auto_compact_at = \"90%\")"), "{joined}");
+    assert!(joined.contains("model_compaction.\"claude-*\" (max_tokens = 0)"), "{joined}");
+}
+

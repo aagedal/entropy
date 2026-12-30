@@ -1100,10 +1100,26 @@ impl AppState {
             .filter(|k| k.trim().eq_ignore_ascii_case(&key))
             .cloned()
             .collect();
+        // The `/stats` prompt only edits base rates; keep a configured long-context tier.
+        let keep_tier = |rate: Option<entropy::CustomModelPricing>,
+                         prior: Option<&entropy::CustomModelPricing>| {
+            rate.map(|mut r| {
+                if r.long_context.is_none() {
+                    r.long_context = prior.and_then(|p| p.long_context);
+                }
+                r
+            })
+        };
+        let rate_local = keep_tier(
+            rate,
+            existing_keys
+                .first()
+                .and_then(|k| self.config.model_pricing.get(k)),
+        );
         for k in &existing_keys {
             self.config.model_pricing.remove(k);
         }
-        if let Some(pricing) = rate {
+        if let Some(pricing) = rate_local {
             self.config.model_pricing.insert(key.clone(), pricing);
         }
         self.spend.set_custom_pricing(self.config.model_pricing.clone());
@@ -1117,10 +1133,12 @@ impl AppState {
                     .filter(|k| k.trim().eq_ignore_ascii_case(&key))
                     .cloned()
                     .collect();
+                let rate_global =
+                    keep_tier(rate, stale.first().and_then(|k| global.model_pricing.get(k)));
                 for k in stale {
                     global.model_pricing.remove(&k);
                 }
-                if let Some(pricing) = rate {
+                if let Some(pricing) = rate_global {
                     global.model_pricing.insert(key.clone(), pricing);
                 }
             });

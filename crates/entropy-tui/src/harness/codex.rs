@@ -232,7 +232,7 @@ impl CodexClientProcess {
         spec: &ExternalHarnessSpec,
         workspace_root: &Path,
     ) -> anyhow::Result<Self> {
-        let extra: Vec<String> = if spec.args.is_empty() {
+        let extra: Vec<String> = if !super::codex_args_have_subcommand(&spec.args) {
             vec!["app-server".to_string(), "--stdio".to_string()]
         } else {
             Vec::new()

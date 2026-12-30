@@ -873,9 +873,38 @@ async fn run_turn_inner(
         completion_tokens: u64,
         cached_tokens: u64,
         cache_write_tokens: u64,
+        /// Part of the token totals from requests billed at the long-context price tier.
+        long_context: crate::models::UsageTokens,
+        /// Prompt size above which a request is billed at the long-context tier, if priced so.
+        long_context_above: Option<u64>,
+        /// Per-request cost estimates summed over the turn (`None` when unpriced).
+        estimated_cost_usd: Option<f64>,
         emitted: bool,
     }
     impl TurnMetricsGuard {
+        fn record_step_usage(&mut self, usage: crate::TokenUsage) {
+            self.prompt_tokens = self.prompt_tokens.saturating_add(usage.prompt_tokens);
+            self.completion_tokens = self.completion_tokens.saturating_add(usage.completion_tokens);
+            self.cached_tokens = self.cached_tokens.saturating_add(usage.cached_tokens);
+            self.cache_write_tokens = self.cache_write_tokens.saturating_add(usage.cache_write_tokens);
+            if self
+                .long_context_above
+                .is_some_and(|above| usage.prompt_tokens > above)
+            {
+                self.long_context = self.long_context.saturating_add(usage.into());
+            }
+            if let Some(cost) = crate::models::estimate_cost_usd(
+                &self.model,
+                &self.completions_url,
+                usage.prompt_tokens,
+                usage.completion_tokens,
+                usage.cached_tokens,
+                usage.cache_write_tokens,
+            ) {
+                self.estimated_cost_usd = Some(self.estimated_cost_usd.unwrap_or(0.0) + cost);
+            }
+        }
+
         fn emit_now(&mut self, log_complete: bool) {
             if self.emitted || self.steps == 0 {
                 self.emitted = true;
@@ -883,14 +912,7 @@ async fn run_turn_inner(
             }
             self.emitted = true;
             let elapsed_ms = self.started.elapsed().as_millis() as u64;
-            let estimated_cost_usd = crate::models::estimate_cost_usd(
-                &self.model,
-                &self.completions_url,
-                self.prompt_tokens,
-                self.completion_tokens,
-                self.cached_tokens,
-                self.cache_write_tokens,
-            );
+            let estimated_cost_usd = self.estimated_cost_usd;
             let metrics = TurnMetrics {
                 steps: self.steps,
                 tool_calls: self.tool_calls,
@@ -927,6 +949,7 @@ async fn run_turn_inner(
                 completion_tokens: self.completion_tokens,
                 cached_tokens: self.cached_tokens,
                 cache_write_tokens: self.cache_write_tokens,
+                long_context: self.long_context,
                 llm_ms: self.llm_ms,
             };
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -953,14 +976,7 @@ async fn run_turn_inner(
             if !enabled {
                 return;
             }
-            let cost = crate::models::estimate_cost_usd(
-                &self.model,
-                &self.completions_url,
-                self.prompt_tokens,
-                self.completion_tokens,
-                self.cached_tokens,
-                self.cache_write_tokens,
-            );
+            let cost = self.estimated_cost_usd;
             if let Some(meter) = format_resource_meter(
                 used_tokens,
                 context_window,
@@ -993,6 +1009,13 @@ async fn run_turn_inner(
         completion_tokens: 0,
         cached_tokens: 0,
         cache_write_tokens: 0,
+        long_context: crate::models::UsageTokens::default(),
+        long_context_above: crate::budget::long_context_threshold(
+            cfg.spend.as_deref(),
+            &cfg.endpoint.model,
+            &cfg.endpoint.completions_url,
+        ),
+        estimated_cost_usd: None,
         emitted: false,
     };
 
@@ -1882,10 +1905,7 @@ async fn run_turn_inner(
             let carried_completion = usage.completion_tokens.saturating_sub(stripped_reasoning_est);
             recovery.last_reported_prompt_tokens =
                 Some(usage.prompt_tokens.saturating_add(carried_completion));
-            metrics_guard.prompt_tokens = metrics_guard.prompt_tokens.saturating_add(usage.prompt_tokens);
-            metrics_guard.completion_tokens = metrics_guard.completion_tokens.saturating_add(usage.completion_tokens);
-            metrics_guard.cached_tokens = metrics_guard.cached_tokens.saturating_add(usage.cached_tokens);
-            metrics_guard.cache_write_tokens = metrics_guard.cache_write_tokens.saturating_add(usage.cache_write_tokens);
+            metrics_guard.record_step_usage(usage);
             sink.emit(HarnessEvent::Usage {
                 chat: chat.id.clone(),
                 used: usage.total_tokens,

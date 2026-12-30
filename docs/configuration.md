@@ -201,7 +201,28 @@ warn_at = [0.5, 0.8]     # one-time warnings at 50% and 80% (default)
 - **Warnings**: each `warn_at` threshold is announced once as a transcript notice, and the footer cost turns into `$spent/$cap` (amber after the first threshold, red at the cap).
 - **At the cap**: the running turn finishes its in-flight request and tool batch, then stops before the next model request, using the same clean path as a user stop. `/goal`, `/persistent`, and queued follow-ups halt too, and sub-agents stop before their next request. New prompts are refused (and put back in the composer) until you raise or disable the cap. External harness turns can't be interrupted mid-turn, so the cap is checked between their turns.
 - **Overrides**: `--max-cost <USD>` (env `ENTROPY_MAX_COST`; `0` disables) overrides the config for any mode, `max_cost_usd` on an `[[automations]]` entry sets a per-run cap for `--automation`, and `/budget <usd>|off|reset` changes the cap for the current TUI session only.
-- **Workspace trust**: a repository `.entropy/config.toml` may *lower* your cap (or add one when you have none) without trust. Disabling it (`session_usd = 0`), raising it above your global cap, or setting `[model_pricing]` rates below the built-in API price requires `/trust`.
+- **Workspace trust**: a repository `.entropy/config.toml` may *lower* your cap (or add one when you have none) without trust. Disabling it (`session_usd = 0`), raising it above your global cap, or setting `[model_pricing]` rates below the built-in API price requires `/trust`. Dropping a model's long-context tier, or moving its threshold up, counts as a lower rate.
+
+### Long-context pricing
+
+Some providers bill a whole request at a higher rate once its prompt passes a size threshold. Entropy prices each request on its own, so the cap, the footer cost and `/stats` count the higher rate only for requests that crossed the threshold, never for many small requests that add up. The built-in table includes tiers for OpenAI models (above 272k input tokens), Gemini 3.1 Pro (above 200k), Claude Haiku 5.5 (above 100k) and Grok 4.3, 4.5+ and 4.20 (above 200k). Auto-compaction stays just below a model's tier by default (see [Per-model compaction thresholds](#per-model-compaction-thresholds)).
+
+For other models, or to correct a rate, add a tier to the model's custom pricing:
+
+```toml
+[model_pricing."my-gateway-model"]
+input_per_mtok = 2.0
+output_per_mtok = 12.0
+cache_read_per_mtok = 0.20
+
+[model_pricing."my-gateway-model".long_context]
+above_tokens = 200000     # prompt size, cached tokens included
+input_per_mtok = 4.0
+output_per_mtok = 18.0
+# cache_read_per_mtok / cache_write_per_mtok default to the base cache rates scaled by input
+```
+
+A custom `[model_pricing]` entry replaces the built-in rate completely, so include `long_context` if the model has a tier. Editing a rate from `/stats` keeps a tier you configured. Usage recorded before this release has no per-request breakdown, so `/stats` prices it at base rates.
 
 ---
 
@@ -243,11 +264,12 @@ max_depth = 1            # 1..=2 (2 allows depth-1 sub-agents to fan out read-on
 plan_profile = "claude"
 build_profile = "local"
 
-# Optional context compaction tuning (also supported per profile via `[profiles.<name>.compaction]`)
+# Optional context compaction tuning (also per profile via `[profiles.<name>.compaction]`
+# and per model via `[model_compaction."<model>"]`; see below)
 [compaction]
 auto_compact_at = "75%"  # explicit trigger threshold (overrides buffer when set)
 buffer = "15%"           # headroom reserved before Stage 2 compaction
-max_tokens = 367000      # optional soft compaction token cap (0 disables 1M cloud soft cap)
+max_tokens = 367000      # explicit compaction ceiling; overrides built-in caps (0 = window default)
 background = true        # async pre-compaction between Stage 1 and Stage 2
 
 # Optional fast auxiliary model for AI Guardian approvals (`approvals_reviewer = "guardian"`),
@@ -267,7 +289,25 @@ enabled = false          # set true to enable by default
 provider = "duckduckgo"  # duckduckgo | searxng | firecrawl | kagi | brave | tavily | exa
 ```
 
-Additional top-level options: `edit_mode` (`"replace"` | `"hashline"`), `ask_user` (`true`/`false`, defaults to `true` in interactive TUI/RPC sessions), `reasoning_summary` (`"auto"` | `"concise"` | `"detailed"` | `"none"`, alias `"off"`), `verbosity` (`"auto"` | `"low"` | `"medium"` | `"high"`), `[toolset]` & `[model_tools."<model>"]` (custom tool presets and enable/disable lists), `minimal_context` (`true`/`false`, also supported per `[profiles.<name>]`), `resource_meter` (`true`/`false`, defaults to `true` — appends a compact `[ctx: ...]` footer to the final tool result of each step with zero KV-cache impact), `max_bash_timeout_secs` (default `600`, clamped `1..=3600`), `idle_background_secs` (default `15`; `0` disables), `foreground_background_secs` (default `30`; `0` disables early promotion), `persistent_shell` (`true`/`false`), `auto_load_skills` (`true`/`false`, defaults to `false`), `git_checkpoints` (`true`/`false`, defaults to `false`), `worktree_setup_command` (trust-gated one-shot command run in freshly created `--worktree` checkouts) & `worktree_setup_timeout_secs` (default `120`), `done_check` (`"auto"` | `"off"` | shell command), `post_edit_check_timeout_secs` (default `15`), `web_fetch` (`true`/`false`), `[model_pricing."<model>"]` (optional custom/local per-1M token pricing for `/stats` and `[budget]`), `show_thinking` (`true`/`false`), `expand_tools` (`true`/`false`), `transcript_verbosity` (`"grouped"` (default) | `"normal"` | `"verbose"`; how much tool activity the TUI transcript shows), `welcome_animation_loop` (`true`/`false`), `theme` (preset name or custom theme slug), `auto_update_check` (`true`/`false`), `image_auto_resize` (`true`/`false`, defaults to `true`), `image_max_dimension` (max long-edge pixels, defaults to `2048`; set `0` or `image_auto_resize = false` to disable), `macos_option_shortcuts` (`true`/`false`), `[keybindings]` (user config only; see [Keybindings](#keybindings)), and `max_conversation_width` (columns; defaults to `120`, set `0` for unbounded full width).
+### Per-model compaction thresholds
+
+Some models get slower, less accurate or more expensive past a certain context size. `[model_compaction."<model>"]` takes the same keys as `[compaction]` and applies only to that model, whichever profile serves it:
+
+```toml
+[model_compaction."gemini-*-pro*"]
+auto_compact_at = "180k"
+
+[model_compaction."qwen3-coder-30b"]
+max_tokens = 48000
+```
+
+- **Matching**: keys match the model name case-insensitively and may use `*` wildcards. An exact key beats a wildcard, and the more specific wildcard wins. A gateway prefix such as `openrouter/` is ignored on both sides.
+- **Order**: `[compaction]`, then `[profiles.<name>.compaction]`, then `[model_compaction]`. Each layer only changes the keys it sets.
+- **Long-context pricing**: when the model charges more for requests above a prompt size (see [Spending Caps](#spending-caps-budget)), Entropy compacts just below that size: 5% under it, at least 8k tokens. This applies even if `auto_compact_at` or `buffer` asks for later. To go past it on purpose, set `max_tokens` (an explicit ceiling, or `0` for the window default). Sub-agents stay below it too. `/status` shows when the price tier is lowering the trigger.
+- **External CLI harnesses**: when you've set a threshold for the harness model, or it has a long-context price tier, Entropy passes it on at launch. Codex gets `-c model_auto_compact_token_limit=<tokens>` (Codex never compacts later than 90% of its window). Claude Code gets `CLAUDE_CODE_AUTO_COMPACT_WINDOW=<tokens>`, raised to its 100k minimum; Claude Code compacts a little before that size. A value already set in the profile's own `args` or `env` (or `--autocompact` for Claude Code) is left alone. ACP harnesses have no standard setting, so they keep their own behaviour. `/status` shows what was passed.
+- **Workspace trust**: like `[compaction]`, a repository may only switch background compaction off. Other `[model_compaction]` keys in `.entropy/config.toml` need `/trust`.
+
+Additional top-level options: `edit_mode` (`"replace"` | `"hashline"`), `ask_user` (`true`/`false`, defaults to `true` in interactive TUI/RPC sessions), `reasoning_summary` (`"auto"` | `"concise"` | `"detailed"` | `"none"`, alias `"off"`), `verbosity` (`"auto"` | `"low"` | `"medium"` | `"high"`), `[toolset]` & `[model_tools."<model>"]` (custom tool presets and enable/disable lists), `minimal_context` (`true`/`false`, also supported per `[profiles.<name>]`), `resource_meter` (`true`/`false`, defaults to `true` — appends a compact `[ctx: ...]` footer to the final tool result of each step with zero KV-cache impact), `max_bash_timeout_secs` (default `600`, clamped `1..=3600`), `idle_background_secs` (default `15`; `0` disables), `foreground_background_secs` (default `30`; `0` disables early promotion), `persistent_shell` (`true`/`false`), `auto_load_skills` (`true`/`false`, defaults to `false`), `git_checkpoints` (`true`/`false`, defaults to `false`), `worktree_setup_command` (trust-gated one-shot command run in freshly created `--worktree` checkouts) & `worktree_setup_timeout_secs` (default `120`), `done_check` (`"auto"` | `"off"` | shell command), `post_edit_check_timeout_secs` (default `15`), `web_fetch` (`true`/`false`), `[model_pricing."<model>"]` (optional custom/local per-1M token pricing for `/stats` and `[budget]`, with an optional `long_context` tier; see [Long-context pricing](#long-context-pricing)), `[model_compaction."<model>"]` (per-model compaction; see [Per-model compaction thresholds](#per-model-compaction-thresholds)), `show_thinking` (`true`/`false`), `expand_tools` (`true`/`false`), `transcript_verbosity` (`"grouped"` (default) | `"normal"` | `"verbose"`; how much tool activity the TUI transcript shows), `welcome_animation_loop` (`true`/`false`), `theme` (preset name or custom theme slug), `auto_update_check` (`true`/`false`), `image_auto_resize` (`true`/`false`, defaults to `true`), `image_max_dimension` (max long-edge pixels, defaults to `2048`; set `0` or `image_auto_resize = false` to disable), `macos_option_shortcuts` (`true`/`false`), `[keybindings]` (user config only; see [Keybindings](#keybindings)), and `max_conversation_width` (columns; defaults to `120`, set `0` for unbounded full width).
 
 ---
 

@@ -424,11 +424,27 @@ pub(super) fn draw_status_overlay(
                 "--context <n> · /compact [focus] · /context",
             ));
             if bd.external {
-                lines.push(kv(
-                    "Compaction",
-                    "managed by the external CLI (use its own /compact)".into(),
-                    c_muted(),
-                ));
+                let threshold =
+                    crate::harness::harness_compaction_threshold(&state.config, &state.connection);
+                let kind = state.connection.external_harness.as_ref().map(|e| e.kind);
+                let text = match (threshold, kind) {
+                    (Some(t), Some(entropy::ExternalHarnessKind::Codex)) => format!(
+                        "managed by Codex · Entropy asks it to compact by {} ({})",
+                        fmt_tokens(t),
+                        crate::harness::CODEX_AUTO_COMPACT_KEY
+                    ),
+                    (Some(t), Some(entropy::ExternalHarnessKind::ClaudeCode)) => format!(
+                        "managed by Claude Code · Entropy sets {}={}",
+                        crate::harness::CLAUDE_AUTO_COMPACT_ENV,
+                        fmt_tokens(t.max(100_000))
+                    ),
+                    (Some(_), _) => {
+                        "managed by the external CLI (it has no setting for Entropy's threshold)"
+                            .into()
+                    }
+                    (None, _) => "managed by the external CLI (use its own /compact)".into(),
+                };
+                lines.push(kv("Compaction", text, c_muted()));
             } else {
                 lines.push(kv_hint(
                     "Stage 1 prune",
@@ -446,14 +462,23 @@ pub(super) fn draw_status_overlay(
                 lines.push(kv_hint(
                     "Stage 2 compact",
                     {
-                        let eff_comp = state
-                            .config
-                            .effective_compaction(state.connection.profile.as_deref());
-                        let trigger_spec = if let Some(at) = eff_comp.auto_compact_at.as_deref() {
+                        let eff_comp = state.connection.effective_compaction(&state.config);
+                        let mut trigger_spec = if let Some(at) = eff_comp.auto_compact_at.as_deref() {
                             format!("at={at}")
                         } else {
                             format!("buffer={}", eff_comp.buffer.as_deref().unwrap_or("default"))
                         };
+                        if entropy::ContextBudget::price_tier_caps_compaction(
+                            state.connection.context_window,
+                            state.connection.wire,
+                            &eff_comp,
+                        ) && let Some(tier) = eff_comp.price_tier_tokens
+                        {
+                            trigger_spec.push_str(&format!(
+                                " · kept below {} price tier",
+                                fmt_tokens(tier)
+                            ));
+                        }
                         format!(
                             "{} ({:.0}%) · bg={} ({}) · {trigger_spec}",
                             fmt_tokens(bd.compact_threshold),
@@ -465,7 +490,7 @@ pub(super) fn draw_status_overlay(
                         )
                     },
                     c_surface_fg(),
-                    "config.toml: [compaction] auto_compact_at / buffer / background ([e])",
+                    "config.toml: [compaction] / [model_compaction.\"<model>\"] auto_compact_at / buffer / max_tokens / background ([e])",
                 ));
             }
             lines.push(Line::default());

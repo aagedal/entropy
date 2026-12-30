@@ -4981,6 +4981,7 @@ fn stats_overlay_renders_overview_model_list_detail_and_cost_prompt() {
             completion_tokens: 45_000,
             cached_tokens: 0,
             cache_write_tokens: 0,
+            long_context: Default::default(),
             llm_ms: 9_000,
         })
         .unwrap();
@@ -4996,6 +4997,7 @@ fn stats_overlay_renders_overview_model_list_detail_and_cost_prompt() {
             completion_tokens: 15_000,
             cached_tokens: 50_000,
             cache_write_tokens: 10_000,
+            long_context: Default::default(),
             llm_ms: 3_000,
         })
         .unwrap();

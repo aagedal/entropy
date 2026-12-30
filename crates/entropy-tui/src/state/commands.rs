@@ -703,9 +703,7 @@ impl AppState {
     /// Returns a cached [`ContextBreakdown`] for `/status` Tab 1 so 12.5 Hz redraw ticks never
     /// repeat synchronous disk I/O or full transcript scans when nothing relevant changed.
     pub fn cached_context_breakdown(&self) -> ContextBreakdown {
-        let eff_comp = self
-            .config
-            .effective_compaction(self.connection.profile.as_deref());
+        let eff_comp = self.connection.effective_compaction(&self.config);
         let key = super::StatusBreakdownKey {
             chat_id: self.chat.id.clone(),
             message_count: self.chat.messages.len(),
@@ -757,9 +755,7 @@ impl AppState {
         if self.connection.external_harness.is_some() {
             return self.compute_external_context_breakdown();
         }
-        let eff_comp = self
-            .config
-            .effective_compaction(self.connection.profile.as_deref());
+        let eff_comp = self.connection.effective_compaction(&self.config);
         let budget = ContextBudget::for_window_and_wire(
             self.connection.context_window,
             self.connection.wire,

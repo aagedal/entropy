@@ -2271,7 +2271,7 @@ pub(crate) fn build_turn_config_with_host(
         subagents,
         extra_tools,
         hooks,
-        compaction: config.effective_compaction(connection.profile.as_deref()),
+        compaction: connection.effective_compaction(config),
         minimal_context,
         resource_meter: config.resource_meter_enabled(),
         tasks_enabled: effective_toolset.tasks,
@@ -3459,9 +3459,7 @@ async fn tui_event_loop<W: io::Write>(
                             entropy::WireProtocol::AnthropicMessages,
                         )
                         .with_compaction_config(
-                            &state
-                                .config
-                                .effective_compaction(state.connection.profile.as_deref()),
+                            &state.connection.effective_compaction(&state.config),
                         );
                         let _ = entropy::context::reapply_existing_pruning_stubs(
                             &mut active,
@@ -4440,6 +4438,10 @@ fn launch_turn_task(
     save_before_run: bool,
 ) -> bool {
     if let Some(ext_spec) = state.connection.external_harness.as_deref().cloned() {
+        let ext_spec = crate::harness::spec_with_compaction_threshold(
+            ext_spec,
+            crate::harness::harness_compaction_threshold(&state.config, &state.connection),
+        );
         return launch_external_harness_turn_task(
             state,
             ext_spec,
@@ -4563,6 +4565,10 @@ fn launch_background_turn_task(
     };
 
     if let Some(ext_spec) = bg_conn.external_harness.as_deref().cloned() {
+        let ext_spec = crate::harness::spec_with_compaction_threshold(
+            ext_spec,
+            crate::harness::harness_compaction_threshold(&state.config, &bg_conn),
+        );
         let turn_id = state.next_unique_turn_id();
         if let Some(bg) = state.background_threads.get_mut(chat_id) {
             bg.active_turn_id = turn_id;

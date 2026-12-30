@@ -22,6 +22,13 @@ use crate::models::WireProtocol;
 /// user explicitly overrides `[compaction] max_tokens` or `buffer`).
 pub const ANTHROPIC_1M_SOFT_COMPACT_TOKENS: u64 = 367_000;
 
+/// Auto-compaction trigger used below a long-context price tier of `tier_tokens`: 5% under the
+/// tier (at least 8k tokens), leaving room for the tool results and reply that land between the
+/// compaction check and the next request.
+pub fn price_tier_compaction_cap(tier_tokens: u64) -> u64 {
+    tier_tokens.saturating_sub((tier_tokens / 20).max(8_192)).max(4_096)
+}
+
 /// Context window threshold above which Entropy switches to large-window / cloud-cache-friendly
 /// ratios (avoiding premature mid-session Stage 1 prefix invalidation on 128k–200k+ models).
 const LARGE_WINDOW_THRESHOLD: u64 = 100_000;
@@ -202,7 +209,42 @@ impl ContextBudget {
     /// in canonical precedence:
     /// `max_tokens = 0` disables provider soft caps before applying `auto_compact_at`/`buffer`;
     /// `auto_compact_at` overrides `buffer`; any non-zero `max_tokens` sets an explicit ceiling.
+    ///
+    /// When the model has a long-context price tier (`price_tier_tokens`) and `max_tokens` is
+    /// unset, the trigger is additionally capped just below the tier (see
+    /// [`price_tier_compaction_cap`]) so no request crosses into the higher rate by default.
     pub fn with_compaction_config(self, cfg: &crate::config::CompactionConfig) -> Self {
+        let configured = self.with_compaction_config_inner(cfg);
+        match (cfg.max_tokens, cfg.price_tier_tokens) {
+            (None, Some(tier)) => {
+                let cap = price_tier_compaction_cap(tier);
+                if cap < configured.compact_threshold() {
+                    configured.with_compaction_max_tokens(Some(cap))
+                } else {
+                    configured
+                }
+            }
+            _ => configured,
+        }
+    }
+
+    /// `true` when the active long-context price tier lowered the auto-compaction trigger.
+    pub fn price_tier_caps_compaction(
+        context_window: u64,
+        wire: WireProtocol,
+        cfg: &crate::config::CompactionConfig,
+    ) -> bool {
+        let Some(tier) = cfg.price_tier_tokens else {
+            return false;
+        };
+        if cfg.max_tokens.is_some() {
+            return false;
+        }
+        let uncapped = Self::for_window_and_wire(context_window, wire).with_compaction_config_inner(cfg);
+        price_tier_compaction_cap(tier) < uncapped.compact_threshold()
+    }
+
+    fn with_compaction_config_inner(self, cfg: &crate::config::CompactionConfig) -> Self {
         let valid_auto_at = cfg
             .auto_compact_at
             .as_deref()
@@ -4863,6 +4905,7 @@ pub const ETA_VALUE: usize = 7007;
             auto_compact_at: None,
             max_tokens: Some(600_000),
             background: None,
+            price_tier_tokens: None,
         });
         assert!(
             (595_000..=605_000).contains(&raised.compact_threshold()),
@@ -4880,6 +4923,7 @@ pub const ETA_VALUE: usize = 7007;
             auto_compact_at: None,
             max_tokens: Some(0),
             background: None,
+            price_tier_tokens: None,
         });
         assert!(
             (795_000..=805_000).contains(&disabled_with_buf.compact_threshold()),
@@ -4897,6 +4941,7 @@ pub const ETA_VALUE: usize = 7007;
             auto_compact_at: None,
             max_tokens: None,
             background: None,
+            price_tier_tokens: None,
         });
         assert!((795_000..=805_000).contains(&buf_only.compact_threshold()));
         assert!(buf_only.prune_ratio > 0.60);
@@ -5037,5 +5082,43 @@ pub const ETA_VALUE: usize = 7007;
             superseded.contains(&2),
             "read of src/a.rs at idx 2 must be superseded by apply_patch at idx 4: {superseded:?}"
         );
+    }
+
+    #[test]
+    fn price_tier_caps_auto_compaction_unless_max_tokens_is_set() {
+        use crate::config::CompactionConfig;
+        let tiered = CompactionConfig { price_tier_tokens: Some(272_000), ..Default::default() };
+        let b = ContextBudget::for_window_and_wire(1_050_000, WireProtocol::OpenAiResponses)
+            .with_compaction_config(&tiered);
+        let cap = price_tier_compaction_cap(272_000);
+        assert_eq!(cap, 258_400);
+        assert!(b.compact_threshold() <= cap, "{}", b.compact_threshold());
+        assert!(b.compact_threshold() > cap - 1_000, "{}", b.compact_threshold());
+        assert!(b.prune_threshold() < b.compact_threshold());
+        assert!(ContextBudget::price_tier_caps_compaction(1_050_000, WireProtocol::OpenAiResponses, &tiered));
+
+        // An explicit trigger above the tier is still capped; a lower one is kept.
+        let high = CompactionConfig { auto_compact_at: Some("400k".into()), ..tiered.clone() };
+        let b = ContextBudget::for_window_and_wire(1_050_000, WireProtocol::OpenAiResponses)
+            .with_compaction_config(&high);
+        assert!(b.compact_threshold() <= cap);
+        let low = CompactionConfig { auto_compact_at: Some("150k".into()), ..tiered.clone() };
+        let b = ContextBudget::for_window_and_wire(400_000, WireProtocol::OpenAiResponses)
+            .with_compaction_config(&low);
+        // `k` means 1024 tokens here.
+        assert!((153_000..=153_600).contains(&b.compact_threshold()), "{}", b.compact_threshold());
+
+        // `max_tokens` opts out: an explicit ceiling, or 0 for the window default.
+        let explicit = CompactionConfig { max_tokens: Some(500_000), ..tiered.clone() };
+        let b = ContextBudget::for_window_and_wire(1_050_000, WireProtocol::OpenAiResponses)
+            .with_compaction_config(&explicit);
+        assert!(b.compact_threshold() > 490_000, "{}", b.compact_threshold());
+        let off = CompactionConfig { max_tokens: Some(0), ..tiered.clone() };
+        assert!(!ContextBudget::price_tier_caps_compaction(1_050_000, WireProtocol::OpenAiResponses, &off));
+
+        // A tier above the window's own trigger changes nothing.
+        let small = ContextBudget::for_window_and_wire(128_000, WireProtocol::OpenAiResponses);
+        let same = small.with_compaction_config(&tiered);
+        assert_eq!(same.compact_threshold(), small.compact_threshold());
     }
 }

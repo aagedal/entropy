@@ -816,6 +816,17 @@ impl Connection {
         }
     }
 
+    /// Effective compaction settings for this connection's profile and model, including any
+    /// `[model_compaction]` override and the model's long-context price tier.
+    pub fn effective_compaction(&self, config: &EntropyConfig) -> entropy::CompactionConfig {
+        let url = if self.external_harness.is_some() {
+            String::new()
+        } else {
+            endpoint_url(&self.base_url, self.wire)
+        };
+        config.effective_compaction_for(self.profile.as_deref(), &self.model, &url)
+    }
+
     /// Builds a [`ModelEndpoint`] applying per-profile or global `verbosity` from `config`.
     pub fn endpoint_for_config(&self, config: &EntropyConfig) -> ModelEndpoint {
         let verbosity = self

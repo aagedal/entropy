@@ -15,7 +15,7 @@ use serde_json::json;
 
 use crate::chat::ChatStore;
 use crate::config::CustomModelPricing;
-use crate::models::{ModelPricing, estimate_model_pricing, is_local_url};
+use crate::models::{ModelPricing, UsageTokens, estimate_model_pricing, is_local_url};
 
 const LEDGER_VERSION: u32 = 1;
 const LEGACY_UNKNOWN_MODEL: &str = "(earlier sessions)";
@@ -48,6 +48,10 @@ pub struct ModelUsageRecord {
     pub cached_tokens: u64,
     #[serde(default)]
     pub cache_write_tokens: u64,
+    /// Part of the token totals above that came from requests billed at the model's
+    /// long-context price tier (prompt above its threshold when recorded).
+    #[serde(default, skip_serializing_if = "UsageTokens::is_zero")]
+    pub long_context: UsageTokens,
     #[serde(default)]
     pub llm_ms: u64,
     #[serde(default)]
@@ -59,6 +63,16 @@ pub struct ModelUsageRecord {
 impl ModelUsageRecord {
     pub fn total_tokens(&self) -> u64 {
         self.prompt_tokens.saturating_add(self.completion_tokens)
+    }
+
+    /// Summed token counts as [`UsageTokens`].
+    pub fn usage_tokens(&self) -> UsageTokens {
+        UsageTokens {
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: self.completion_tokens,
+            cached_tokens: self.cached_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+        }
     }
 
     pub fn uncached_prompt_tokens(&self) -> u64 {
@@ -85,7 +99,7 @@ impl ModelUsageRecord {
 }
 
 /// Incremental usage sample recorded at the end of a turn or sub-agent run.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct UsageDelta {
     pub chat_id: String,
     pub model: String,
@@ -97,6 +111,8 @@ pub struct UsageDelta {
     pub completion_tokens: u64,
     pub cached_tokens: u64,
     pub cache_write_tokens: u64,
+    /// Part of the token counts above from requests billed at the long-context tier.
+    pub long_context: UsageTokens,
     pub llm_ms: u64,
 }
 
@@ -212,6 +228,7 @@ impl UsageLedger {
         entry.cache_write_tokens = entry
             .cache_write_tokens
             .saturating_add(delta.cache_write_tokens);
+        entry.long_context = entry.long_context.saturating_add(delta.long_context);
         entry.llm_ms = entry.llm_ms.saturating_add(delta.llm_ms);
         if entry.first_used_at == 0 || (now_unix > 0 && now_unix < entry.first_used_at) {
             entry.first_used_at = now_unix;
@@ -321,14 +338,8 @@ impl UsageStatsSummary {
         let denom = summary.total_tokens.max(1) as f64;
         for rec in raw_records {
             let (pricing_source, pricing) = resolve_model_pricing(&rec, custom_pricing);
-            let estimated_cost_usd = pricing.map(|p| {
-                p.cost_usd(
-                    rec.prompt_tokens,
-                    rec.completion_tokens,
-                    rec.cached_tokens,
-                    rec.cache_write_tokens,
-                )
-            });
+            let estimated_cost_usd =
+                pricing.map(|p| p.cost_usd_split(rec.usage_tokens(), rec.long_context));
             if let Some(usd) = estimated_cost_usd {
                 summary.has_any_priced_model = true;
                 summary.total_cost_usd += usd;
@@ -480,6 +491,7 @@ pub fn parse_custom_pricing_input(raw: &str) -> Result<Option<CustomModelPricing
         output_per_mtok,
         cache_read_per_mtok: None,
         cache_write_per_mtok: None,
+        long_context: None,
     }))
 }
 
@@ -609,6 +621,19 @@ pub fn format_stats_json(summary: &UsageStatsSummary) -> anyhow::Result<String> 
                     "output_per_mtok_usd": p.output_per_mtok,
                     "cache_read_per_mtok_usd": p.cache_read_per_mtok,
                     "cache_write_per_mtok_usd": p.cache_write_per_mtok,
+                    "long_context": p.long_context.map(|t| json!({
+                        "above_tokens": t.above_tokens,
+                        "input_per_mtok_usd": t.input_per_mtok,
+                        "output_per_mtok_usd": t.output_per_mtok,
+                        "cache_read_per_mtok_usd": t.cache_read_per_mtok,
+                        "cache_write_per_mtok_usd": t.cache_write_per_mtok,
+                    })),
+                })),
+                "long_context_tokens": (!r.long_context.is_zero()).then(|| json!({
+                    "prompt_tokens": r.long_context.prompt_tokens,
+                    "completion_tokens": r.long_context.completion_tokens,
+                    "cached_tokens": r.long_context.cached_tokens,
+                    "cache_write_tokens": r.long_context.cache_write_tokens,
                 })),
                 "estimated_cost_usd": m.estimated_cost_usd,
                 "first_used_utc": (r.first_used_at > 0).then(|| format_unix_utc(r.first_used_at)),
@@ -905,6 +930,7 @@ fn backfill_from_chat_store(store: &ChatStore, before_unix: Option<u64>) -> Usag
                         completion_tokens: ct,
                         cached_tokens: 0,
                         cache_write_tokens: 0,
+                        long_context: Default::default(),
                         llm_ms: sub.elapsed_ms.unwrap_or(0),
                     };
                     ledger.record(&delta, ts);
@@ -925,6 +951,7 @@ fn backfill_from_chat_store(store: &ChatStore, before_unix: Option<u64>) -> Usag
                     completion_tokens: chat.session_completion_tokens,
                     cached_tokens: 0,
                     cache_write_tokens: 0,
+                    long_context: Default::default(),
                     llm_ms: 0,
                 };
                 ledger.record(&delta, ts);
@@ -1054,6 +1081,7 @@ mod tests {
                 completion_tokens: 10_000,
                 cached_tokens: 60_000,
                 cache_write_tokens: 10_000,
+                long_context: Default::default(),
                 llm_ms: 4_000,
             })
             .unwrap();
@@ -1069,6 +1097,7 @@ mod tests {
                 completion_tokens: 50_000,
                 cached_tokens: 0,
                 cache_write_tokens: 0,
+                long_context: Default::default(),
                 llm_ms: 10_000,
             })
             .unwrap();
@@ -1097,6 +1126,7 @@ mod tests {
                 output_per_mtok: 0.20,
                 cache_read_per_mtok: None,
                 cache_write_per_mtok: None,
+                long_context: None,
             },
         );
         let summary_custom = UsageStatsSummary::build(&ledger, &custom);
@@ -1171,6 +1201,7 @@ mod tests {
             completion_tokens: 20,
             cached_tokens: 0,
             cache_write_tokens: 0,
+            long_context: Default::default(),
             llm_ms: 100,
         });
         assert!(res.is_err(), "corrupt ledger must return Err instead of wiping");
@@ -1185,5 +1216,44 @@ mod tests {
             "load_or_backfill must not overwrite corrupt ledger"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ledger_bills_only_long_context_requests_at_the_tier() {
+        let mut ledger = UsageLedger::default();
+        let delta = |prompt: u64, long: bool| UsageDelta {
+            chat_id: "c".into(),
+            model: "gemini-3.1-pro-preview".into(),
+            endpoint_url: "https://generativelanguage.googleapis.com/v1beta".into(),
+            turns: 1,
+            steps: 1,
+            prompt_tokens: prompt,
+            completion_tokens: 10_000,
+            long_context: if long {
+                UsageTokens { prompt_tokens: prompt, completion_tokens: 10_000, ..Default::default() }
+            } else {
+                UsageTokens::default()
+            },
+            ..Default::default()
+        };
+        // Three ordinary 100k requests and one 250k request.
+        for _ in 0..3 {
+            ledger.record(&delta(100_000, false), 1);
+        }
+        ledger.record(&delta(250_000, true), 2);
+        let rec = ledger.models.values().next().unwrap();
+        assert_eq!(rec.long_context.prompt_tokens, 250_000);
+
+        // Round-trips through JSON; older ledgers without the field load as zero.
+        let json = serde_json::to_string(&ledger).unwrap();
+        let back: UsageLedger = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, ledger);
+        let old: ModelUsageRecord = serde_json::from_str(r#"{"model":"m","prompt_tokens":5}"#).unwrap();
+        assert!(old.long_context.is_zero());
+
+        let summary = UsageStatsSummary::build(&ledger, &BTreeMap::new());
+        let usd = summary.models[0].estimated_cost_usd.unwrap();
+        // 3 x (100k*2 + 10k*12)/1M = 0.96, plus (250k*4 + 10k*18)/1M = 1.18.
+        assert!((usd - 2.14).abs() < 1e-9, "{usd}");
     }
 }

@@ -18,7 +18,7 @@ pub use trust::{
     WorkspaceTrustStatus, WorkspaceTrustStore, config_sha256_hex,
 };
 pub use types::{
-    ApprovalsReviewer, BudgetConfig, ClassifierConfig, CompactionConfig, CustomModelPricing, CustomToolConfig,
+    ApprovalsReviewer, BudgetConfig, ClassifierConfig, CompactionConfig, CustomLongContextPricing, CustomModelPricing, CustomToolConfig,
     DEFAULT_MAX_CONVERSATION_WIDTH, KeybindingSpec, McpOAuthConfig, McpServerConfig, ModesConfig, OracleConfig,
     ProfileConfig, ResolvedEndpointConfig, SubagentConfig, TerminalConfig, TerminalNotifications,
     WebSearchConfig, WebSearchProviderKind, format_headers_spec, parse_header_entry, parse_headers_spec, validate_profile_name,
@@ -144,6 +144,11 @@ pub struct EntropyConfig {
     /// Context compaction settings (`[compaction]`: `buffer`, `max_tokens`, and `background`).
     #[serde(default, skip_serializing_if = "CompactionConfig::is_empty")]
     pub compaction: CompactionConfig,
+    /// Per-model compaction overrides (`[model_compaction."<model or glob>"]`), layered on top of
+    /// `[compaction]` and `[profiles.<name>.compaction]`. Keys match case-insensitively, with `*`
+    /// wildcards and an optional gateway prefix (`openrouter/...`) ignored.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_compaction: BTreeMap<String, CompactionConfig>,
     /// `"commands"`, `"everything"`, or `"never"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approvals: Option<String>,
@@ -335,6 +340,7 @@ impl std::fmt::Debug for EntropyConfig {
             oracle,
             classifier,
             compaction,
+            model_compaction,
             approvals,
             approvals_reviewer,
             permissions,
@@ -409,6 +415,7 @@ impl std::fmt::Debug for EntropyConfig {
             .field("oracle", oracle)
             .field("classifier", classifier)
             .field("compaction", compaction)
+            .field("model_compaction", model_compaction)
             .field("approvals", approvals)
             .field("approvals_reviewer", approvals_reviewer)
             .field("permissions", permissions)
@@ -504,6 +511,7 @@ const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "oracle",
     "classifier",
     "compaction",
+    "model_compaction",
     "approvals",
     "approvals_reviewer",
     "permissions",
@@ -843,6 +851,39 @@ impl EntropyConfig {
                 );
             } else {
                 sensitive.push(format!("compaction.max_tokens = {max_tokens}"));
+            }
+        }
+        // Per-model overrides follow the same rule: only switching background compaction off is safe.
+        for (pattern, cfg) in &self.model_compaction {
+            if cfg.background == Some(false) {
+                safe.model_compaction
+                    .entry(pattern.clone())
+                    .or_default()
+                    .background = Some(false);
+            }
+            let mut changed = Vec::new();
+            if cfg.background == Some(true) {
+                changed.push("background = true".to_string());
+            }
+            if let Some(buf) = cfg.buffer.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                changed.push(format!("buffer = \"{buf}\""));
+            }
+            if let Some(at) = cfg
+                .auto_compact_at
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                changed.push(format!("auto_compact_at = \"{at}\""));
+            }
+            if let Some(max_tokens) = cfg.max_tokens {
+                changed.push(format!("max_tokens = {max_tokens}"));
+            }
+            if !changed.is_empty() {
+                sensitive.push(format!(
+                    "model_compaction.\"{pattern}\" ({})",
+                    changed.join(", ")
+                ));
             }
         }
         if let Some(secs) = self.stream_idle_timeout_secs {
@@ -1977,6 +2018,9 @@ impl EntropyConfig {
         self.oracle.merge(other.oracle);
         self.classifier.merge(other.classifier);
         self.compaction.merge(other.compaction);
+        for (pattern, cfg) in other.model_compaction {
+            self.model_compaction.entry(pattern).or_default().merge(cfg);
+        }
         if other_approvals.is_some() {
             self.approvals = other_approvals;
         }
@@ -2172,6 +2216,69 @@ impl EntropyConfig {
             merged.merge(prof.compaction.clone());
         }
         merged
+    }
+
+    /// Resolves effective compaction settings for `model` served at `completions_url`:
+    /// `[compaction]`, then `[profiles.<name>.compaction]`, then the best-matching
+    /// `[model_compaction."<pattern>"]` entry. Also records the model's long-context price tier
+    /// (custom `[model_pricing]` first, then built-in rates; never for local endpoints) so
+    /// auto-compaction stays below it unless `max_tokens` is set.
+    pub fn effective_compaction_for(
+        &self,
+        active_profile: Option<&str>,
+        model: &str,
+        completions_url: &str,
+    ) -> CompactionConfig {
+        let mut merged = self.effective_compaction(active_profile);
+        if let Some(per_model) = self.lookup_model_compaction(model) {
+            merged.merge(per_model.clone());
+        }
+        let is_local = !completions_url.trim().is_empty() && crate::models::is_local_url(completions_url);
+        merged.price_tier_tokens = if is_local {
+            None
+        } else {
+            crate::usage_stats::lookup_custom_pricing(&self.model_pricing, model)
+                .map(CustomModelPricing::to_model_pricing)
+                .or_else(|| crate::models::estimate_model_pricing(model, false))
+                .and_then(|p| p.long_context_threshold())
+        };
+        merged
+    }
+
+    /// Finds the `[model_compaction]` entry for `model`: an exact (case-insensitive) key wins,
+    /// then the most specific `*` glob (most literal characters). A gateway prefix such as
+    /// `openrouter/` or `anthropic/` on either side is ignored.
+    pub fn lookup_model_compaction(&self, model: &str) -> Option<&CompactionConfig> {
+        let model = model.trim();
+        if model.is_empty() || self.model_compaction.is_empty() {
+            return None;
+        }
+        let bare = |s: &str| s.rsplit('/').next().unwrap_or(s).to_string();
+        let candidates = [model.to_string(), bare(model)];
+        let mut best: Option<(bool, usize, &CompactionConfig)> = None;
+        for (pattern, cfg) in &self.model_compaction {
+            let pattern = pattern.trim();
+            let is_glob = pattern.contains(['*', '?']);
+            let pats = [pattern.to_string(), bare(pattern)];
+            let hit = pats.iter().any(|p| {
+                candidates.iter().any(|c| {
+                    if is_glob {
+                        crate::path_rules::glob_match_ci(p, c)
+                    } else {
+                        p.eq_ignore_ascii_case(c)
+                    }
+                })
+            });
+            if !hit {
+                continue;
+            }
+            let literal = pattern.chars().filter(|c| !matches!(c, '*' | '?')).count();
+            let rank = (!is_glob, literal);
+            if best.is_none_or(|(e, l, _)| rank > (e, l)) {
+                best = Some((rank.0, rank.1, cfg));
+            }
+        }
+        best.map(|(_, _, cfg)| cfg)
     }
 
     /// Looks up a saved per-model toolset override in `[model_tools."<model>"]` (case-insensitive).

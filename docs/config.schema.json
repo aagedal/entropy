@@ -188,7 +188,20 @@
           "input_per_mtok": { "type": "number", "minimum": 0 },
           "output_per_mtok": { "type": "number", "minimum": 0 },
           "cache_read_per_mtok": { "type": "number", "minimum": 0 },
-          "cache_write_per_mtok": { "type": "number", "minimum": 0 }
+          "cache_write_per_mtok": { "type": "number", "minimum": 0 },
+          "long_context": {
+            "type": "object",
+            "description": "Optional long-context tier: requests whose prompt (cached tokens included) exceeds above_tokens are billed entirely at these rates.",
+            "properties": {
+              "above_tokens": { "type": "integer", "minimum": 1 },
+              "input_per_mtok": { "type": "number", "minimum": 0 },
+              "output_per_mtok": { "type": "number", "minimum": 0 },
+              "cache_read_per_mtok": { "type": "number", "minimum": 0 },
+              "cache_write_per_mtok": { "type": "number", "minimum": 0 }
+            },
+            "required": ["above_tokens"],
+            "additionalProperties": false
+          }
         },
         "additionalProperties": false
       }
@@ -409,9 +422,23 @@
         "max_tokens": {
           "type": "integer",
           "minimum": 0,
-          "description": "Optional absolute soft compaction token ceiling (0 disables provider-aware soft caps on 1M cloud models)."
+          "description": "Explicit auto-compaction token ceiling; overrides built-in caps (the 1M Anthropic soft cap and long-context price tiers). 0 uses the window default."
         },
         "background": { "type": "boolean" }
+      }
+    },
+    "model_compaction": {
+      "type": "object",
+      "description": "Per-model compaction overrides layered on top of [compaction] and [profiles.<name>.compaction]. Keys match model names case-insensitively, may use * wildcards, and ignore a gateway prefix.",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "buffer": { "type": "string" },
+          "auto_compact_at": { "type": "string" },
+          "max_tokens": { "type": "integer", "minimum": 0 },
+          "background": { "type": "boolean" }
+        }
       }
     },
     "subagent": {

@@ -932,9 +932,7 @@ where
                     }
 
                     RpcCommand::Context => {
-                        let eff_comp = cfg
-                            .config
-                            .effective_compaction(cfg.connection.profile.as_deref());
+                        let eff_comp = cfg.connection.effective_compaction(&cfg.config);
                         let budget = ContextBudget::for_window_and_wire(
                             cfg.connection.context_window,
                             cfg.connection.wire,
@@ -1501,9 +1499,7 @@ where
                         active_turn = true;
                         let store = cfg.store.clone();
                         let endpoint = cfg.connection.endpoint();
-                        let compaction_cfg = cfg
-                            .config
-                            .effective_compaction(cfg.connection.profile.as_deref());
+                        let compaction_cfg = cfg.connection.effective_compaction(&cfg.config);
                         let mut chat_clone = chat.clone();
                         let chat_id = chat_clone.id.clone();
                         let sessions_for_task = sessions.clone();

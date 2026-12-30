@@ -1426,6 +1426,12 @@ async fn run_subagent_loop_with_capabilities_body(
     let mut own_usage = TokenUsage::default();
     let mut has_own_usage = false;
     let mut own_steps: u64 = 0;
+    let long_context_above = crate::budget::long_context_threshold(
+        caps.spend.as_deref(),
+        &endpoint.model,
+        &endpoint.completions_url,
+    );
+    let mut own_long_context = crate::models::UsageTokens::default();
     let mut own_llm_ms: u64 = 0;
     let mut est_cumulative_tokens: u64 = 0;
     let inline_cap = subagent_inline_output_cap(endpoint.context_window);
@@ -1535,7 +1541,13 @@ async fn run_subagent_loop_with_capabilities_body(
         }
         let client = crate::wire::http_client();
         let wire = endpoint.wire_protocol();
-        let budget = ContextBudget::for_subagent(endpoint.context_window);
+        // Keep sub-agents below the model's long-context price tier like the main session.
+        let budget = ContextBudget::for_subagent(endpoint.context_window).with_compaction_config(
+            &crate::config::CompactionConfig {
+                price_tier_tokens: long_context_above,
+                ..Default::default()
+            },
+        );
         let mut prune_state = child_chat
             .as_ref()
             .map(|c| c.prune_state.clone())
@@ -1717,6 +1729,9 @@ async fn run_subagent_loop_with_capabilities_body(
             own_steps = own_steps.saturating_add(1);
             if let Some(u) = reply.usage {
                 has_own_usage = true;
+                if long_context_above.is_some_and(|above| u.prompt_tokens > above) {
+                    own_long_context = own_long_context.saturating_add(u.into());
+                }
                 own_usage.prompt_tokens = own_usage.prompt_tokens.saturating_add(u.prompt_tokens);
                 own_usage.completion_tokens =
                     own_usage.completion_tokens.saturating_add(u.completion_tokens);
@@ -3194,6 +3209,9 @@ async fn run_subagent_loop_with_capabilities_body(
                             own_steps = own_steps.saturating_add(1);
                             if let Some(u) = r.usage {
                                 has_own_usage = true;
+                                if long_context_above.is_some_and(|above| u.prompt_tokens > above) {
+                                    own_long_context = own_long_context.saturating_add(u.into());
+                                }
                                 own_usage.prompt_tokens =
                                     own_usage.prompt_tokens.saturating_add(u.prompt_tokens);
                                 own_usage.completion_tokens =
@@ -3258,6 +3276,9 @@ async fn run_subagent_loop_with_capabilities_body(
         own_steps = own_steps.saturating_add(1);
         if let Some(u) = synth_reply.usage {
             has_own_usage = true;
+            if long_context_above.is_some_and(|above| u.prompt_tokens > above) {
+                own_long_context = own_long_context.saturating_add(u.into());
+            }
             own_usage.prompt_tokens = own_usage.prompt_tokens.saturating_add(u.prompt_tokens);
             own_usage.completion_tokens =
                 own_usage.completion_tokens.saturating_add(u.completion_tokens);
@@ -3394,6 +3415,7 @@ async fn run_subagent_loop_with_capabilities_body(
                 completion_tokens: own_usage.completion_tokens,
                 cached_tokens: own_usage.cached_tokens,
                 cache_write_tokens: own_usage.cache_write_tokens,
+                long_context: own_long_context,
                 llm_ms: own_llm_ms,
             })
             .await;

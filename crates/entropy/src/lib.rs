@@ -78,7 +78,7 @@ pub use checkpoint::{
     diff_git_trees, diff_turn_at, diff_turn_at_in, restore_git_tree_snapshot,
 };
 pub use config::{
-    BudgetConfig, CompactionConfig, CustomModelPricing, CustomToolConfig, DEFAULT_MAX_CONVERSATION_WIDTH,
+    BudgetConfig, CompactionConfig, CustomLongContextPricing, CustomModelPricing, CustomToolConfig, DEFAULT_MAX_CONVERSATION_WIDTH,
     EntropyConfig, KeybindingSpec, LoadedConfig, McpOAuthConfig,
     ApprovalsReviewer, ClassifierConfig, McpServerConfig, ModesConfig, OracleConfig,
     ProfileConfig, ProjectConfigSplit,
@@ -94,7 +94,7 @@ pub use config::settings::{
     resolve_setting, write_user_setting,
 };
 pub use context::{
-    ANTHROPIC_1M_SOFT_COMPACT_TOKENS, COMPACT_TARGET_FRACTION, CompactionPlan, ContextBudget,
+    ANTHROPIC_1M_SOFT_COMPACT_TOKENS, price_tier_compaction_cap, COMPACT_TARGET_FRACTION, CompactionPlan, ContextBudget,
     PruneReport, PruneState, TokenCalibrator, parse_compaction_buffer, plan_compaction_for_budget,
 };
 pub use doctor::{AuditFinding, AuditSeverity, AuditSourceSummary, DoctorReport, audit_workspace};
@@ -157,7 +157,7 @@ pub use mentions::{
 };
 pub use models::{
     BUILTIN_HARNESS_PRESETS, BUILTIN_PROVIDERS, CacheWarmingMode, ExternalHarnessKind,
-    ExternalHarnessPreset, ExternalHarnessSpec, ModelInfo, ModelLoadStatus, ModelPricing,
+    ExternalHarnessPreset, ExternalHarnessSpec, ModelInfo, ModelLoadStatus, LongContextPricing, ModelPricing, UsageTokens,
     ProviderPreset, ReasoningEffort, ReasoningSummary, RequestOverrides, SamplingOverrides,
     TextVerbosity,
     WireProtocol, completions_url, default_stream_idle_timeout, endpoint_url, estimate_cost_usd,

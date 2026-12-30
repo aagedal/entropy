@@ -591,6 +591,11 @@ pub struct CompactionConfig {
     /// background before hitting the hard compaction threshold so turns don't stall.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<bool>,
+    /// Resolved at runtime (never read from or written to `config.toml`): prompt size above which
+    /// the active model is billed at a long-context price tier. Auto-compaction stays just below
+    /// it unless `max_tokens` is set. See [`crate::config::EntropyConfig::effective_compaction_for`].
+    #[serde(skip)]
+    pub price_tier_tokens: Option<u64>,
 }
 
 impl CompactionConfig {
@@ -633,6 +638,20 @@ impl CompactionConfig {
         if other.background.is_some() {
             self.background = other.background;
         }
+        if other.price_tier_tokens.is_some() {
+            self.price_tier_tokens = other.price_tier_tokens;
+        }
+    }
+
+    /// `true` when the user set an explicit trigger (`auto_compact_at`, `buffer`, or a non-zero
+    /// `max_tokens`) or the model has a long-context price tier, i.e. when an external harness
+    /// should be told Entropy's threshold rather than keep its own default.
+    pub fn has_threshold_override(&self) -> bool {
+        let set = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+        set(&self.auto_compact_at)
+            || set(&self.buffer)
+            || self.max_tokens.is_some_and(|t| t > 0)
+            || (self.price_tier_tokens.is_some() && self.max_tokens != Some(0))
     }
 }
 
@@ -1287,21 +1306,60 @@ pub struct CustomModelPricing {
     /// Optional cache-write cost in USD per 1,000,000 tokens (defaults to `input_per_mtok`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_per_mtok: Option<f64>,
+    /// Optional long-context tier (`[model_pricing."<model>".long_context]`): requests whose
+    /// prompt exceeds `above_tokens` are billed entirely at these rates. A custom entry replaces
+    /// the built-in rate completely, so leave this out only if the model has no such tier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_context: Option<CustomLongContextPricing>,
+}
+
+/// Long-context tier of a custom `[model_pricing]` entry, in USD per 1,000,000 tokens.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct CustomLongContextPricing {
+    /// Prompt size (total input tokens) above which the tier applies to the whole request.
+    pub above_tokens: u64,
+    #[serde(default)]
+    pub input_per_mtok: f64,
+    #[serde(default)]
+    pub output_per_mtok: f64,
+    /// Defaults to the base cached-read rate scaled by the tier's input/base input ratio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_per_mtok: Option<f64>,
+    /// Defaults to the base cache-write rate scaled by the tier's input/base input ratio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_per_mtok: Option<f64>,
 }
 
 impl CustomModelPricing {
     pub fn to_model_pricing(self) -> crate::models::ModelPricing {
-        crate::models::ModelPricing {
-            input_per_mtok: self.input_per_mtok.max(0.0),
-            output_per_mtok: self.output_per_mtok.max(0.0),
-            cache_read_per_mtok: self
-                .cache_read_per_mtok
+        let base = crate::models::ModelPricing::flat(
+            self.input_per_mtok.max(0.0),
+            self.output_per_mtok.max(0.0),
+            self.cache_read_per_mtok
                 .unwrap_or(self.input_per_mtok)
                 .max(0.0),
-            cache_write_per_mtok: self
-                .cache_write_per_mtok
+            self.cache_write_per_mtok
                 .unwrap_or(self.input_per_mtok)
                 .max(0.0),
+        );
+        match self.long_context.filter(|t| t.above_tokens > 0) {
+            Some(t) => {
+                let mut priced = base.with_long_context(
+                    t.above_tokens,
+                    t.input_per_mtok.max(0.0),
+                    t.output_per_mtok.max(0.0),
+                );
+                if let Some(tier) = priced.long_context.as_mut() {
+                    if let Some(v) = t.cache_read_per_mtok {
+                        tier.cache_read_per_mtok = v.max(0.0);
+                    }
+                    if let Some(v) = t.cache_write_per_mtok {
+                        tier.cache_write_per_mtok = v.max(0.0);
+                    }
+                }
+                priced
+            }
+            None => base,
         }
     }
 }
