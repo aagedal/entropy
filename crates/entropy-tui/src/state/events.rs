@@ -255,7 +255,7 @@ impl AppState {
                         }
                     } else if role == "user" && !self.queued_turn_items.is_empty() {
                         // A queued steer/follow-up has been injected into the transcript.
-                        self.queued_turn_items.remove(0);
+                        super::pop_consumed_queued_item(&mut self.queued_turn_items, &message);
                     }
                     self.chat.messages.push(message);
                     if self.auto_follow {

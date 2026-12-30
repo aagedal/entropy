@@ -41,7 +41,7 @@ pub use tools_inspect::{
     ParsedToolInstructions, ToolInspectState, extract_schema_params, extract_tool_instructions,
 };
 pub use tree::{build_session_tree, filtered_models, filtered_providers};
-pub(crate) use types::merge_queued_prompts;
+pub(crate) use types::{merge_queued_prompts, pop_consumed_queued_item};
 pub use types::{
     ActiveSubagent, AgentDetailView, ApplyEventOutcome, BashCommandStatus, CliConfigOverrides,
     CommandAction, CommandDetailView, CommandViewItem, MainAgentActivity, McpAddForm,

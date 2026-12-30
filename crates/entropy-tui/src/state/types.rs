@@ -1456,6 +1456,30 @@ impl QueuedTurnItem {
     }
 }
 
+/// Removes the queued steer/follow-up that a just-injected user `message` corresponds to.
+/// Follow-ups are only removed when their payload text matches, so engine-generated user nudges
+/// never drop a still-queued follow-up (whose payload "send now" would otherwise lose).
+pub(crate) fn pop_consumed_queued_item(items: &mut Vec<QueuedTurnItem>, message: &Value) {
+    let Some(first) = items.first() else {
+        return;
+    };
+    if let Some(payload) = &first.follow_up {
+        let text = match &message["content"] {
+            Value::String(s) => s.as_str(),
+            Value::Array(parts) => parts
+                .iter()
+                .find(|p| p["type"] == "text" && p.get("entropy_meta").is_none())
+                .and_then(|p| p["text"].as_str())
+                .unwrap_or(""),
+            _ => "",
+        };
+        if text != payload.text {
+            return;
+        }
+    }
+    items.remove(0);
+}
+
 /// Joins prompt fragments (queued follow-ups first, then the live draft) into one message,
 /// skipping blank parts and capping images at `MAX_IMAGES_PER_MESSAGE`.
 pub(crate) fn merge_queued_prompts(parts: impl IntoIterator<Item = QueuedPrompt>) -> QueuedPrompt {

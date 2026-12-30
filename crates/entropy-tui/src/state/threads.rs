@@ -1083,7 +1083,7 @@ impl AppState {
                         }
                     }
                 } else if role == "user" && !bg.queued_turn_items.is_empty() {
-                    bg.queued_turn_items.remove(0);
+                    super::pop_consumed_queued_item(&mut bg.queued_turn_items, &message);
                 }
                 bg.chat.messages.push(message);
             }

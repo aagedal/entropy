@@ -6195,6 +6195,36 @@ mod composer_ergonomics {
     }
 
     #[test]
+    fn engine_user_nudges_do_not_pop_queued_follow_ups() {
+        let follow_up = |text: &str| {
+            QueuedTurnItem::follow_up(
+                text.into(),
+                QueuedPrompt {
+                    text: text.into(),
+                    images: Vec::new(),
+                },
+            )
+        };
+        let mut items = vec![follow_up("run tests"), follow_up("then lint")];
+        // An engine-generated user nudge leaves the queued follow-ups alone…
+        pop_consumed_queued_item(&mut items, &json!({"role": "user", "content": "Please act now."}));
+        assert_eq!(items.len(), 2);
+        // …while the matching injected follow-up (plain or multimodal) is removed.
+        pop_consumed_queued_item(&mut items, &json!({"role": "user", "content": "run tests"}));
+        assert_eq!(items.len(), 1);
+        pop_consumed_queued_item(
+            &mut items,
+            &json!({"role": "user", "content": [{"type": "text", "text": "then lint"}]}),
+        );
+        assert!(items.is_empty());
+        // Steers are matched positionally as before (previews may be truncated).
+        let mut items = vec![QueuedTurnItem::steer("focus…".into()), follow_up("later")];
+        pop_consumed_queued_item(&mut items, &json!({"role": "user", "content": "focus on the parser"}));
+        assert_eq!(items.len(), 1);
+        assert!(!items[0].is_steer);
+    }
+
+    #[test]
     fn cleared_draft_is_restored_by_up_on_empty_composer() {
         let mut state = test_state();
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
