@@ -919,7 +919,10 @@ impl Workspace {
         {
             return format!("Error: tool `{name}` is disabled in the active toolset.");
         }
-        let read_budget = max_inline_chars.unwrap_or(MAX_RESULT);
+        let defer_offload = max_inline_chars == Some(super::DEFER_OFFLOAD_INLINE_CAP);
+        let read_budget = max_inline_chars
+            .filter(|_| !defer_offload)
+            .unwrap_or(MAX_RESULT);
         let mut read_processed_paths: Option<Vec<String>> = None;
         let result = match name {
             "read" if ts.read => match self.read(&args, read_budget, cancel.clone()).await {
@@ -971,7 +974,13 @@ impl Workspace {
                     crate::attachments::append_tool_result_note(&mut text, &tail);
                 }
                 let head_pct = if name == "bash" { 20 } else { 60 };
-                if let Some(cap) = max_inline_chars {
+                if defer_offload {
+                    // A rewrite hook redacts this output first; the caller offloads afterwards.
+                    if !crate::attachments::is_encoded_tool_image(&text) {
+                        self.mask_text_for_offload(&mut text, secret_masker);
+                    }
+                    text
+                } else if let Some(cap) = max_inline_chars {
                     let cap = super::effective_tool_inline_cap(name, cap);
                     if !call_id.is_empty() {
                         if !crate::attachments::is_encoded_tool_image(&text) {
@@ -1058,7 +1067,11 @@ impl Workspace {
             .await
         {
             Ok(mut text) => {
-                if let Some(cap) = max_inline_chars {
+                if max_inline_chars == Some(super::DEFER_OFFLOAD_INLINE_CAP) {
+                    // A rewrite hook redacts this output first; the caller offloads afterwards.
+                    self.mask_text_for_offload(&mut text, secret_masker);
+                    text
+                } else if let Some(cap) = max_inline_chars {
                     let cap = super::effective_tool_inline_cap("bash", cap);
                     if !call_id.is_empty() {
                         if !crate::attachments::is_encoded_tool_image(&text) {

@@ -363,6 +363,47 @@ pub fn effective_tool_inline_cap(tool_name: &str, max_inline_chars: usize) -> us
     }
 }
 
+/// Sentinel `max_inline_chars` for [`Workspace::run_streaming_for_call_masked`] (and the
+/// unsandboxed `bash` retry): return the full secret-masked output without offloading it to a temp
+/// file, so `post-tool` rewrite (redaction) hooks see everything before any of it is written to
+/// disk or advertised to the model. The caller offloads the rewritten text itself via
+/// [`offload_tool_output_after_rewrite`].
+pub(crate) const DEFER_OFFLOAD_INLINE_CAP: usize = usize::MAX;
+
+/// Inline cap to request when executing `tool_name`: [`DEFER_OFFLOAD_INLINE_CAP`] when a rewrite
+/// hook applies (`rewrite`), else `inline_cap`. `read` / `lsp` enforce their own structured budget
+/// and are never offloaded, so they always keep `inline_cap`.
+pub(crate) fn exec_inline_cap(tool_name: &str, inline_cap: usize, rewrite: bool) -> usize {
+    if rewrite && !matches!(tool_name, "read" | "lsp") {
+        DEFER_OFFLOAD_INLINE_CAP
+    } else {
+        inline_cap
+    }
+}
+
+/// Offloads a tool result that ran with [`exec_inline_cap`] deferral, after `post-tool` rewrite
+/// hooks redacted it, applying the same per-tool cap and head/tail split the tool would have used.
+pub(crate) async fn offload_tool_output_after_rewrite(
+    text: String,
+    call_id: &str,
+    tool_name: &str,
+    inline_cap: usize,
+    workspace_root: Option<PathBuf>,
+) -> String {
+    if matches!(tool_name, "read" | "lsp") || call_id.is_empty() {
+        return text;
+    }
+    let head_pct = if tool_name == "bash" { 20 } else { 60 };
+    offload_if_large_for_workspace_with_head_pct_async(
+        text,
+        call_id.to_string(),
+        effective_tool_inline_cap(tool_name, inline_cap),
+        workspace_root,
+        head_pct,
+    )
+    .await
+}
+
 const MAX_OFFLOADED_REGISTRY_ENTRIES: usize = 256;
 
 struct OffloadedEntry {
