@@ -2536,3 +2536,64 @@ profile = "fast-local"
         "project [subagent]/[classifier] referencing global profile should not warn: {warnings:?}"
     );
 }
+
+#[test]
+fn terminal_signals_config_parses_merges_and_is_project_safe() {
+    let base: EntropyConfig = toml::from_str(
+        r#"
+[terminal]
+notifications = "osc777"
+title = false
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        base.terminal.notifications_method(),
+        TerminalNotifications::Osc777
+    );
+    assert!(!base.terminal.title_enabled(false));
+    assert!(base.terminal.progress_enabled(false));
+    assert!(
+        !base.terminal.progress_enabled(true),
+        "accessible mode defaults progress off"
+    );
+    assert!(base.terminal.program_status_enabled());
+
+    let mut merged = base.clone();
+    merged.merge(
+        toml::from_str::<EntropyConfig>("[terminal]\nprogress = false\nnotifications = \"OFF\"\n")
+            .unwrap(),
+    );
+    assert_eq!(
+        merged.terminal.notifications_method(),
+        TerminalNotifications::Off
+    );
+    assert_eq!(merged.terminal.title, Some(false));
+    assert_eq!(merged.terminal.progress, Some(false));
+
+    // Terminal signals are pure UI preferences, so untrusted project configs may set them.
+    let split = merged.split_safe_and_sensitive();
+    assert_eq!(split.safe.terminal, merged.terminal);
+    assert!(
+        split
+            .sensitive_items
+            .iter()
+            .all(|s| !s.contains("terminal"))
+    );
+
+    assert_eq!(TerminalNotifications::parse("bogus"), None);
+    let mut warnings = Vec::new();
+    let raw = "[terminal]\nnotifications = \"bogus\"\n";
+    let cfg: EntropyConfig = toml::from_str(raw).unwrap();
+    validate_config_warnings(raw, &cfg, None, "test", &mut warnings);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("[terminal] notifications")),
+        "{warnings:?}"
+    );
+    assert_eq!(
+        cfg.terminal.notifications_method(),
+        TerminalNotifications::Auto
+    );
+}

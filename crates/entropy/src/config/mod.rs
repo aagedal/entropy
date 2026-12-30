@@ -18,8 +18,8 @@ pub use trust::{
 pub use types::{
     ApprovalsReviewer, ClassifierConfig, CompactionConfig, CustomModelPricing, CustomToolConfig,
     DEFAULT_MAX_CONVERSATION_WIDTH, McpOAuthConfig, McpServerConfig, ModesConfig, OracleConfig,
-    ProfileConfig, ResolvedEndpointConfig, SubagentConfig, WebSearchConfig, WebSearchProviderKind,
-    format_headers_spec, parse_header_entry, parse_headers_spec, validate_profile_name,
+    ProfileConfig, ResolvedEndpointConfig, SubagentConfig, TerminalConfig, TerminalNotifications,
+    WebSearchConfig, WebSearchProviderKind, format_headers_spec, parse_header_entry, parse_headers_spec, validate_profile_name,
 };
 
 use std::collections::BTreeMap;
@@ -180,6 +180,10 @@ pub struct EntropyConfig {
     /// Screen-reader / accessible TUI mode (`"auto"`, `"on"`, or `"off"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen_reader: Option<String>,
+    /// Terminal attention signals (`[terminal]`: `notifications`, `title`, `progress`,
+    /// `program_status`) emitted by the interactive TUI.
+    #[serde(default, skip_serializing_if = "TerminalConfig::is_empty")]
+    pub terminal: TerminalConfig,
     /// Show the live Changed-Files Git panel in the docked right-hand sidebar (`/sidebar files`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_files_sidebar: Option<bool>,
@@ -327,6 +331,7 @@ impl std::fmt::Debug for EntropyConfig {
             welcome_animation_loop,
             vim_composer,
             screen_reader,
+            terminal,
             show_files_sidebar,
             model_pricing,
             macos_option_shortcuts,
@@ -397,6 +402,7 @@ impl std::fmt::Debug for EntropyConfig {
             .field("welcome_animation_loop", welcome_animation_loop)
             .field("vim_composer", vim_composer)
             .field("screen_reader", screen_reader)
+            .field("terminal", terminal)
             .field("show_files_sidebar", show_files_sidebar)
             .field("model_pricing", model_pricing)
             .field("macos_option_shortcuts", macos_option_shortcuts)
@@ -488,6 +494,7 @@ const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "welcome_animation_loop",
     "vim_composer",
     "screen_reader",
+    "terminal",
     "show_files_sidebar",
     "model_pricing",
     "macos_option_shortcuts",
@@ -564,6 +571,16 @@ fn validate_config_warnings(
     {
         warnings.push(format!(
             "Unrecognized `sandbox = \"{raw}\"` in {source_label} (expected \"off\", \"workspace\", or \"workspace-net\"; OS sandbox disabled)."
+        ));
+    }
+    if let Some(raw) = cfg
+        .terminal
+        .notifications
+        .as_deref()
+        .filter(|raw| TerminalNotifications::parse(raw).is_none())
+    {
+        warnings.push(format!(
+            "Unrecognized `[terminal] notifications = \"{raw}\"` in {source_label} (expected \"auto\", \"osc9\", \"osc777\", \"bell\", or \"off\"; using \"auto\")."
         ));
     }
     if cfg.post_edit_check_timeout_secs == Some(0) {
@@ -727,6 +744,7 @@ impl EntropyConfig {
         safe.welcome_animation_loop = self.welcome_animation_loop;
         safe.vim_composer = self.vim_composer;
         safe.screen_reader = self.screen_reader.clone();
+        safe.terminal = self.terminal.clone();
         safe.show_files_sidebar = self.show_files_sidebar;
         safe.model_pricing = self.model_pricing.clone();
         safe.macos_option_shortcuts = self.macos_option_shortcuts;
@@ -1881,6 +1899,7 @@ impl EntropyConfig {
         if other.screen_reader.is_some() {
             self.screen_reader = other.screen_reader;
         }
+        self.terminal.merge(other.terminal);
         if other.show_files_sidebar.is_some() {
             self.show_files_sidebar = other.show_files_sidebar;
         }
