@@ -2051,6 +2051,46 @@ impl AppState {
         now_expanded
     }
 
+    /// `Ctrl+T`: collapse / expand model reasoning blocks.
+    pub fn toggle_thinking_visibility(&mut self) {
+        self.show_thinking = !self.show_thinking;
+        self.transcript_selection = None;
+    }
+
+    /// `Ctrl+E` (empty composer): toggle compact vs. full tool cards.
+    pub fn toggle_expand_tools(&mut self) {
+        self.expand_tools = !self.expand_tools;
+        self.transcript_selection = None;
+    }
+
+    /// `F7`: collapse / restore the docked right-hand sidebars.
+    pub fn toggle_docked_sidebars(&mut self) {
+        self.sidebar_hidden = !self.sidebar_hidden;
+        self.transcript_selection = None;
+        self.set_toast(if self.sidebar_hidden {
+            "Docked sidebars hidden (F7 to restore)."
+        } else {
+            "Docked sidebars visible."
+        });
+    }
+
+    /// `Ctrl+R`: open reverse prompt-history search (or explain that history is empty).
+    pub fn open_history_search(&mut self) {
+        if self.composer.history.is_empty() {
+            self.set_toast("No prompt history yet.");
+        } else {
+            self.overlay = Some(Overlay::HistorySearch {
+                query: String::new(),
+                selected: 0,
+            });
+        }
+    }
+
+    /// `?` / `F1` / `/keys`: open the keyboard shortcuts viewer.
+    pub fn open_shortcuts_overlay(&mut self) {
+        self.overlay = Some(Overlay::Shortcuts { scroll: 0 });
+    }
+
     /// Explicitly stashes `draft` into the prompt stash (used by `/stash <draft>`).
     pub fn stash_text(&mut self, draft: &str) {
         let trimmed = draft.trim();

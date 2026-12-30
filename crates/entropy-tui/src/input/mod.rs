@@ -588,14 +588,12 @@ pub(crate) fn handle_key_event(
                 return LoopEffect::CopyLastResponse;
             }
             KeyCode::Char('t') => {
-                state.show_thinking = !state.show_thinking;
-                state.transcript_selection = None;
+                state.toggle_thinking_visibility();
                 return LoopEffect::None;
             }
             KeyCode::Char('e') => {
                 if state.composer.text.is_empty() {
-                    state.expand_tools = !state.expand_tools;
-                    state.transcript_selection = None;
+                    state.toggle_expand_tools();
                 } else {
                     state.composer.move_end();
                 }
@@ -607,14 +605,7 @@ pub(crate) fn handle_key_event(
                 return LoopEffect::None;
             }
             KeyCode::Char('r') if !(state.vim_composer_enabled && state.composer_vim_normal) => {
-                if state.composer.history.is_empty() {
-                    state.set_toast("No prompt history yet.");
-                } else {
-                    state.overlay = Some(Overlay::HistorySearch {
-                        query: String::new(),
-                        selected: 0,
-                    });
-                }
+                state.open_history_search();
                 return LoopEffect::None;
             }
             KeyCode::Char('u') => {
@@ -1161,19 +1152,13 @@ pub(crate) fn handle_key_event(
             }
         }
         KeyCode::F(1) => {
-            state.overlay = Some(Overlay::Shortcuts { scroll: 0 });
+            state.open_shortcuts_overlay();
         }
         KeyCode::F(6) => {
             state.open_commands_overlay();
         }
         KeyCode::F(7) => {
-            state.sidebar_hidden = !state.sidebar_hidden;
-            state.transcript_selection = None;
-            state.set_toast(if state.sidebar_hidden {
-                "Docked sidebars hidden (F7 to restore)."
-            } else {
-                "Docked sidebars visible."
-            });
+            state.toggle_docked_sidebars();
         }
         KeyCode::Char('?')
             if state.composer.text.is_empty()
@@ -1182,7 +1167,7 @@ pub(crate) fn handle_key_event(
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
         {
             state.last_esc_at = None;
-            state.overlay = Some(Overlay::Shortcuts { scroll: 0 });
+            state.open_shortcuts_overlay();
         }
         KeyCode::Char(ch) if is_text_char_modifiers(key.modifiers) => {
             state.last_esc_at = None;
