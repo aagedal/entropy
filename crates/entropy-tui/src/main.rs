@@ -4285,9 +4285,14 @@ pub(crate) fn submit_user_message(
     }
 
     if let Some(notice) = state.budget_block_notice() {
-        if state.composer.text.is_empty() && !text.is_empty() {
-            state.composer.insert_str(&text);
-            state.on_composer_edited();
+        // Never drop the blocked prompt: a queued/send-now message may arrive while the user is
+        // already typing the next draft, so prepend it like a cancelled queued prompt.
+        // (Images already moved into `pending_images` and stay there.)
+        if !text.is_empty() {
+            state.restore_queued_prompt_to_composer(crate::state::QueuedPrompt {
+                text: text.clone(),
+                images: Vec::new(),
+            });
         }
         state.push_notice(notice, true);
         return;

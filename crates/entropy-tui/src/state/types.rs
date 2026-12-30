@@ -1530,24 +1530,30 @@ impl QueuedTurnItem {
 /// Follow-ups are only removed when their payload text matches, so engine-generated user nudges
 /// never drop a still-queued follow-up (whose payload "send now" would otherwise lose).
 pub(crate) fn pop_consumed_queued_item(items: &mut Vec<QueuedTurnItem>, message: &Value) {
-    let Some(first) = items.first() else {
+    if items.is_empty() {
         return;
-    };
-    if let Some(payload) = &first.follow_up {
-        let text = match &message["content"] {
-            Value::String(s) => s.as_str(),
-            Value::Array(parts) => parts
-                .iter()
-                .find(|p| p["type"] == "text" && p.get("entropy_meta").is_none())
-                .and_then(|p| p["text"].as_str())
-                .unwrap_or(""),
-            _ => "",
-        };
-        if text != payload.text {
-            return;
-        }
     }
-    items.remove(0);
+    let text = match &message["content"] {
+        Value::String(s) => s.as_str(),
+        Value::Array(parts) => parts
+            .iter()
+            .find(|p| p["type"] == "text" && p.get("entropy_meta").is_none())
+            .and_then(|p| p["text"].as_str())
+            .unwrap_or(""),
+        _ => "",
+    };
+    // A follow-up whose payload matches is consumed wherever it sits: a steer sent just before
+    // the engine injected it may have been inserted ahead of it in the strip.
+    if let Some(idx) = items
+        .iter()
+        .position(|item| item.follow_up.as_ref().is_some_and(|p| p.text == text))
+    {
+        items.remove(idx);
+        return;
+    }
+    if items[0].follow_up.is_none() {
+        items.remove(0);
+    }
 }
 
 /// Joins prompt fragments (queued follow-ups first, then the live draft) into one message,

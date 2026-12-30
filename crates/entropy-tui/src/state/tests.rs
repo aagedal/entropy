@@ -6789,6 +6789,14 @@ mod composer_ergonomics {
         pop_consumed_queued_item(&mut items, &json!({"role": "user", "content": "focus on the parser"}));
         assert_eq!(items.len(), 1);
         assert!(!items[0].is_steer);
+        // A steer inserted ahead of an already-drained follow-up must not shield it: the
+        // follow-up's own message removes it, and the steer stays until injected.
+        let mut items = vec![QueuedTurnItem::steer("nudge".into()), follow_up("F1")];
+        pop_consumed_queued_item(&mut items, &json!({"role": "user", "content": "F1"}));
+        assert_eq!(items.len(), 1);
+        assert!(items[0].is_steer);
+        pop_consumed_queued_item(&mut items, &json!({"role": "user", "content": "nudge"}));
+        assert!(items.is_empty());
     }
 
     #[test]

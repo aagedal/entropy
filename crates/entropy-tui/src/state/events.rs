@@ -1605,6 +1605,9 @@ impl AppState {
                 self.busy_label = None;
                 self.turn_started_at = None;
                 self.step_started_at = None;
+                // Send-now pressed during compaction/handoff only stops that operation; never
+                // let the flag fire on a later turn's `TurnFinished`.
+                self.send_now_armed = false;
                 match result {
                     Ok(Some(_)) => {
                         if let Ok(reloaded) = self.store.load(&self.project_id, &chat_id) {
@@ -1642,6 +1645,9 @@ impl AppState {
                 self.busy_label = None;
                 self.turn_started_at = None;
                 self.step_started_at = None;
+                // Send-now pressed during compaction/handoff only stops that operation; never
+                // let the flag fire on a later turn's `TurnFinished`.
+                self.send_now_armed = false;
                 match result {
                     Ok(msg) => self.push_notice(msg, false),
                     Err(e) => self.push_notice(e, true),
@@ -1663,6 +1669,9 @@ impl AppState {
                 self.busy_label = None;
                 self.turn_started_at = None;
                 self.step_started_at = None;
+                // Send-now pressed during compaction/handoff only stops that operation; never
+                // let the flag fire on a later turn's `TurnFinished`.
+                self.send_now_armed = false;
                 match result {
                     Ok(handoff) => {
                         self.clear_chat_runtime_state(&source_chat_id);
@@ -2573,13 +2582,16 @@ impl AppState {
         // follow-up the engine consumed first has already left `queued_turn_items`).
         self.sessions.discard_queued_follow_ups(&self.chat.id);
         self.send_now_armed = true;
-        self.queued_compact = None;
+        let dropped_compact = self.queued_compact.take().is_some();
         self.sessions.stop(&self.chat.id);
-        let extra = match follow_ups {
+        let mut extra = match follow_ups {
             0 => String::new(),
             1 => " (merged with 1 queued follow-up)".into(),
             n => format!(" (merged with {n} queued follow-ups)"),
         };
+        if dropped_compact {
+            extra.push_str("; the queued /compact was cancelled");
+        }
         self.push_notice(
             format!("Stopping current turn — sending your message{extra} as soon as it ends…"),
             false,
