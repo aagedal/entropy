@@ -114,10 +114,17 @@ impl AppState {
             entropy::read_config_table(&EntropyConfig::project_path(&self.workspace_root))
                 .ok()
                 .flatten();
+        // What the loader actually merged from the project file: everything once trusted, only
+        // the safe split while sensitive keys are withheld (a project file that fails to parse
+        // as typed config is ignored entirely).
+        let project_applied = project
+            .as_ref()
+            .and_then(|t| entropy::applied_project_table(t, self.workspace_trust.is_untrusted()));
         let effective = self.config.to_toml_table().ok();
         let layers = SettingLayers {
             user: user.as_ref(),
             project: project.as_ref(),
+            project_applied: project_applied.as_ref(),
             effective: effective.as_ref(),
         };
         st.rows = SETTINGS

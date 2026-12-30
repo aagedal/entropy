@@ -90,8 +90,8 @@ pub use config::{
 };
 pub use config::settings::{
     ConfigTable, ResolvedSetting, SETTINGS, SettingApply, SettingDescriptor, SettingKind,
-    SettingLayers, SettingSource, SettingValue, filter_settings, find_setting, read_config_table,
-    resolve_setting, write_user_setting,
+    SettingLayers, SettingSource, SettingValue, applied_project_table, filter_settings, find_setting,
+    read_config_table, resolve_setting, write_user_setting,
 };
 pub use context::{
     ANTHROPIC_1M_SOFT_COMPACT_TOKENS, price_tier_compaction_cap, COMPACT_TARGET_FRACTION, CompactionPlan, ContextBudget,
