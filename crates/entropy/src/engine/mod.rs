@@ -9,8 +9,10 @@ mod turn;
 mod tests;
 
 pub use compact::{
-    HandoffResult, compact_chat, compact_chat_with_config, compact_chat_with_focus, handoff_chat,
-    normalize_side_chat_history, side_chat_reply, side_chat_reply_with_masker,
+    HandoffResult, compact_chat, compact_chat_before, compact_chat_with_config,
+    estimate_compaction_usage,
+    compact_chat_with_focus, handoff_chat, normalize_side_chat_history, side_chat_reply,
+    side_chat_reply_with_masker,
 };
 pub use session::SessionManager;
 pub use sse::{
@@ -661,6 +663,38 @@ pub trait SubagentHandler: Send + Sync {
         call: ToolCall,
         cancel: watch::Receiver<bool>,
     ) -> Pin<Box<dyn Future<Output = String> + Send + '_>>;
+
+    /// Like [`Self::run`], additionally firing detached `subagent-stop` lifecycle hooks when the
+    /// sub-agent finishes. The default implementation fires once `run` returns (deriving
+    /// role/mode from the call arguments); handlers with background workers override it so the
+    /// hook fires when the worker actually finishes.
+    fn run_with_hooks(
+        &self,
+        chat_id: String,
+        call: ToolCall,
+        cancel: watch::Receiver<bool>,
+        hooks: Option<HookRunner>,
+    ) -> Pin<Box<dyn Future<Output = String> + Send + '_>> {
+        Box::pin(async move {
+            let probe = cancel.clone();
+            let out = self.run(chat_id, call.clone(), cancel).await;
+            if let Some(hooks) = hooks {
+                let req = crate::subagent::SubagentRequest::from_call(&call).ok();
+                let role = req.as_ref().map_or("subagent", |r| r.role.as_str());
+                let mode = req.as_ref().map_or("read_only", |r| r.mode.label());
+                let outcome = crate::hooks::subagent_outcome(&out, *probe.borrow());
+                let ctx =
+                    crate::hooks::subagent_stop_context(&call.id, role, mode, outcome, false, &out);
+                hooks.spawn_notify(
+                    crate::hooks::HookEvent::SubagentStop,
+                    Some(role),
+                    outcome,
+                    ctx,
+                );
+            }
+            out
+        })
+    }
 }
 
 /// Endpoint and credentials for one model call (OpenAI Chat Completions, Anthropic Messages,
@@ -831,7 +865,7 @@ pub struct TurnConfig {
     pub subagents: Option<Arc<dyn SubagentHandler>>,
     /// Additional tool providers (e.g. MCP servers and custom tools from `config.toml`).
     pub extra_tools: Vec<Arc<dyn ToolProvider>>,
-    /// Optional lifecycle hooks (`[[hooks]]`: `pre-tool`, `post-edit`, `post-tool`, `post-turn`).
+    /// Optional lifecycle hooks (`[[hooks]]`; see [`crate::hooks`] for the supported events).
     pub hooks: Option<HookRunner>,
     /// Context compaction buffer and background pre-compaction settings.
     pub compaction: CompactionConfig,
@@ -856,6 +890,9 @@ pub struct TurnConfig {
     /// to verify file edits with real build/test checks before stopping.
     pub persistent: bool,
     pub max_steps: usize,
+    /// Optional shared session spending tracker (`[budget]` / `--max-cost`). Every priced model
+    /// request is recorded; once the cap is reached the turn stops at the next step boundary.
+    pub spend: Option<Arc<crate::budget::SpendTracker>>,
 }
 
 impl TurnConfig {
@@ -887,7 +924,14 @@ impl TurnConfig {
             guardian_endpoint: None,
             persistent: false,
             max_steps: MAX_STEPS,
+            spend: None,
         }
+    }
+
+    /// Attaches a shared session [`crate::budget::SpendTracker`] enforcing a spending cap.
+    pub fn with_spend_tracker(mut self, spend: Option<Arc<crate::budget::SpendTracker>>) -> Self {
+        self.spend = spend;
+        self
     }
 
     pub fn with_guardian_endpoint(mut self, endpoint: Option<ModelEndpoint>) -> Self {

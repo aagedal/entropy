@@ -717,6 +717,79 @@ pub(crate) async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
 
 /// Builds a `tokio::process::Command` for spawning an external harness subprocess with piped stdio,
 /// isolated process group on Unix, stripped terminal-resume token, and `kill_on_drop(true)`.
+/// Codex config key for its auto-compaction trigger (tokens). Codex caps it at 90% of the window.
+pub(crate) const CODEX_AUTO_COMPACT_KEY: &str = "model_auto_compact_token_limit";
+/// Claude Code env var for the context size it compacts at (tokens, minimum 100k).
+pub(crate) const CLAUDE_AUTO_COMPACT_ENV: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
+const CLAUDE_AUTO_COMPACT_MIN: u64 = 100_000;
+
+/// Auto-compaction trigger (tokens) Entropy wants an external harness to use, or `None` to leave
+/// the harness on its own default: only when the user set a threshold (globally, per profile or
+/// per model) or the model has a long-context price tier.
+pub(crate) fn harness_compaction_threshold(
+    config: &entropy::EntropyConfig,
+    connection: &crate::connect::Connection,
+) -> Option<u64> {
+    let cfg = connection.effective_compaction(config);
+    if !cfg.has_threshold_override() || connection.context_window == 0 {
+        return None;
+    }
+    Some(
+        entropy::ContextBudget::for_window_and_wire(connection.context_window, connection.wire)
+            .with_compaction_config(&cfg)
+            .compact_threshold(),
+    )
+}
+
+/// Passes `threshold` to harnesses that expose an auto-compaction setting, unless the profile's
+/// own `args` / `env` already set it:
+/// - Codex: `-c model_auto_compact_token_limit=<tokens>` ahead of the subcommand.
+/// - Claude Code: `CLAUDE_CODE_AUTO_COMPACT_WINDOW=<tokens>` (raised to its 100k minimum).
+///
+/// ACP harnesses have no standard setting and are left unchanged.
+pub(crate) fn spec_with_compaction_threshold(
+    mut spec: ExternalHarnessSpec,
+    threshold: Option<u64>,
+) -> ExternalHarnessSpec {
+    let Some(tokens) = threshold.filter(|t| *t > 0) else {
+        return spec;
+    };
+    match spec.kind {
+        ExternalHarnessKind::Codex => {
+            if !spec.args.iter().any(|a| a.contains(CODEX_AUTO_COMPACT_KEY)) {
+                let mut args = vec!["-c".to_string(), format!("{CODEX_AUTO_COMPACT_KEY}={tokens}")];
+                args.append(&mut spec.args);
+                spec.args = args;
+            }
+        }
+        ExternalHarnessKind::ClaudeCode => {
+            let user_set = spec.env.contains_key(CLAUDE_AUTO_COMPACT_ENV)
+                || spec.args.iter().any(|a| a.starts_with("--autocompact"));
+            if !user_set {
+                spec.env.insert(
+                    CLAUDE_AUTO_COMPACT_ENV.to_string(),
+                    tokens.max(CLAUDE_AUTO_COMPACT_MIN).to_string(),
+                );
+            }
+        }
+        _ => {}
+    }
+    spec
+}
+
+/// `true` when Codex `args` name a subcommand, i.e. contain more than `-c key=value` overrides.
+pub(crate) fn codex_args_have_subcommand(args: &[String]) -> bool {
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "-c" || a == "--config" {
+            it.next();
+        } else if !(a.starts_with("--config=") || a.starts_with("-c=")) {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn build_harness_command(
     spec: &ExternalHarnessSpec,
     extra_args: &[String],

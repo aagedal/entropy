@@ -193,6 +193,7 @@ impl AppState {
         apply_reasoning_to_config(&self.connection, &mut to_save);
         to_save.show_thinking = Some(self.show_thinking);
         to_save.expand_tools = Some(self.expand_tools);
+        to_save.transcript_verbosity = Some(self.transcript_verbosity().as_str().to_string());
         if self.config.theme.is_some() {
             to_save.theme = self.config.theme.clone();
         }
@@ -305,8 +306,13 @@ impl AppState {
         if let Some(show) = merged.show_thinking {
             self.show_thinking = show;
         }
-        if let Some(expand) = merged.expand_tools {
-            self.expand_tools = expand;
+        if merged.transcript_verbosity.is_some() || merged.expand_tools.is_some() {
+            let verbosity = super::TranscriptVerbosity::from_config(
+                merged.transcript_verbosity.as_deref(),
+                merged.expand_tools,
+            );
+            self.expand_tools = verbosity == super::TranscriptVerbosity::Verbose;
+            self.group_tool_activity = verbosity == super::TranscriptVerbosity::Grouped;
         }
         if !cfg!(test) {
             crate::ui::reload_custom_themes();
@@ -411,6 +417,8 @@ impl AppState {
         }
         self.files_sidebar_enabled = merged.show_files_sidebar_enabled();
         self.config = merged;
+        self.sync_budget_from_config();
+        let keymap_reloaded = self.sync_keymap();
         self.slash_suggest_cache.borrow_mut().valid = false;
         let was_trusted = self.is_workspace_trusted();
         self.pending_trust = match (&loaded.trust, loaded.project) {
@@ -442,6 +450,9 @@ impl AppState {
             "Reloaded {} (changes active immediately; run `/provider` or `/mcp reconnect` if you changed endpoints or MCP servers).",
             path.display()
         );
+        if keymap_reloaded {
+            msg.push_str("\nKeybindings reloaded from `[keybindings]`.");
+        }
         if let Some(warn) = sandbox_warning {
             msg.push('\n');
             msg.push_str(&warn);
@@ -692,9 +703,7 @@ impl AppState {
     /// Returns a cached [`ContextBreakdown`] for `/status` Tab 1 so 12.5 Hz redraw ticks never
     /// repeat synchronous disk I/O or full transcript scans when nothing relevant changed.
     pub fn cached_context_breakdown(&self) -> ContextBreakdown {
-        let eff_comp = self
-            .config
-            .effective_compaction(self.connection.profile.as_deref());
+        let eff_comp = self.connection.effective_compaction(&self.config);
         let key = super::StatusBreakdownKey {
             chat_id: self.chat.id.clone(),
             message_count: self.chat.messages.len(),
@@ -746,9 +755,7 @@ impl AppState {
         if self.connection.external_harness.is_some() {
             return self.compute_external_context_breakdown();
         }
-        let eff_comp = self
-            .config
-            .effective_compaction(self.connection.profile.as_deref());
+        let eff_comp = self.connection.effective_compaction(&self.config);
         let budget = ContextBudget::for_window_and_wire(
             self.connection.context_window,
             self.connection.wire,
@@ -1680,7 +1687,11 @@ impl AppState {
                 CommandAction::McpReconnect
             }
             "keys" | "shortcuts" | "keybindings" | "?" => {
-                self.overlay = Some(Overlay::Shortcuts { scroll: 0 });
+                self.open_shortcuts_overlay();
+                CommandAction::None
+            }
+            "palette" | "command-palette" => {
+                self.open_command_palette();
                 CommandAction::None
             }
             "plan" => {
@@ -1891,6 +1902,10 @@ impl AppState {
                     );
                     CommandAction::SendPrompt(arg.to_string())
                 }
+            }
+            "budget" => {
+                self.handle_budget_command(rest);
+                CommandAction::None
             }
             "persistent" => {
                 let arg = rest.trim().to_ascii_lowercase();
@@ -2178,6 +2193,14 @@ impl AppState {
                     &self.workspace_trust,
                 );
                 self.push_notice(report.to_markdown(), false);
+                if !self.keymap.warnings.is_empty() {
+                    let mut keys_report = String::from("Keybindings (`[keybindings]`):");
+                    for warn in &self.keymap.warnings {
+                        keys_report.push_str("\n- ");
+                        keys_report.push_str(warn);
+                    }
+                    self.push_notice(keys_report, true);
+                }
                 CommandAction::None
             }
             "btw" | "side" => {
@@ -2378,6 +2401,8 @@ impl AppState {
                 self.push_notice("Distilling durable project lessons into `.entropy/MEMORY.md`…", false);
                 CommandAction::LearnMemory { focus }
             }
+            "init" => self.handle_init_command(rest),
+            "rename" | "title" => self.handle_rename_command(rest),
             "rewind" => {
                 self.open_rewind_overlay();
                 CommandAction::None
@@ -2960,6 +2985,34 @@ impl AppState {
                     }
                     return CommandAction::None;
                 }
+                // `/compact before <N> [focus]`: summarize only turns before turn #N (as numbered
+                // in the `Esc Esc` rewind picker), keeping turn #N onward verbatim.
+                let mut words = trimmed.splitn(3, char::is_whitespace);
+                if words
+                    .next()
+                    .is_some_and(|w| w.eq_ignore_ascii_case("before"))
+                    && let Some(turn_number) = words.next().and_then(|n| n.parse::<usize>().ok())
+                {
+                    let focus = words
+                        .next()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let turns = self.collect_rewind_turns();
+                    let Some(turn) = turns.iter().find(|t| t.turn_number == turn_number) else {
+                        self.push_notice(
+                            format!(
+                                "Usage: `/compact before <N> [focus]` with N in 1..={} (turn numbers as shown in `/rewind`).",
+                                turns.len().max(1)
+                            ),
+                            true,
+                        );
+                        return CommandAction::None;
+                    };
+                    return self
+                        .prepare_compact_before_turn(turn.message_index, focus)
+                        .unwrap_or(CommandAction::None);
+                }
                 let focus = (!trimmed.is_empty()).then(|| trimmed.to_string());
                 if self.busy {
                     if self.busy_label.as_deref() == Some("compacting…") {
@@ -2985,7 +3038,10 @@ impl AppState {
                 } else {
                     self.push_notice("Compacting earlier turns…", false);
                 }
-                CommandAction::Compact { focus }
+                CommandAction::Compact {
+                    focus,
+                    before_index: None,
+                }
             }
             "export" => {
                 if self.chat.messages.is_empty() && self.chat.compaction.is_none() {
@@ -3113,6 +3169,9 @@ impl AppState {
                 if self.busy {
                     self.push_notice("Wait for the current turn to finish before committing.", true);
                     return CommandAction::None;
+                }
+                if let Some(focus) = parse_commit_split_args(rest) {
+                    return self.handle_commit_split_command(focus);
                 }
                 let (stage_all, msg_raw) = if let Some(after) = rest
                     .strip_prefix("--all")
@@ -3455,6 +3514,24 @@ impl AppState {
                     self.set_toast(format!("Tool visibility: {}", vis.label()));
                     return CommandAction::None;
                 }
+                if let Some(verbosity) = match arg.to_ascii_lowercase().as_str() {
+                    "grouped" | "group" => Some(super::TranscriptVerbosity::Grouped),
+                    "normal" | "cards" => Some(super::TranscriptVerbosity::Normal),
+                    "verbose" => Some(super::TranscriptVerbosity::Verbose),
+                    _ => None,
+                } {
+                    self.set_transcript_verbosity(verbosity);
+                    self.set_toast(match verbosity {
+                        super::TranscriptVerbosity::Grouped => {
+                            "Tool activity: grouped (click a row or Ctrl+E to expand)"
+                        }
+                        super::TranscriptVerbosity::Normal => "Tool activity: one card per call",
+                        super::TranscriptVerbosity::Verbose => {
+                            "Tool activity: fully expanded cards"
+                        }
+                    });
+                    return CommandAction::None;
+                }
                 if arg.eq_ignore_ascii_case("compact") || arg.eq_ignore_ascii_case("expand") {
                     self.expand_tools = arg.eq_ignore_ascii_case("expand");
                     self.transcript_selection = None;
@@ -3501,7 +3578,7 @@ impl AppState {
                     };
                 }
                 self.push_notice(
-                    "Usage: `/tools` (open tools & presets overlay), `/tools <default|lean|minimal|read-only|chat-only|all-tools>`, or `/tools <all|errors|none|zen|compact|expand [id]>`.",
+                    "Usage: `/tools` (open tools & presets overlay), `/tools <default|lean|minimal|read-only|chat-only|all-tools>`, or `/tools <grouped|normal|verbose|all|errors|none|zen|compact|expand [id]>`.",
                     true,
                 );
                 CommandAction::None
@@ -3748,15 +3825,24 @@ impl AppState {
                     return CommandAction::EditConfig;
                 } else if matches!(rest.to_ascii_lowercase().as_str(), "project" | "save-project") {
                     self.save_project_config();
-                } else if !rest.is_empty() && !rest.eq_ignore_ascii_case("save") {
+                } else if rest.is_empty() || rest.eq_ignore_ascii_case("settings") {
+                    self.open_settings_overlay();
+                } else if !rest.eq_ignore_ascii_case("save") {
                     self.push_notice(
-                        "Usage: `/config [show | save | edit | project]`.",
+                        "Usage: `/config [show | save | edit | project]` (bare `/config` opens `/settings`).",
                         true,
                     );
                 } else if let Some(path) = path {
                     self.save_global_config_to(&path);
                 } else {
                     self.push_notice("Couldn't determine home directory for config.toml.", true);
+                }
+                CommandAction::None
+            }
+            "settings" | "preferences" | "prefs" => {
+                self.open_settings_overlay();
+                if let Some(Overlay::Settings(st)) = self.overlay.as_mut() {
+                    st.filter = rest.trim().to_string();
                 }
                 CommandAction::None
             }
@@ -4053,6 +4139,133 @@ impl AppState {
                 }
             }
         }
+    }
+
+    /// Whether the active mode/toolset can write files (refuses Plan mode, `--no-edits`, and
+    /// read-only/chat-only tool presets; minimal bash-only mode can still write via `bash`).
+    fn can_write_files(&self) -> bool {
+        if self.plan_mode || !self.capabilities.edits {
+            return false;
+        }
+        if self.connection.is_external_harness() {
+            return true;
+        }
+        let ts = self.effective_toolset();
+        ts.write || ts.edit || ts.apply_patch || (ts.bash && ts.is_bash_only())
+    }
+
+    /// `/init [focus]`: runs a normal agent turn that writes or improves `AGENTS.md`.
+    fn handle_init_command(&mut self, rest: &str) -> CommandAction {
+        if self.busy {
+            self.push_notice(
+                "Wait for the current turn to finish before running `/init`.",
+                true,
+            );
+            return CommandAction::None;
+        }
+        if !self.can_write_files() {
+            let why = if self.plan_mode {
+                "Plan mode is read-only — run `/build` (Shift+Tab) first"
+            } else {
+                "file edits are disabled in the current mode/toolset — enable `write`/`edit` via `/tools` first"
+            };
+            self.push_notice(
+                format!("`/init` needs to write `AGENTS.md`, but {why}."),
+                true,
+            );
+            return CommandAction::None;
+        }
+        let existing = entropy::workflows::existing_instruction_files(&self.workspace_root);
+        let focus = (!rest.trim().is_empty()).then(|| rest.trim());
+        let note = match existing.as_slice() {
+            [] => "Generating a starter `AGENTS.md` for this workspace…".to_string(),
+            files => format!(
+                "Found {} — the agent will improve it in place rather than overwrite.",
+                files
+                    .iter()
+                    .map(|f| format!("`{f}`"))
+                    .collect::<Vec<_>>()
+                    .join(" and ")
+            ),
+        };
+        self.push_notice(note, false);
+        CommandAction::SendPrompt(entropy::workflows::init_agents_md_prompt(&existing, focus))
+    }
+
+    /// `/rename [title]`: renames the current session, or drafts an AI title suggestion.
+    fn handle_rename_command(&mut self, rest: &str) -> CommandAction {
+        if self.busy {
+            self.push_notice(
+                "Wait for the current turn to finish before renaming this session.",
+                true,
+            );
+            return CommandAction::None;
+        }
+        let raw = rest.trim();
+        if raw.is_empty() {
+            let can_suggest = !self.connection.is_external_harness()
+                && self.connection.has_native_endpoint()
+                && self.connection.is_ready()
+                && !self.chat.messages.is_empty();
+            if !can_suggest {
+                self.push_notice(
+                    format!(
+                        "Current title: \"{}\". Usage: `/rename <title>` (run it without a title after chatting to get an AI suggestion).",
+                        self.chat.title
+                    ),
+                    false,
+                );
+                return CommandAction::None;
+            }
+            self.push_notice("Suggesting a session title…", false);
+            return CommandAction::SuggestChatTitle;
+        }
+        let Some(title) = entropy::workflows::sanitize_chat_title(raw) else {
+            self.push_notice(
+                "Usage: `/rename <title>` — the title cannot be empty.",
+                true,
+            );
+            return CommandAction::None;
+        };
+        self.chat.title = title.clone();
+        // Brand-new chats are persisted (with this title) on their first turn.
+        if !self.chat.messages.is_empty()
+            && let Err(e) = self.store.save(&mut self.chat)
+        {
+            self.push_notice(format!("Renamed in memory, but saving failed: {e:#}"), true);
+            return CommandAction::None;
+        }
+        self.push_notice(format!("Renamed session to \"{title}\"."), false);
+        CommandAction::None
+    }
+
+    /// `/commit split` / `/commit --split [guidance]`: validates the mode, then hands off to the
+    /// dispatcher, which snapshots the working tree and launches the split turn.
+    fn handle_commit_split_command(&mut self, focus: Option<String>) -> CommandAction {
+        if self.plan_mode {
+            self.push_notice(
+                "`/commit split` creates commits, but Plan mode is read-only — run `/build` (Shift+Tab) first.",
+                true,
+            );
+            return CommandAction::None;
+        }
+        if !self.connection.is_external_harness()
+            && (!self.capabilities.bash || !self.effective_toolset().bash)
+        {
+            self.push_notice(
+                "`/commit split` needs the `bash` tool to run git, but it is disabled in the current mode/toolset.",
+                true,
+            );
+            return CommandAction::None;
+        }
+        if self.connection.connecting || !self.connection.is_ready() {
+            self.push_notice(
+                "No model ready yet. Wait for the connection or run `/model` first.",
+                true,
+            );
+            return CommandAction::None;
+        }
+        CommandAction::CommitSplit { focus }
     }
 
     fn handle_import_skills(&mut self, args: &str) -> CommandAction {
@@ -4389,4 +4602,18 @@ fn split_quoted_args(raw: &str) -> Result<Vec<String>, String> {
         out.push(cur);
     }
     Ok(out)
+}
+
+/// Parses `/commit` arguments for split mode. Only the exact argument `split` or a leading
+/// `--split` flag (optionally followed by guidance) selects it, so `/commit split the parser`
+/// still commits with that literal message. Returns `Some(guidance)` for split mode.
+pub(super) fn parse_commit_split_args(rest: &str) -> Option<Option<String>> {
+    let rest = rest.trim();
+    if rest == "split" || rest == "--split" {
+        return Some(None);
+    }
+    let after = rest.strip_prefix("--split")?;
+    after
+        .starts_with(char::is_whitespace)
+        .then(|| Some(after.trim().to_string()).filter(|g| !g.is_empty()))
 }

@@ -2,7 +2,7 @@ use super::*;
 use entropy::ReasoningEffort;
 use serde_json::json;
 
-fn test_state() -> AppState {
+pub(super) fn test_state() -> AppState {
     static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!("entropy-tui-state-{}-{n}", std::process::id()));
@@ -932,7 +932,7 @@ fn async_event_generation_guards_checkpoint_cap_and_subagent_output_cap() {
     state.apply_event(TuiEvent::Connected {
         seq: 2,
         chat_id: None,
-        connection: stale_conn,
+        connection: Box::new(stale_conn),
     });
     assert_eq!(state.connection.model, "qwen3-coder");
 
@@ -1447,7 +1447,7 @@ fn trust_plan_mode_rewind_models_memory_and_provider_target_hardening() {
     state.apply_event(TuiEvent::Connected {
         seq: 1,
         chat_id: None,
-        connection: conn,
+        connection: Box::new(conn),
     });
     // Stale ModelsLoaded must be ignored without reverting the updated overlay.
     state.apply_event(TuiEvent::ModelsLoaded {
@@ -1922,6 +1922,16 @@ fn mutate_global_config_refuses_corrupt_toml_and_reload_applies_settings() {
     .unwrap_err();
     assert!(err.contains("couldn't be parsed"), "{err}");
     assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), broken);
+
+    // 1b. Slash-command persistence keeps the user's comments and formatting intact.
+    std::fs::write(&cfg_path, "# mine\nvim_composer = true # keep\n").unwrap();
+    super::mutate_global_config_file(&cfg_path, |cfg| {
+        cfg.max_conversation_width = Some(100);
+    })
+    .unwrap();
+    let kept = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(kept.starts_with("# mine\nvim_composer = true # keep\n"), "{kept}");
+    assert!(kept.contains("max_conversation_width = 100"), "{kept}");
 
     // 2. Valid global config mutates cleanly and hot-reloads into `AppState` while honoring CLI overrides.
     std::fs::write(
@@ -2494,7 +2504,7 @@ fn provider_model_and_reasoning_changes_persist_across_sessions() {
     state.apply_event(TuiEvent::Connected {
         seq: 1,
         chat_id: None,
-        connection: auto_conn,
+        connection: Box::new(auto_conn),
     });
     assert!(!state.persist_after_connect);
     // In-memory `state.config` mirrors the cleared endpoint so next spec resolves to auto-detect.
@@ -2573,7 +2583,7 @@ fn provider_model_and_reasoning_changes_persist_across_sessions() {
     state.apply_event(TuiEvent::Connected {
         seq: 2,
         chat_id: None,
-        connection: bogus_conn,
+        connection: Box::new(bogus_conn),
     });
     assert!(!state.persist_after_connect);
     assert_eq!(
@@ -4222,6 +4232,7 @@ fn stats_overlay_navigates_models_edits_local_cost_and_exports_csv_json() {
             completion_tokens: 60_000,
             cached_tokens: 100_000,
             cache_write_tokens: 0,
+            long_context: Default::default(),
             llm_ms: 8_000,
         })
         .unwrap();
@@ -4237,6 +4248,7 @@ fn stats_overlay_navigates_models_edits_local_cost_and_exports_csv_json() {
             completion_tokens: 20_000,
             cached_tokens: 120_000,
             cache_write_tokens: 20_000,
+            long_context: Default::default(),
             llm_ms: 5_000,
         })
         .unwrap();
@@ -5428,7 +5440,7 @@ fn multi_thread_connection_events_composer_undo_state_race_rewind_and_followup_i
     state.apply_event(TuiEvent::Connected {
         seq: 10,
         chat_id: Some(thread_a.clone()),
-        connection: conn_a,
+        connection: Box::new(conn_a),
     });
     assert_eq!(state.connection.model, "thread-b-model");
     assert_eq!(
@@ -5670,7 +5682,7 @@ fn multi_thread_connect_persist_profile_toolset_and_web_search_status_stay_isola
     state.apply_event(TuiEvent::Connected {
         seq: seq_a,
         chat_id: Some(thread_a.clone()),
-        connection: bg_conn_updated,
+        connection: Box::new(bg_conn_updated),
     });
     assert!(
         !state.pending_connect_persist.contains_key(&seq_a),
@@ -5750,7 +5762,7 @@ fn multithread_startup_broadcast_minimal_auto_allow_external_followup_and_endpoi
     state.apply_event(TuiEvent::Connected {
         seq: 1,
         chat_id: None,
-        connection: startup_conn,
+        connection: Box::new(startup_conn),
     });
     assert!(
         state
@@ -6068,4 +6080,1193 @@ fn plan_explicit_args_vim_normal_global_keys_empty_ask_user_custom_and_stats_alt
     }
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn commit_split_parsing_keeps_literal_messages() {
+    assert_eq!(
+        super::commands::parse_commit_split_args("split"),
+        Some(None)
+    );
+    assert_eq!(
+        super::commands::parse_commit_split_args(" --split "),
+        Some(None)
+    );
+    assert_eq!(
+        super::commands::parse_commit_split_args("--split keep docs separate"),
+        Some(Some("keep docs separate".into()))
+    );
+    assert_eq!(
+        super::commands::parse_commit_split_args("split the parser"),
+        None
+    );
+    assert_eq!(super::commands::parse_commit_split_args("splitting"), None);
+    assert_eq!(super::commands::parse_commit_split_args("--splitx"), None);
+    assert_eq!(super::commands::parse_commit_split_args(""), None);
+
+    let mut state = test_state();
+    assert!(matches!(
+        state.handle_slash_command("/commit split"),
+        CommandAction::CommitSplit { focus: None }
+    ));
+    assert!(matches!(
+        state.handle_slash_command("/commit --split tests first"),
+        CommandAction::CommitSplit { focus: Some(ref f) } if f == "tests first"
+    ));
+    // A literal message starting with "split" still commits normally.
+    assert!(matches!(
+        state.handle_slash_command("/commit split the parser module"),
+        CommandAction::GitCommit { message: Some(ref m), stage_all: None } if m == "split the parser module"
+    ));
+    assert!(matches!(
+        state.handle_slash_command("/commit --all split"),
+        CommandAction::GitCommit { message: Some(ref m), stage_all: Some(true) } if m == "split"
+    ));
+
+    state.plan_mode = true;
+    assert!(matches!(
+        state.handle_slash_command("/commit split"),
+        CommandAction::None
+    ));
+    let last = state.notices.last().unwrap();
+    assert!(
+        last.is_error && last.text.contains("Plan mode"),
+        "{}",
+        last.text
+    );
+    state.plan_mode = false;
+
+    state.capabilities.bash = false;
+    assert!(matches!(
+        state.handle_slash_command("/commit split"),
+        CommandAction::None
+    ));
+    assert!(state.notices.last().unwrap().text.contains("bash"));
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn commit_split_turn_finish_arms_verification_only_for_its_turn() {
+    let mut state = test_state();
+    let pending = CommitSplitPending {
+        chat_id: state.chat.id.clone(),
+        turn_id: 42,
+        workspace_seq: state.workspace_seq,
+        root: state.workspace_root.clone(),
+        snapshot: entropy::git::WorkingTreeSnapshot {
+            head: None,
+            tree: "t".into(),
+            commit: "c".into(),
+        },
+    };
+    state.commit_split_pending = Some(pending);
+    state.apply_event(TuiEvent::TurnFinished {
+        project_id: state.project_id.clone(),
+        chat_id: state.chat.id.clone(),
+        turn_id: 7,
+        error: None,
+        checkpoint: None,
+        chat: None,
+    });
+    assert!(state.commit_split_pending.is_some());
+    assert!(state.commit_split_verify.is_none());
+    state.apply_event(TuiEvent::TurnFinished {
+        project_id: state.project_id.clone(),
+        chat_id: state.chat.id.clone(),
+        turn_id: 42,
+        error: None,
+        checkpoint: None,
+        chat: None,
+    });
+    assert!(state.commit_split_pending.is_none());
+    assert_eq!(
+        state.commit_split_verify.as_ref().map(|p| p.turn_id),
+        Some(42)
+    );
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn init_command_sends_focused_prompt_and_respects_read_only_modes() {
+    let mut state = test_state();
+    match state.handle_slash_command("/init build commands") {
+        CommandAction::SendPrompt(p) => {
+            assert!(p.contains("Create a new `AGENTS.md`"), "{p}");
+            assert!(p.ends_with("## User focus\nbuild commands"), "{p}");
+        }
+        other => panic!("expected SendPrompt, got {other:?}"),
+    }
+
+    std::fs::write(state.workspace_root.join("AGENTS.md"), "# Notes\n").unwrap();
+    match state.handle_slash_command("/init") {
+        CommandAction::SendPrompt(p) => {
+            assert!(p.contains("Improve the existing `AGENTS.md`"), "{p}")
+        }
+        other => panic!("expected SendPrompt, got {other:?}"),
+    }
+    assert!(
+        state
+            .notices
+            .last()
+            .unwrap()
+            .text
+            .contains("improve it in place")
+    );
+
+    state.plan_mode = true;
+    assert!(matches!(
+        state.handle_slash_command("/init"),
+        CommandAction::None
+    ));
+    let last = state.notices.last().unwrap();
+    assert!(
+        last.is_error && last.text.contains("Plan mode"),
+        "{}",
+        last.text
+    );
+    state.plan_mode = false;
+
+    state.toolset = entropy::ToolSet::from_preset(entropy::ToolPreset::ReadOnly);
+    state.toolset.bash = false;
+    assert!(matches!(
+        state.handle_slash_command("/init"),
+        CommandAction::None
+    ));
+    assert!(
+        state
+            .notices
+            .last()
+            .unwrap()
+            .text
+            .contains("file edits are disabled")
+    );
+
+    state.toolset = entropy::ToolSet::default();
+    state.busy = true;
+    assert!(matches!(
+        state.handle_slash_command("/init"),
+        CommandAction::None
+    ));
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn rename_command_sanitizes_persists_and_suggests() {
+    let mut state = test_state();
+    // Empty chat: no suggestion possible, show usage with the current title.
+    assert!(matches!(
+        state.handle_slash_command("/rename"),
+        CommandAction::None
+    ));
+    assert!(
+        state
+            .notices
+            .last()
+            .unwrap()
+            .text
+            .contains("Usage: `/rename <title>`")
+    );
+
+    // Renaming a brand-new chat only updates memory (persisted on the first turn).
+    assert!(matches!(
+        state.handle_slash_command("/rename   \"Draft  ideas\" "),
+        CommandAction::None
+    ));
+    assert_eq!(state.chat.title, "Draft ideas");
+    assert!(state.store.load(&state.project_id, &state.chat.id).is_err());
+
+    state
+        .chat
+        .messages
+        .push(json!({"role": "user", "content": "Fix the parser"}));
+    state.store.save(&mut state.chat).unwrap();
+    assert!(matches!(
+        state.handle_slash_command("/rename Parser\tfix\nignored"),
+        CommandAction::None
+    ));
+    assert_eq!(state.chat.title, "Parser fix");
+    let reloaded = state.store.load(&state.project_id, &state.chat.id).unwrap();
+    assert_eq!(reloaded.title, "Parser fix");
+
+    assert!(matches!(
+        state.handle_slash_command("/rename \"\""),
+        CommandAction::None
+    ));
+    assert!(state.notices.last().unwrap().is_error);
+    assert_eq!(state.chat.title, "Parser fix");
+
+    // With history and a native model, no argument asks for a suggestion.
+    assert!(matches!(
+        state.handle_slash_command("/rename"),
+        CommandAction::SuggestChatTitle
+    ));
+    let chat_id = state.chat.id.clone();
+    state.apply_event(TuiEvent::ChatTitleSuggested {
+        chat_id: chat_id.clone(),
+        result: Ok("Parser error recovery".into()),
+    });
+    assert_eq!(state.composer.text, "/rename Parser error recovery");
+    // An existing draft is kept; the suggestion goes into a notice instead.
+    state.apply_event(TuiEvent::ChatTitleSuggested {
+        chat_id: chat_id.clone(),
+        result: Ok("Other".into()),
+    });
+    assert_eq!(state.composer.text, "/rename Parser error recovery");
+    assert!(state.notices.last().unwrap().text.contains("/rename Other"));
+    state.apply_event(TuiEvent::ChatTitleSuggested {
+        chat_id,
+        result: Err("boom".into()),
+    });
+    assert!(state.notices.last().unwrap().is_error);
+
+    state.busy = true;
+    assert!(matches!(
+        state.handle_slash_command("/rename Later"),
+        CommandAction::None
+    ));
+    assert_eq!(state.chat.title, "Parser fix");
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+fn palette_ref(state: &AppState) -> &CommandPaletteState {
+    match &state.overlay {
+        Some(Overlay::Palette(p)) => p,
+        other => panic!("expected Overlay::Palette, got {other:?}"),
+    }
+}
+
+fn palette_select_key(state: &mut AppState, key: &str) {
+    let Some(Overlay::Palette(p)) = &mut state.overlay else {
+        panic!("palette not open");
+    };
+    let indices = p.filtered_indices();
+    p.selected = indices
+        .iter()
+        .position(|&i| p.entries[i].key == key)
+        .unwrap_or_else(|| panic!("palette entry `{key}` not visible for filter `{}`", p.filter));
+}
+
+fn test_custom_agent(name: &str) -> entropy::CustomAgent {
+    entropy::CustomAgent {
+        name: name.into(),
+        description: "Reviews code for bugs".into(),
+        instructions: String::new(),
+        mode: entropy::SubagentMode::default(),
+        profile: None,
+        model: None,
+        max_steps: None,
+        scope: entropy::AgentScope::Project,
+        path: std::path::PathBuf::from("reviewer.md"),
+    }
+}
+
+#[test]
+fn named_actions_have_unique_stable_ids_and_valid_slash_aliases() {
+    let mut seen = HashSet::new();
+    for action in crate::input::NAMED_ACTIONS {
+        assert!(seen.insert(action.id), "duplicate action id `{}`", action.id);
+        assert!(
+            action.id.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
+            "action id `{}` must be snake_case",
+            action.id
+        );
+        assert!(!action.label.is_empty() && !action.detail.is_empty());
+        if let Some(slash) = action.slash {
+            assert!(
+                super::composer::is_builtin_slash_command(slash),
+                "action `{}` aliases unknown slash command `/{slash}`",
+                action.id
+            );
+        }
+        assert!(crate::input::named_action(action.id).is_some());
+    }
+    for id in [
+        "toggle_plan_mode",
+        "open_provider_picker",
+        "open_model_picker",
+        "toggle_thinking",
+        "toggle_tool_cards",
+        "open_subagents",
+        "open_commands_view",
+        "toggle_sidebar",
+        "open_copy_picker",
+        "enter_copy_mode",
+        "open_transcript_search",
+        "open_rewind",
+        "open_theme_picker",
+    ] {
+        assert!(seen.contains(id), "missing named action `{id}`");
+    }
+}
+
+#[test]
+fn palette_lists_every_command_skill_agent_and_action_with_keys() {
+    let mut state = test_state();
+    state.skills = vec![entropy::Skill {
+        name: "release-notes".into(),
+        description: "Draft release notes from git log".into(),
+        instructions: String::new(),
+        scope: entropy::skills::SkillScope::Project,
+        path: std::path::PathBuf::from("SKILL.md"),
+    }];
+    let entries = state.build_palette_entries(&[test_custom_agent("reviewer")]);
+
+    // Every built-in slash command is reachable: as its own row or folded into a named action.
+    for &(name, ..) in super::composer::builtin_slash_commands() {
+        if name == "palette" {
+            assert!(!entries.iter().any(|e| e.key == "cmd:palette"));
+            continue;
+        }
+        let as_row = entries.iter().any(|e| e.key == format!("cmd:{name}"));
+        let as_action = crate::input::NAMED_ACTIONS
+            .iter()
+            .any(|a| a.slash == Some(name));
+        assert!(as_row ^ as_action, "`/{name}` must appear exactly once (row={as_row}, action={as_action})");
+    }
+
+    let plan = entries.iter().find(|e| e.key == "action:toggle_plan_mode").unwrap();
+    assert_eq!(plan.keys, "Shift+Tab");
+    assert_eq!(plan.hint, "/plan");
+    assert_eq!(plan.target, PaletteTarget::Action("toggle_plan_mode"));
+    let commands = entries.iter().find(|e| e.key == "action:open_commands_view").unwrap();
+    assert_eq!(commands.keys, "Ctrl+B / F6");
+
+    let goal = entries.iter().find(|e| e.key == "cmd:goal").unwrap();
+    assert_eq!(goal.target, PaletteTarget::Insert("/goal ".into()));
+    let status = entries.iter().find(|e| e.key == "cmd:status").unwrap();
+    assert_eq!(status.target, PaletteTarget::Run("/status".into()));
+    assert!(status.keys.is_empty());
+
+    let skill = entries.iter().find(|e| e.key == "skill:release-notes").unwrap();
+    assert_eq!(skill.kind, PaletteKind::Skill);
+    assert_eq!(skill.target, PaletteTarget::Run("/release-notes".into()));
+    let agent = entries.iter().find(|e| e.key == "agent:reviewer").unwrap();
+    assert_eq!(agent.kind, PaletteKind::Agent);
+    assert_eq!(agent.target, PaletteTarget::Insert("/agent reviewer ".into()));
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn palette_fuzzy_ranking_prefers_prefix_then_words_then_descriptions_then_subsequence() {
+    let state = test_state();
+    let entries = state.build_palette_entries(&[]);
+    let top = |filter: &str| -> String {
+        let palette = CommandPaletteState {
+            entries: entries.clone(),
+            filter: filter.into(),
+            selected: 0,
+        };
+        let indices = palette.filtered_indices();
+        palette.entries[indices[0]].key.clone()
+    };
+    // Slash alias prefix of an action.
+    assert_eq!(top("model"), "action:open_model_picker");
+    assert_eq!(top("/mod"), "action:open_model_picker");
+    // Plain command prefix.
+    assert_eq!(top("/goal"), "cmd:goal");
+    assert_eq!(top("stat"), "cmd:status");
+    // Word prefix inside an action label.
+    assert_eq!(top("thinking"), "action:toggle_thinking");
+    // Keybinding text and multi-word queries.
+    assert_eq!(top("shift+tab"), "action:toggle_plan_mode");
+    assert_eq!(top("expand tool"), "action:toggle_tool_cards");
+    // Subsequence fallback.
+    assert_eq!(top("rwnd"), "action:open_rewind");
+    // No match.
+    let palette = CommandPaletteState {
+        entries,
+        filter: "zzqqxx".into(),
+        selected: 0,
+    };
+    assert!(palette.filtered_indices().is_empty());
+    assert!(palette.selected_entry().is_none());
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[tokio::test]
+async fn ctrl_p_opens_palette_unless_autocomplete_popup_is_open() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use tokio::sync::mpsc;
+
+    let mut state = test_state();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let ctrl_p = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
+
+    // With a `/` popup open, Ctrl+P keeps navigating the popup.
+    state.composer.insert_str("/co");
+    state.on_composer_edited();
+    assert!(state.has_slash_suggestions());
+    crate::input::handle_key_event(&mut state, ctrl_p, &tx);
+    assert!(state.overlay.is_none());
+    assert!(state.slash_navigated);
+
+    // Otherwise it opens the palette (also while a turn is busy), keeping the draft intact.
+    state.composer.clear();
+    state.composer.insert_str("draft text");
+    state.on_composer_edited();
+    state.busy = true;
+    crate::input::handle_key_event(&mut state, ctrl_p, &tx);
+    assert!(palette_ref(&state).entries.len() > 60);
+    assert_eq!(state.composer.text, "draft text");
+
+    // `/palette` opens it too.
+    state.overlay = None;
+    let action = state.handle_slash_command("/palette");
+    assert!(matches!(action, CommandAction::None));
+    assert!(matches!(state.overlay, Some(Overlay::Palette(_))));
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[tokio::test]
+async fn palette_enter_runs_actions_commands_and_inserts_arg_commands() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use tokio::sync::mpsc;
+
+    let mut state = test_state();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    let type_str = |state: &mut AppState, s: &str| {
+        for ch in s.chars() {
+            crate::input::handle_key_event(state, key(KeyCode::Char(ch)), &tx);
+        }
+    };
+
+    // Action: same code path as Ctrl+T, and works while busy.
+    state.busy = true;
+    let before = state.show_thinking;
+    state.open_command_palette();
+    type_str(&mut state, "thinking");
+    palette_select_key(&mut state, "action:toggle_thinking");
+    crate::input::handle_key_event(&mut state, key(KeyCode::Enter), &tx);
+    assert!(state.overlay.is_none());
+    assert_eq!(state.show_thinking, !before);
+    state.busy = false;
+
+    // Action that opens another overlay (Shift+Tab equivalent flips Plan mode).
+    let plan_before = state.plan_mode;
+    state.open_command_palette();
+    palette_select_key(&mut state, "action:toggle_plan_mode");
+    crate::input::handle_key_event(&mut state, key(KeyCode::Enter), &tx);
+    assert_eq!(state.plan_mode, !plan_before);
+
+    // Argument-free command runs immediately.
+    state.open_command_palette();
+    type_str(&mut state, "/status");
+    palette_select_key(&mut state, "cmd:status");
+    crate::input::handle_key_event(&mut state, key(KeyCode::Enter), &tx);
+    assert!(matches!(state.overlay, Some(Overlay::Status { .. })));
+    state.overlay = None;
+
+    // Command needing an argument is inserted into the composer with the cursor at the end.
+    state.composer.insert_str("old draft");
+    state.open_command_palette();
+    type_str(&mut state, "goal");
+    palette_select_key(&mut state, "cmd:goal");
+    crate::input::handle_key_event(&mut state, key(KeyCode::Enter), &tx);
+    assert!(state.overlay.is_none());
+    assert_eq!(state.composer.text, "/goal ");
+    assert_eq!(state.composer.cursor, state.composer.text.len());
+    assert!(state.composer.undo(), "replaced draft must be recoverable with Ctrl+Z");
+    assert_eq!(state.composer.text, "old draft");
+
+    // Recently used entries rank first (most recent first), also within a filter tier.
+    assert_eq!(state.palette_mru[0], "cmd:goal");
+    assert_eq!(state.palette_mru[1], "cmd:status");
+    state.open_command_palette();
+    let palette = palette_ref(&state);
+    let order: Vec<&str> = palette
+        .filtered_indices()
+        .iter()
+        .take(4)
+        .map(|&i| palette.entries[i].key.as_str())
+        .collect();
+    assert_eq!(
+        order,
+        ["cmd:goal", "cmd:status", "action:toggle_plan_mode", "action:toggle_thinking"]
+    );
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[tokio::test]
+async fn palette_filter_editing_esc_paste_mouse_and_mru_cap() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use tokio::sync::mpsc;
+
+    let mut state = test_state();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let key = |code, mods| KeyEvent::new(code, mods);
+
+    state.open_command_palette();
+    assert!(crate::input::handle_overlay_paste(&mut state, "side  bar", &tx));
+    assert_eq!(palette_ref(&state).filter, "side bar");
+    crate::input::handle_key_event(&mut state, key(KeyCode::Char('w'), KeyModifiers::CONTROL), &tx);
+    assert_eq!(palette_ref(&state).filter, "side ");
+    crate::input::handle_key_event(&mut state, key(KeyCode::Backspace, KeyModifiers::NONE), &tx);
+    assert_eq!(palette_ref(&state).filter, "side");
+
+    // Navigation clamps to the filtered list.
+    crate::input::handle_key_event(&mut state, key(KeyCode::Char('u'), KeyModifiers::CONTROL), &tx);
+    assert!(palette_ref(&state).filter.is_empty());
+    crate::input::handle_key_event(&mut state, key(KeyCode::Down, KeyModifiers::NONE), &tx);
+    crate::input::handle_key_event(&mut state, key(KeyCode::Char('n'), KeyModifiers::CONTROL), &tx);
+    assert_eq!(palette_ref(&state).selected, 2);
+    crate::input::handle_key_event(&mut state, key(KeyCode::Char('p'), KeyModifiers::CONTROL), &tx);
+    assert_eq!(palette_ref(&state).selected, 1);
+    crate::input::handle_overlay_mouse_scroll(&mut state, false);
+    assert_eq!(palette_ref(&state).selected, 2);
+    crate::input::handle_key_event(&mut state, key(KeyCode::PageDown, KeyModifiers::NONE), &tx);
+    assert_eq!(palette_ref(&state).selected, 12);
+
+    // Esc clears a non-empty filter first, then closes.
+    crate::input::handle_key_event(&mut state, key(KeyCode::Char('x'), KeyModifiers::NONE), &tx);
+    crate::input::handle_key_event(&mut state, key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert!(palette_ref(&state).filter.is_empty());
+    crate::input::handle_key_event(&mut state, key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert!(state.overlay.is_none());
+
+    for i in 0..(PALETTE_MRU_CAP + 5) {
+        state.record_palette_use(&format!("cmd:{i}"));
+    }
+    state.record_palette_use("cmd:3");
+    assert_eq!(state.palette_mru.len(), PALETTE_MRU_CAP);
+    assert_eq!(state.palette_mru[0], "cmd:3");
+    assert_eq!(state.palette_mru.iter().filter(|k| *k == "cmd:3").count(), 1);
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+mod composer_ergonomics {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    fn finish_active_turn(state: &mut AppState) {
+        state.apply_event(TuiEvent::TurnFinished {
+            project_id: state.project_id.clone(),
+            chat_id: state.chat.id.clone(),
+            turn_id: 0,
+            error: None,
+            checkpoint: None,
+            chat: None,
+        });
+    }
+
+    #[test]
+    fn send_now_stops_turn_and_merges_queued_follow_ups_with_draft() {
+        let mut state = test_state();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (stop_rx, _steer_rx, mut follow_up_rx) = state
+            .sessions
+            .begin_turn(&state.chat.id, &state.project_id)
+            .unwrap();
+        state.busy = true;
+
+        // Nothing queued and an empty composer: send-now is a no-op (does not stop the turn).
+        crate::input::handle_key_event(&mut state, key(KeyCode::Char('x'), KeyModifiers::CONTROL), &tx);
+        assert!(!*stop_rx.borrow());
+        assert!(state.queued_prompt.is_none());
+
+        assert!(state.queue_follow_up("first follow-up"));
+        assert!(state.queue_follow_up("second follow-up"));
+        assert!(state.steer_running_turn_with_images("a steer", &[]));
+        state.composer.insert_str("final words");
+
+        // `Ctrl+Enter` (kitty protocol) and `Ctrl+X` share the send-now action.
+        crate::input::handle_key_event(&mut state, key(KeyCode::Enter, KeyModifiers::CONTROL), &tx);
+        assert!(*stop_rx.borrow(), "send-now must stop the running turn like Esc");
+        assert!(state.send_now_armed);
+        assert!(state.composer.text.is_empty());
+        assert_eq!(state.composer.history.last().map(String::as_str), Some("final words"));
+        assert_eq!(state.queued_prompt.as_ref().unwrap().text, "final words");
+        // The engine still holds the follow-ups but has been told to drop them on exit.
+        assert!(follow_up_rx.try_recv().is_ok());
+
+        // Once the turn has actually ended, withdrawn follow-ups (not steers) are merged in order
+        // ahead of the draft, ready for `flush_queued_work` to send as ONE message.
+        state.sessions.end_turn(&state.chat.id);
+        finish_active_turn(&mut state);
+        assert!(!state.busy);
+        assert!(!state.send_now_armed);
+        assert!(state.queued_turn_items.is_empty());
+        assert_eq!(
+            state.queued_prompt.as_ref().unwrap().text,
+            "first follow-up\n\nsecond follow-up\n\nfinal words"
+        );
+    }
+
+    #[test]
+    fn send_now_skips_follow_ups_already_consumed_and_restores_them_when_cancelled() {
+        let mut state = test_state();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_stop_rx, _steer_rx, _follow_up_rx) = state
+            .sessions
+            .begin_turn(&state.chat.id, &state.project_id)
+            .unwrap();
+        state.busy = true;
+        assert!(state.queue_follow_up("consumed by engine"));
+        assert!(state.queue_follow_up("still queued"));
+        state.composer.insert_str("draft");
+        crate::input::handle_key_event(&mut state, key(KeyCode::Char('x'), KeyModifiers::CONTROL), &tx);
+
+        // The engine injected the first follow-up before it saw the stop (FIFO event order).
+        state.apply_event(TuiEvent::Harness {
+            turn_id: 0,
+            event: HarnessEvent::Message {
+                chat: state.chat.id.clone(),
+                message: json!({"role": "user", "content": "consumed by engine"}),
+            },
+        });
+        assert_eq!(state.queued_turn_items.len(), 1);
+
+        // Esc cancels the pending send-now message back into the composer…
+        crate::input::handle_key_event(&mut state, key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        assert!(state.queued_prompt.is_none());
+        assert_eq!(state.composer.text, "draft");
+
+        // …and the withdrawn follow-up is restored there too instead of being lost or auto-sent.
+        state.sessions.end_turn(&state.chat.id);
+        finish_active_turn(&mut state);
+        assert!(state.queued_prompt.is_none());
+        assert_eq!(state.composer.expanded_text(), "still queued\n\ndraft");
+    }
+
+    #[test]
+    fn absorb_withdrawn_follow_ups_merges_or_returns_leftovers() {
+        let item = |text: &str| {
+            QueuedTurnItem::follow_up(
+                text.into(),
+                QueuedPrompt {
+                    text: text.into(),
+                    images: Vec::new(),
+                },
+            )
+        };
+        let mut pending = Some(QueuedPrompt {
+            text: "draft".into(),
+            images: Vec::new(),
+        });
+        let items = vec![QueuedTurnItem::steer("steer".into()), item("a"), item("b")];
+        assert!(absorb_withdrawn_follow_ups(&mut pending, items).is_none());
+        assert_eq!(pending.as_ref().unwrap().text, "a\n\nb\n\ndraft");
+
+        let mut cancelled = None;
+        let leftover = absorb_withdrawn_follow_ups(&mut cancelled, vec![item("a")]).unwrap();
+        assert_eq!(leftover.text, "a");
+        assert!(cancelled.is_none());
+        assert!(absorb_withdrawn_follow_ups(&mut cancelled, vec![QueuedTurnItem::steer("s".into())]).is_none());
+    }
+
+    #[test]
+    fn engine_user_nudges_do_not_pop_queued_follow_ups() {
+        let follow_up = |text: &str| {
+            QueuedTurnItem::follow_up(
+                text.into(),
+                QueuedPrompt {
+                    text: text.into(),
+                    images: Vec::new(),
+                },
+            )
+        };
+        let mut items = vec![follow_up("run tests"), follow_up("then lint")];
+        // An engine-generated user nudge leaves the queued follow-ups alone…
+        pop_consumed_queued_item(&mut items, &json!({"role": "user", "content": "Please act now."}));
+        assert_eq!(items.len(), 2);
+        // …while the matching injected follow-up (plain or multimodal) is removed.
+        pop_consumed_queued_item(&mut items, &json!({"role": "user", "content": "run tests"}));
+        assert_eq!(items.len(), 1);
+        pop_consumed_queued_item(
+            &mut items,
+            &json!({"role": "user", "content": [{"type": "text", "text": "then lint"}]}),
+        );
+        assert!(items.is_empty());
+        // Steers are matched positionally as before (previews may be truncated).
+        let mut items = vec![QueuedTurnItem::steer("focus…".into()), follow_up("later")];
+        pop_consumed_queued_item(&mut items, &json!({"role": "user", "content": "focus on the parser"}));
+        assert_eq!(items.len(), 1);
+        assert!(!items[0].is_steer);
+        // A steer inserted ahead of an already-drained follow-up must not shield it: the
+        // follow-up's own message removes it, and the steer stays until injected.
+        let mut items = vec![QueuedTurnItem::steer("nudge".into()), follow_up("F1")];
+        pop_consumed_queued_item(&mut items, &json!({"role": "user", "content": "F1"}));
+        assert_eq!(items.len(), 1);
+        assert!(items[0].is_steer);
+        pop_consumed_queued_item(&mut items, &json!({"role": "user", "content": "nudge"}));
+        assert!(items.is_empty());
+    }
+
+    #[test]
+    fn cleared_draft_is_restored_by_up_on_empty_composer() {
+        let mut state = test_state();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        state.composer.history = vec!["older prompt".into()];
+
+        // Esc clears a draft (including a collapsed large paste); Up brings it back intact.
+        let big_paste = (1..=8).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        state.composer.insert_str("review this: ");
+        state.composer.insert_paste(&big_paste);
+        let original_text = state.composer.text.clone();
+        let original_expanded = state.composer.expanded_text();
+        assert!(original_text.contains("[Pasted #1"));
+        crate::input::handle_key_event(&mut state, key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        assert!(state.composer.text.is_empty());
+        assert!(state.toast.as_ref().is_some_and(|(msg, ..)| msg.contains("↑ to restore")));
+        crate::input::handle_key_event(&mut state, key(KeyCode::Up, KeyModifiers::NONE), &tx);
+        assert_eq!(state.composer.text, original_text);
+        assert_eq!(state.composer.expanded_text(), original_expanded);
+        assert!(state.composer.history_idx.is_none());
+
+        // Ctrl+C on an idle composer also keeps the draft; the next Up falls back to history.
+        crate::input::handle_key_event(&mut state, key(KeyCode::Char('c'), KeyModifiers::CONTROL), &tx);
+        assert!(state.composer.text.is_empty());
+        crate::input::handle_key_event(&mut state, key(KeyCode::Up, KeyModifiers::NONE), &tx);
+        assert_eq!(state.composer.text, original_text);
+        state.composer.clear();
+        crate::input::handle_key_event(&mut state, key(KeyCode::Up, KeyModifiers::NONE), &tx);
+        assert_eq!(state.composer.text, "older prompt");
+
+        // Submitting a new prompt forgets the cleared draft.
+        let mut c = Composer::default();
+        c.insert_str("stale draft");
+        assert!(c.clear_recoverable());
+        c.insert_str("new prompt");
+        assert_eq!(c.take_and_record(), "new prompt");
+        assert!(!c.restore_cleared_draft());
+        // Whitespace-only drafts are not worth keeping.
+        c.insert_str("   ");
+        assert!(!c.clear_recoverable());
+        assert!(!c.restore_cleared_draft());
+    }
+
+    #[test]
+    fn slash_argument_completion_covers_subforms_and_new_commands() {
+        let mut state = test_state();
+        state.overlay = None;
+        let suggest = |state: &mut AppState, text: &str| -> Vec<String> {
+            state.composer.clear();
+            state.composer.insert_str(text);
+            state.slash_suggestions().into_iter().map(|s| s.insert).collect()
+        };
+
+        let think = suggest(&mut state, "/think ");
+        assert!(think.contains(&"/think high".to_string()));
+        assert!(think.contains(&"/think first ".to_string()));
+        assert!(think.contains(&"/think summary ".to_string()));
+        let first = suggest(&mut state, "/think first ");
+        assert!(first.contains(&"/think first xhigh".to_string()));
+        assert!(first.contains(&"/think first clear".to_string()));
+        assert_eq!(suggest(&mut state, "/think summary c"), vec!["/think summary concise"]);
+        // Tab on a partial subform fills it in and keeps completing.
+        state.composer.clear();
+        state.composer.insert_str("/think su");
+        let chosen = state.apply_slash_suggestion().unwrap();
+        assert!(chosen.needs_more_input);
+        assert_eq!(state.composer.text, "/think summary ");
+
+        assert_eq!(suggest(&mut state, "/fold "), vec!["/fold all", "/fold none"]);
+        assert_eq!(suggest(&mut state, "/check l"), vec!["/check lsp"]);
+        assert!(suggest(&mut state, "/check cargo check").is_empty());
+        assert_eq!(suggest(&mut state, "/web-search on b"), vec!["/web-search on brave"]);
+        assert_eq!(suggest(&mut state, "/web st"), vec!["/web-search status"]);
+        assert_eq!(suggest(&mut state, "/mcp "), vec!["/mcp auth ", "/mcp reconnect"]);
+        assert!(suggest(&mut state, "/agent ").contains(&"/agent list".to_string()));
+        assert!(suggest(&mut state, "/agent reviewer do the thing").is_empty());
+        // Table-driven commands keep their alias handling.
+        assert_eq!(suggest(&mut state, "/approve nev"), vec!["/approvals never"]);
+        assert_eq!(suggest(&mut state, "/minimal-context st"), vec!["/minimal status"]);
+    }
+}
+
+#[test]
+fn transcript_verbosity_resolves_config_and_toggles_grouping() {
+    use super::TranscriptVerbosity as V;
+    assert_eq!(V::from_config(None, None), V::Grouped);
+    assert_eq!(V::from_config(None, Some(false)), V::Grouped);
+    assert_eq!(
+        V::from_config(None, Some(true)),
+        V::Verbose,
+        "legacy expand_tools"
+    );
+    assert_eq!(V::from_config(Some("normal"), Some(true)), V::Normal);
+    assert_eq!(V::from_config(Some("bogus"), None), V::Grouped);
+
+    let mut state = test_state();
+    assert_eq!(state.transcript_verbosity(), V::Grouped);
+    assert!(state.activity_grouping_active());
+    // `Ctrl+E` expands everything; grouping comes back when toggled off again.
+    state.expand_tools = true;
+    assert_eq!(state.transcript_verbosity(), V::Verbose);
+    assert!(!state.activity_grouping_active());
+    state.expand_tools = false;
+    // Explicit tool filters and raw mode bypass grouping.
+    state.tool_visibility = ToolVisibility::HideSuccessful;
+    assert!(!state.activity_grouping_active());
+    let _ = state.handle_slash_command("/tools grouped");
+    assert_eq!(state.tool_visibility, ToolVisibility::ShowAll);
+    assert!(state.activity_grouping_active());
+    state.raw_mode = true;
+    assert!(!state.activity_grouping_active());
+    state.raw_mode = false;
+
+    assert!(state.toggle_activity_group(3));
+    let _ = state.handle_slash_command("/tools normal");
+    assert_eq!(state.transcript_verbosity(), V::Normal);
+    assert!(state.expanded_activity_groups.is_empty());
+    let _ = state.handle_slash_command("/tools verbose");
+    assert!(state.expand_tools && !state.group_tool_activity);
+}
+
+#[test]
+fn compact_before_turn_parses_validates_and_marks_compacted_turns() {
+    let mut state = test_state();
+    state.chat.messages = vec![
+        json!({ "role": "user", "content": "turn one" }),
+        json!({ "role": "assistant", "content": "ok one" }),
+        json!({ "role": "user", "content": "turn two" }),
+        json!({ "role": "assistant", "content": "ok two" }),
+        json!({ "role": "user", "content": "turn three" }),
+        json!({ "role": "assistant", "content": "ok three" }),
+    ];
+    let last_notice = |state: &AppState| {
+        state
+            .notices
+            .last()
+            .map(|n| n.text.clone())
+            .unwrap_or_default()
+    };
+
+    // `/compact before <N> [focus]` targets the user message of turn #N (rewind numbering).
+    match state.handle_slash_command("/compact before 3 keep the API notes") {
+        CommandAction::Compact {
+            focus,
+            before_index,
+        } => {
+            assert_eq!(before_index, Some(4));
+            assert_eq!(focus.as_deref(), Some("keep the API notes"));
+        }
+        other => panic!("expected partial compaction, got {other:?}"),
+    }
+    assert!(last_notice(&state).contains("turn #3 onward stays verbatim"));
+
+    // Turn #1 has nothing before it; out-of-range turns print usage.
+    assert!(matches!(
+        state.handle_slash_command("/compact before 1"),
+        CommandAction::None
+    ));
+    assert!(last_notice(&state).contains("Nothing to compact before turn #1"));
+    assert!(matches!(
+        state.handle_slash_command("/compact before 9"),
+        CommandAction::None
+    ));
+    assert!(last_notice(&state).contains("Usage: `/compact before <N>"));
+
+    // Plain focus text (even starting with "before") keeps the classic whole-history compaction.
+    match state.handle_slash_command("/compact before release, keep perf numbers") {
+        CommandAction::Compact {
+            focus,
+            before_index,
+        } => {
+            assert_eq!(before_index, None);
+            assert_eq!(focus.as_deref(), Some("before release, keep perf numbers"));
+        }
+        other => panic!("expected focused compaction, got {other:?}"),
+    }
+
+    // Once turns are behind the summary checkpoint the picker tags them and refuses to re-compact.
+    state.chat.set_compaction(2, "- summary".into());
+    let turns = state.collect_rewind_turns();
+    assert_eq!(
+        turns.iter().map(|t| t.compacted).collect::<Vec<_>>(),
+        vec![true, false, false]
+    );
+    assert!(state.prepare_compact_before_turn(2, None).is_none());
+    assert!(state.prepare_compact_before_turn(4, None).is_some());
+    state.busy = true;
+    assert!(state.prepare_compact_before_turn(4, None).is_none());
+}
+
+#[test]
+fn budget_command_sets_disables_resets_and_reports_unpriced_calls() {
+    let mut state = test_state();
+    state.config.budget.session_usd = Some(5.0);
+    state.sync_budget_from_config();
+    assert_eq!(state.spend.limit_usd(), Some(5.0));
+
+    state.handle_slash_command("/budget 2.50");
+    assert_eq!(state.spend.limit_usd(), Some(2.5));
+    assert!(state.notices.last().unwrap().text.contains("$2.50"));
+
+    // Config hot-reloads keep the runtime override.
+    state.sync_budget_from_config();
+    assert_eq!(state.spend.limit_usd(), Some(2.5));
+
+    state.handle_slash_command("/budget off");
+    assert_eq!(state.spend.limit_usd(), None);
+
+    state.handle_slash_command("/budget reset");
+    assert_eq!(state.spend.limit_usd(), Some(5.0));
+
+    state.spend.record_usd("mystery-model", false, None);
+    state.handle_slash_command("/budget");
+    let status = &state.notices.last().unwrap().text;
+    assert!(status.contains("$5.00"), "{status}");
+    assert!(status.contains("1 call unpriced"), "{status}");
+    assert!(status.contains("mystery-model"), "{status}");
+
+    state.handle_slash_command("/budget lots");
+    let usage = state.notices.last().unwrap();
+    assert!(usage.is_error && usage.text.contains("Usage: /budget"));
+}
+
+#[test]
+fn exhausted_budget_refuses_compact_without_starting_a_task() {
+    let mut state = test_state();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    state.handle_slash_command("/budget 1");
+    state.spend.record_usd("claude-sonnet-4-5", false, Some(1.5));
+    crate::input::start_compact_task(&mut state, None, &tx);
+    assert!(!state.busy, "no compaction task should start once the cap is exhausted");
+    let notice = state.notices.last().unwrap();
+    assert!(
+        notice.is_error && notice.text.contains("`/compact` not run"),
+        "{}",
+        notice.text
+    );
+}
+
+#[test]
+fn compaction_usage_estimate_counts_new_messages_previous_summary_and_output() {
+    let mut chat = entropy::Chat::new("proj");
+    for i in 0..6 {
+        chat.messages.push(serde_json::json!({"role": "user", "content": "x".repeat(400 + i)}));
+    }
+    let all = entropy::estimate_compaction_usage(&chat, 0, 6, 0, &"s".repeat(400));
+    let tail = entropy::estimate_compaction_usage(&chat, 4, 6, 0, &"s".repeat(400));
+    let with_prev = entropy::estimate_compaction_usage(&chat, 4, 6, 4_000, &"s".repeat(400));
+    assert!(all.prompt_tokens > tail.prompt_tokens);
+    assert_eq!(with_prev.prompt_tokens, tail.prompt_tokens + 1_000);
+    assert_eq!(all.completion_tokens, 100);
+    // Out-of-range indices are clamped instead of panicking.
+    let clamped = entropy::estimate_compaction_usage(&chat, 9, 99, 0, "");
+    assert_eq!(clamped.completion_tokens, 0);
+}
+
+#[test]
+fn exhausted_budget_blocks_prompts_and_footer_shows_spend_over_cap() {
+    let mut state = test_state();
+    // Local endpoint with no spend: the cap is irrelevant and stays out of the footer.
+    state.handle_slash_command("/budget 1");
+    assert!(crate::ui::footer_budget_label(&state).is_none());
+    assert!(state.budget_block_notice().is_none());
+
+    state.spend.record_usd("claude-sonnet-4-5", false, Some(0.6));
+    let (label, level) = crate::ui::footer_budget_label(&state).expect("budget label");
+    assert_eq!(label, "$0.600/$1.00");
+    assert_eq!(level, entropy::BudgetLevel::Warning);
+
+    state.spend.record_usd("claude-sonnet-4-5", false, Some(0.5));
+    let (_, level) = crate::ui::footer_budget_label(&state).unwrap();
+    assert_eq!(level, entropy::BudgetLevel::Exhausted);
+    let notice = state.budget_block_notice().expect("blocked");
+    assert!(notice.contains("/budget"), "{notice}");
+
+    state.handle_slash_command("/budget 5");
+    assert!(state.budget_block_notice().is_none(), "raising the cap unblocks prompts");
+}
+
+#[tokio::test]
+async fn keybindings_remap_unbind_and_live_reload_drive_key_dispatch() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use tokio::sync::mpsc;
+
+    let ctrl = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    let mut state = test_state();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    state.config.keybindings = serde_json::from_value(json!({
+        "open_commands_view": ["ctrl+shift+b", "f6"],
+        "open_subagents": "alt+a",
+        "toggle_sidebar": [],
+        "quit": "ctrl+shift+q",
+    }))
+    .unwrap();
+
+    // Live reload: the next key press picks up the edited `[keybindings]` table.
+    crate::input::handle_key_event(&mut state, ctrl('b'), &tx);
+    assert!(state.keymap.is_built_from(&state.config.keybindings));
+    assert!(state.overlay.is_none(), "Ctrl+B is no longer bound");
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(
+            KeyCode::Char('B'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ),
+        &tx,
+    );
+    assert!(matches!(state.overlay, Some(Overlay::Commands { .. })));
+    // The remapped chord also toggles the overlay closed again.
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(
+            KeyCode::Char('B'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ),
+        &tx,
+    );
+    assert!(state.overlay.is_none());
+
+    // Unbound default `Ctrl+A` on an empty composer no longer opens sub-agents; `Alt+A` does.
+    crate::input::handle_key_event(&mut state, ctrl('a'), &tx);
+    assert!(state.overlay.is_none());
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT),
+        &tx,
+    );
+    assert!(matches!(state.overlay, Some(Overlay::Agents { .. })));
+    state.overlay = None;
+
+    // `F7` is unbound: the sidebar state is unchanged.
+    let collapsed = state.sidebar_hidden;
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::F(7), KeyModifiers::NONE),
+        &tx,
+    );
+    assert_eq!(state.sidebar_hidden, collapsed);
+
+    // Default `Ctrl+Q` no longer quits; the remapped chord does.
+    crate::input::handle_key_event(&mut state, ctrl('q'), &tx);
+    assert!(!state.should_quit);
+
+    // The palette's key column shows the effective binding.
+    let entries = state.build_palette_entries(&[]);
+    let commands = entries
+        .iter()
+        .find(|e| e.key == "action:open_commands_view")
+        .unwrap();
+    assert_eq!(commands.keys, "Ctrl+Shift+B / F6");
+    let sidebar = entries
+        .iter()
+        .find(|e| e.key == "action:toggle_sidebar")
+        .unwrap();
+    assert!(sidebar.keys.is_empty());
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e.key == "action:open_command_palette")
+    );
+
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(
+            KeyCode::Char('Q'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ),
+        &tx,
+    );
+    assert!(state.should_quit);
+}
+
+#[tokio::test]
+async fn bound_actions_keep_composer_context_rules() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use tokio::sync::mpsc;
+
+    let ctrl = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    let mut state = test_state();
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    // `Ctrl+A` / `Ctrl+E` keep line start / end in a non-empty composer.
+    state.composer.insert_str("hello");
+    crate::input::handle_key_event(&mut state, ctrl('a'), &tx);
+    assert!(state.overlay.is_none());
+    assert_eq!(state.composer.cursor, 0);
+    crate::input::handle_key_event(&mut state, ctrl('e'), &tx);
+    assert_eq!(state.composer.cursor, 5);
+
+    // Plain-character bindings (`?`) are typed when the composer has text…
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE),
+        &tx,
+    );
+    assert_eq!(state.composer.text, "hello?");
+    assert!(state.overlay.is_none());
+    // …and open the shortcuts viewer when it is empty.
+    state.composer.clear();
+    state.on_composer_edited();
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('?'), KeyModifiers::SHIFT),
+        &tx,
+    );
+    assert!(matches!(state.overlay, Some(Overlay::Shortcuts { .. })));
+    state.overlay = None;
+
+    // `Ctrl+P` moves up inside an open slash popup instead of opening the palette.
+    state.composer.insert_str("/");
+    state.on_composer_edited();
+    assert!(state.has_slash_suggestions());
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        &tx,
+    );
+    let selected = state.slash_selected;
+    crate::input::handle_key_event(&mut state, ctrl('p'), &tx);
+    assert!(state.overlay.is_none());
+    assert!(state.slash_selected < selected);
+    state.composer.clear();
+    state.on_composer_edited();
+    crate::input::handle_key_event(&mut state, ctrl('p'), &tx);
+    assert!(matches!(state.overlay, Some(Overlay::Palette(_))));
+    state.overlay = None;
+
+    // Remapping the palette frees `Ctrl+P` (no popup: nothing happens).
+    state.config.keybindings =
+        serde_json::from_value(json!({ "open_command_palette": "f10" })).unwrap();
+    crate::input::handle_key_event(&mut state, ctrl('p'), &tx);
+    assert!(state.overlay.is_none());
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::F(10), KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(matches!(state.overlay, Some(Overlay::Palette(_))));
+}
+
+#[test]
+fn keybinding_warnings_surface_at_startup_and_on_reload() {
+    let mut state = test_state();
+    let before = state.notices.len();
+    state.config.keybindings = serde_json::from_value(json!({
+        "open_sessions": "ctrl+b",
+        "toggle_thinking": "ctrl+nope",
+    }))
+    .unwrap();
+    assert!(state.sync_keymap());
+    assert!(!state.sync_keymap(), "unchanged config must not rebuild");
+    let pushed: Vec<&str> = state.notices[before..]
+        .iter()
+        .map(|n| n.text.as_str())
+        .collect();
+    assert!(
+        pushed
+            .iter()
+            .any(|t| t.contains("replacing its default action `open_commands_view`")),
+        "{pushed:?}"
+    );
+    assert!(
+        pushed
+            .iter()
+            .any(|t| t.contains("toggle_thinking") && t.contains("keeping default")),
+        "{pushed:?}"
+    );
+    assert_eq!(state.keymap.label("toggle_thinking"), "Ctrl+T");
 }

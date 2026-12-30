@@ -1,7 +1,9 @@
 //! Terminal keyboard input handling, modal overlay navigation, and slash-command action dispatch.
 
 mod actions;
+mod keymap;
 mod mouse;
+mod named_actions;
 mod overlay_keys;
 mod vim_copy;
 
@@ -10,10 +12,15 @@ pub(crate) use actions::parse_mcp_prompt_cli_args;
 #[cfg(test)]
 pub(crate) use mouse::handle_overlay_mouse_scroll;
 pub(crate) use actions::{
-    dispatch_action, parse_review_overrides, start_background_compact_task, start_compact_task,
+    dispatch_action, parse_review_overrides, spawn_commit_split_verification,
+    start_background_compact_task, start_compact_task,
 };
+pub(crate) use keymap::Keymap;
 pub(crate) use mouse::handle_mouse_event;
 pub(crate) use overlay_keys::handle_overlay_paste;
+#[cfg(test)]
+pub(crate) use named_actions::named_action;
+pub(crate) use named_actions::NAMED_ACTIONS;
 
 use std::sync::atomic::Ordering;
 
@@ -24,7 +31,9 @@ use unicode_segmentation::UnicodeSegmentation as _;
 use crate::state::{AppState, Overlay, TuiEvent};
 use crate::{spawn_quick_shell, submit_user_message};
 
-use actions::{extract_last_user_prompt_text, spawn_worktrees_refresh};
+use actions::extract_last_user_prompt_text;
+use keymap::KeyChord;
+use named_actions::{KeyContext, NamedAction};
 use overlay_keys::handle_overlay_key;
 use vim_copy::handle_vim_copy_mode_key;
 
@@ -53,17 +62,11 @@ pub(crate) enum MouseEffect {
     OpenLink(crate::platform::OpenLinkTarget),
 }
 
-/// Cross-platform Alt/Option shortcuts, including macOS terminals that send composed Unicode
-/// characters (`π`, `µ`, `®`) or Emacs word-jump chords (`Alt+B` / `Alt+F`) instead of raw Alt.
+/// Built-in (non-remappable) Alt/Option editing chords, including macOS terminals that send
+/// composed Unicode characters (`∫`, `ƒ`, `∂`) or Emacs word-jump chords (`Alt+B` / `Alt+F`)
+/// instead of raw Alt. Remappable Alt shortcuts (`Alt+P`, `Alt+M`, …) live in the [`Keymap`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AltShortcut {
-    Provider,
-    Model,
-    RawScrollback,
-    CopyPicker,
-    VimCopy,
-    StashDraft,
-    Threads,
     WordLeft,
     WordRight,
     DeleteWordBack,
@@ -83,62 +86,52 @@ pub(crate) fn match_alt_shortcut_with(
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         return None;
     }
-
-    // Non-Alt function-key fallbacks that never collide with Unicode symbols or remote Mac Option keys.
-    if !key.modifiers.contains(KeyModifiers::ALT) {
-        match key.code {
-            KeyCode::F(2) => return Some(AltShortcut::Provider),
-            KeyCode::F(3) => return Some(AltShortcut::Model),
-            KeyCode::F(4) => return Some(AltShortcut::RawScrollback),
-            KeyCode::F(5) => return Some(AltShortcut::CopyPicker),
-            KeyCode::F(8) => return Some(AltShortcut::VimCopy),
-            KeyCode::F(9) => return Some(AltShortcut::Threads),
-            _ => {}
-        }
+    // Default macOS terminals translate Opt+B -> `∫`, Opt+F -> `ƒ`, Opt+D -> `∂` with no ALT
+    // flag (see [`keymap::macos_option_alias`]); opt-in elsewhere via `macos_option_shortcuts`.
+    let (code, mods) = match macos_option_chars
+        .then(|| keymap::macos_option_alias(key))
+        .flatten()
+    {
+        Some(alias) => (alias.code, alias.mods),
+        None => (key.code, key.modifiers),
+    };
+    if !mods.contains(KeyModifiers::ALT) {
+        return None;
     }
-
-    if key.modifiers.contains(KeyModifiers::ALT) {
-        match key.code {
-            KeyCode::Char('p' | 'P') => return Some(AltShortcut::Provider),
-            KeyCode::Char('m' | 'M') => return Some(AltShortcut::Model),
-            KeyCode::Char('r' | 'R') => return Some(AltShortcut::RawScrollback),
-            KeyCode::Char('c' | 'C') => return Some(AltShortcut::CopyPicker),
-            KeyCode::Char('v' | 'V') => return Some(AltShortcut::VimCopy),
-            KeyCode::Char('s' | 'S') => return Some(AltShortcut::StashDraft),
-            KeyCode::Char('t' | 'T') => return Some(AltShortcut::Threads),
-            KeyCode::Left | KeyCode::Char('b' | 'B') => return Some(AltShortcut::WordLeft),
-            KeyCode::Right | KeyCode::Char('f' | 'F') => return Some(AltShortcut::WordRight),
-            KeyCode::Char('d' | 'D') => return Some(AltShortcut::DeleteWordForward),
-            KeyCode::Backspace => return Some(AltShortcut::DeleteWordBack),
-            KeyCode::Enter => return Some(AltShortcut::FollowUpEnter),
-            _ => {}
-        }
+    match code {
+        KeyCode::Left | KeyCode::Char('b' | 'B') => Some(AltShortcut::WordLeft),
+        KeyCode::Right | KeyCode::Char('f' | 'F') => Some(AltShortcut::WordRight),
+        KeyCode::Char('d' | 'D') => Some(AltShortcut::DeleteWordForward),
+        KeyCode::Backspace => Some(AltShortcut::DeleteWordBack),
+        KeyCode::Enter => Some(AltShortcut::FollowUpEnter),
+        _ => None,
     }
+}
 
-    // Default macOS terminals (without "Use Option as Meta") translate Opt+P -> `π`,
-    // Opt+M -> `µ` (US/most layouts) or `’` (Nordic layouts: Norwegian/Swedish/Danish/Finnish),
-    // Opt+R -> `®`, Opt+T -> `†`, Opt+B -> `∫`, Opt+F -> `ƒ`, and Opt+D -> `∂` with no ALT flag.
-    // Enabled by default on macOS and opt-in (`macos_option_shortcuts = true`) elsewhere so
-    // Linux/Windows users can still type `µ`/`®`/`’` via AltGr unless they opt in for Mac remote
-    // sessions. Pasted prose containing `’` arrives via bracketed paste (`Event::Paste`) and
-    // never triggers shortcuts.
-    // Note: do NOT match `ç` (French/Portuguese/Turkish) or `ß` (German/Austrian QWERTZ primary
-    // letter key), as users legitimately type them directly in prose (use `Alt+S` or `/stash` for
-    // draft stashing, and `Alt+C` / `F5` / `/copy` for copy picker).
-    if macos_option_chars {
-        match key.code {
-            KeyCode::Char('π' | '∏') => return Some(AltShortcut::Provider),
-            KeyCode::Char('µ' | 'μ' | '’') => return Some(AltShortcut::Model),
-            KeyCode::Char('®') => return Some(AltShortcut::RawScrollback),
-            KeyCode::Char('†') => return Some(AltShortcut::Threads),
-            KeyCode::Char('∫') => return Some(AltShortcut::WordLeft),
-            KeyCode::Char('ƒ') => return Some(AltShortcut::WordRight),
-            KeyCode::Char('∂') => return Some(AltShortcut::DeleteWordForward),
-            _ => {}
-        }
+/// Runs a keymap-bound action from the focused composer, honoring its context rules. Returns
+/// `None` when the chord should keep its built-in meaning instead (e.g. `Ctrl+A` moves to the
+/// line start in a non-empty composer, and plain-character chords like `?` are typed).
+fn run_bound_action(
+    state: &mut AppState,
+    action: &'static NamedAction,
+    key: KeyEvent,
+    tx: &mpsc::UnboundedSender<TuiEvent>,
+) -> Option<LoopEffect> {
+    let composer_empty = state.composer.text.is_empty();
+    let typed_char =
+        KeyChord::from_event(key).is_text_char() && state.keymap.lookup(key, false).is_some();
+    if !composer_empty && (action.context == KeyContext::EmptyComposer || typed_char) {
+        return None;
     }
-
-    None
+    state.last_esc_at = None;
+    if action.id == "pop_queued_prompt" {
+        // From the keyboard, fall back to jumping to the previous user message.
+        if !state.pop_queued_into_composer() {
+            state.jump_prev_user_message();
+        }
+        return Some(LoopEffect::None);
+    }
+    Some((action.handler)(state, tx))
 }
 
 #[inline]
@@ -166,8 +159,16 @@ pub(crate) fn handle_key_event(
     key: KeyEvent,
     tx: &mpsc::UnboundedSender<TuiEvent>,
 ) -> LoopEffect {
-    // Global quit shortcut.
-    if is_ctrl_shortcut(key.modifiers) && key.code == KeyCode::Char('q') {
+    // Pick up `[keybindings]` edits from config reloads (`/config edit`, `/status` → `e`).
+    state.sync_keymap();
+    let macos_opt_chars = state.config.macos_option_shortcuts_enabled();
+
+    // Global quit shortcut (`Ctrl+Q` by default; works inside overlays too).
+    if state
+        .keymap
+        .lookup_modified(key, macos_opt_chars)
+        .is_some_and(|action| action.id == "quit")
+    {
         state.should_quit = true;
         return LoopEffect::None;
     }
@@ -270,10 +271,14 @@ pub(crate) fn handle_key_event(
             return LoopEffect::None;
         }
         if state.pending_approval.is_none() && !state.composer.text.is_empty() {
-            state.composer.clear();
+            let kept = state.composer.clear_recoverable();
             state.on_composer_edited();
             state.last_ctrl_c_at = None;
-            state.set_info_toast("Cleared prompt draft. Press Ctrl+C twice to quit.");
+            state.set_info_toast(if kept {
+                "Draft cleared — ↑ to restore · Ctrl+C twice to quit."
+            } else {
+                "Cleared prompt draft. Press Ctrl+C twice to quit."
+            });
             return LoopEffect::None;
         }
         if let Some(prev) = state.last_ctrl_c_at
@@ -299,10 +304,7 @@ pub(crate) fn handle_key_event(
             .pending_question
             .as_ref()
             .is_some_and(|q| q.editing_custom);
-        if !editing_custom
-            && match_alt_shortcut_with(key, state.config.macos_option_shortcuts_enabled())
-                == Some(AltShortcut::Threads)
-        {
+        if !editing_custom && state.keymap.is_bound(key, "open_threads", macos_opt_chars) {
             state.open_threads_overlay();
             return LoopEffect::None;
         }
@@ -345,8 +347,7 @@ pub(crate) fn handle_key_event(
             return LoopEffect::None;
         }
         if state.approval_feedback.is_none()
-            && match_alt_shortcut_with(key, state.config.macos_option_shortcuts_enabled())
-                == Some(AltShortcut::Threads)
+            && state.keymap.is_bound(key, "open_threads", macos_opt_chars)
         {
             state.open_threads_overlay();
             return LoopEffect::None;
@@ -468,35 +469,30 @@ pub(crate) fn handle_key_event(
         return LoopEffect::None;
     }
 
-    // Alt / macOS Option / F2-F4 shortcuts when composer is focused.
-    let macos_opt_chars = state.config.macos_option_shortcuts_enabled();
+    let has_slash_suggestions = state.has_slash_suggestions();
+    let has_at_suggestions = !has_slash_suggestions && state.has_at_suggestions();
+    let vim_normal = state.vim_composer_enabled && state.composer_vim_normal;
+
+    // Remappable named actions (`[keybindings]`, defaults in `NAMED_ACTIONS`). Built-in keys win
+    // where they have a contextual meaning: autocomplete popup navigation (`↑`/`↓`/`Tab`/
+    // `Shift+Tab`/`Ctrl+P`/`Ctrl+N`) and Vim Normal-mode `Ctrl+R` redo.
+    let popup_nav = (has_slash_suggestions || has_at_suggestions)
+        && (matches!(
+            key.code,
+            KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::BackTab
+        ) || (is_ctrl_shortcut(key.modifiers) && matches!(key.code, KeyCode::Char('p' | 'n'))));
+    let vim_redo = vim_normal && is_ctrl_shortcut(key.modifiers) && key.code == KeyCode::Char('r');
+    if !popup_nav
+        && !vim_redo
+        && let Some(action) = state.keymap.lookup(key, macos_opt_chars)
+        && let Some(effect) = run_bound_action(state, action, key, tx)
+    {
+        return effect;
+    }
+
+    // Built-in Alt / macOS Option editing chords when composer is focused.
     if let Some(shortcut) = match_alt_shortcut_with(key, macos_opt_chars) {
         match shortcut {
-            AltShortcut::RawScrollback => return LoopEffect::RawScrollback,
-            AltShortcut::CopyPicker => {
-                state.open_copy_overlay(None);
-                return LoopEffect::None;
-            }
-            AltShortcut::VimCopy => {
-                state.enter_transcript_copy_mode();
-                return LoopEffect::None;
-            }
-            AltShortcut::StashDraft => {
-                state.stash_or_pop_composer(false);
-                return LoopEffect::None;
-            }
-            AltShortcut::Threads => {
-                state.open_threads_overlay();
-                return LoopEffect::None;
-            }
-            AltShortcut::Provider => {
-                state.open_providers_overlay();
-                return LoopEffect::None;
-            }
-            AltShortcut::Model => {
-                let action = state.open_models_overlay();
-                return dispatch_action(state, action, tx);
-            }
             AltShortcut::WordLeft => {
                 state.composer.move_word_left();
                 return LoopEffect::None;
@@ -545,24 +541,11 @@ pub(crate) fn handle_key_event(
     // Global Ctrl shortcuts when composer is focused.
     if is_ctrl_shortcut(key.modifiers) {
         match key.code {
+            // Bound actions (`Ctrl+B`, `Ctrl+T`, `Ctrl+X` send now, …) were resolved through the
+            // keymap above; only built-in editing chords remain here.
             KeyCode::Char('a') => {
-                if state.composer.text.is_empty() {
-                    state.open_agents_overlay();
-                } else {
-                    state.composer.move_home();
-                }
+                state.composer.move_home();
                 return LoopEffect::None;
-            }
-            KeyCode::Char('b') => {
-                state.open_commands_overlay();
-                return LoopEffect::None;
-            }
-            KeyCode::Char('f') => {
-                state.open_transcript_search();
-                return LoopEffect::None;
-            }
-            KeyCode::Char('g') => {
-                return LoopEffect::OpenEditor;
             }
             KeyCode::Backspace => {
                 state.composer.delete_word_back();
@@ -584,37 +567,8 @@ pub(crate) fn handle_key_event(
                 state.on_composer_edited();
                 return LoopEffect::None;
             }
-            KeyCode::Char('o') => {
-                return LoopEffect::CopyLastResponse;
-            }
-            KeyCode::Char('t') => {
-                state.show_thinking = !state.show_thinking;
-                state.transcript_selection = None;
-                return LoopEffect::None;
-            }
             KeyCode::Char('e') => {
-                if state.composer.text.is_empty() {
-                    state.expand_tools = !state.expand_tools;
-                    state.transcript_selection = None;
-                } else {
-                    state.composer.move_end();
-                }
-                return LoopEffect::None;
-            }
-            KeyCode::Char('s') => {
-                state.open_sessions_overlay();
-                spawn_worktrees_refresh(state, tx);
-                return LoopEffect::None;
-            }
-            KeyCode::Char('r') if !(state.vim_composer_enabled && state.composer_vim_normal) => {
-                if state.composer.history.is_empty() {
-                    state.set_toast("No prompt history yet.");
-                } else {
-                    state.overlay = Some(Overlay::HistorySearch {
-                        query: String::new(),
-                        selected: 0,
-                    });
-                }
+                state.composer.move_end();
                 return LoopEffect::None;
             }
             KeyCode::Char('u') => {
@@ -655,15 +609,9 @@ pub(crate) fn handle_key_event(
                 state.composer.move_word_right();
                 return LoopEffect::None;
             }
-            KeyCode::Up => {
-                state.jump_prev_user_message();
-                return LoopEffect::None;
-            }
-            KeyCode::Down => {
-                state.jump_next_user_message();
-                return LoopEffect::None;
-            }
             KeyCode::Char('p') => {
+                // `Ctrl+P` moves up inside an open `/` or `@` autocomplete popup (otherwise it
+                // opens the command palette through its keymap binding above).
                 if state.move_slash_selection(-1) {
                     state.slash_navigated = true;
                     return LoopEffect::None;
@@ -686,18 +634,12 @@ pub(crate) fn handle_key_event(
                 state.on_composer_edited();
                 return LoopEffect::None;
             }
-            KeyCode::Char('v') => {
-                return LoopEffect::PasteClipboardImage;
-            }
             _ => {}
         }
     }
 
-    let has_slash_suggestions = state.has_slash_suggestions();
-    let has_at_suggestions = !has_slash_suggestions && state.has_at_suggestions();
-
     // Opt-in modal Vim composer Normal mode (`/vim` or `vim_composer = true`).
-    if state.vim_composer_enabled && state.composer_vim_normal {
+    if vim_normal {
         let pending_d = state.composer_vim_pending_d;
         state.composer_vim_pending_d = false;
         match key.code {
@@ -799,25 +741,12 @@ pub(crate) fn handle_key_event(
                 state.composer_vim_normal = false;
                 return LoopEffect::None;
             }
-            KeyCode::BackTab
-            | KeyCode::PageUp
-            | KeyCode::PageDown
-            | KeyCode::F(1)
-            | KeyCode::F(6)
-            | KeyCode::F(7) => {
-                // Fall through to global navigation/mode/overlay bindings below.
+            KeyCode::BackTab | KeyCode::PageUp | KeyCode::PageDown => {
+                // Fall through to popup / transcript navigation below.
             }
             KeyCode::Up | KeyCode::Down => {
                 // Modified Up/Down (`Shift`/`Alt`) falls through to transcript scrolling /
                 // user-message jumps / popping queued prompts below.
-            }
-            KeyCode::Char('?')
-                if state.composer.text.is_empty()
-                    && !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                // Fall through to open Shortcuts overlay below.
             }
             KeyCode::Enter => {
                 state.composer_vim_normal = false;
@@ -916,7 +845,9 @@ pub(crate) fn handle_key_event(
                 state.composer_vim_pending_d = false;
                 state.last_esc_at = None;
             } else if !state.composer.text.is_empty() {
-                state.composer.clear();
+                if state.composer.clear_recoverable() {
+                    state.set_info_toast("Draft cleared — ↑ to restore");
+                }
                 state.on_composer_edited();
                 state.last_esc_at = None;
             } else {
@@ -945,10 +876,6 @@ pub(crate) fn handle_key_event(
         }
         KeyCode::BackTab if has_at_suggestions => {
             state.move_at_selection(-1);
-        }
-        KeyCode::BackTab => {
-            let action = state.toggle_plan_mode();
-            return dispatch_action(state, action, tx);
         }
         KeyCode::PageUp => {
             if key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) {
@@ -1128,11 +1055,14 @@ pub(crate) fn handle_key_event(
             } else if has_at_suggestions {
                 state.move_at_selection(-1);
             } else if key.modifiers.contains(KeyModifiers::ALT) {
-                if !state.pop_queued_into_composer() {
-                    state.jump_prev_user_message();
-                }
+                // `Alt+↑` pops a queued prompt via its `pop_queued_prompt` binding; unbound, it
+                // mirrors `Alt+↓`.
+                state.jump_prev_user_message();
             } else if key.modifiers.contains(KeyModifiers::SHIFT) {
                 state.scroll_up(3);
+            } else if state.composer.restore_cleared_draft() {
+                state.on_composer_edited();
+                state.set_toast("Restored cleared draft.");
             } else if state.composer.history_idx.is_some()
                 || !state.composer.move_visual_up(state.composer_width.get())
             {
@@ -1159,30 +1089,6 @@ pub(crate) fn handle_key_event(
                 state.slash_dismissed = true;
                 state.at_dismissed = true;
             }
-        }
-        KeyCode::F(1) => {
-            state.overlay = Some(Overlay::Shortcuts { scroll: 0 });
-        }
-        KeyCode::F(6) => {
-            state.open_commands_overlay();
-        }
-        KeyCode::F(7) => {
-            state.sidebar_hidden = !state.sidebar_hidden;
-            state.transcript_selection = None;
-            state.set_toast(if state.sidebar_hidden {
-                "Docked sidebars hidden (F7 to restore)."
-            } else {
-                "Docked sidebars visible."
-            });
-        }
-        KeyCode::Char('?')
-            if state.composer.text.is_empty()
-                && !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-        {
-            state.last_esc_at = None;
-            state.overlay = Some(Overlay::Shortcuts { scroll: 0 });
         }
         KeyCode::Char(ch) if is_text_char_modifiers(key.modifiers) => {
             state.last_esc_at = None;

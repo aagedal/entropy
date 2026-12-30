@@ -281,6 +281,50 @@ pub async fn handoff_chat(
     })
 }
 
+/// Estimates the token usage of one compaction summary request (the wire text APIs it uses
+/// don't report usage), for spending-cap accounting: the newly summarized messages
+/// `chat.messages[from..to]` plus the previous summary and prompt overhead in, `summary` out.
+///
+/// Call it *before* applying the new checkpoint so `chat.compaction` is still the previous one
+/// (or pass the previous checkpoint's `before_index` as `from`).
+pub fn estimate_compaction_usage(
+    chat: &Chat,
+    from: usize,
+    to: usize,
+    previous_summary_chars: usize,
+    summary: &str,
+) -> super::TokenUsage {
+    let end = to.min(chat.messages.len());
+    let start = from.min(end);
+    let prompt = chat.messages[start..end]
+        .iter()
+        .map(context::estimate_value_tokens)
+        .sum::<u64>()
+        .saturating_add((previous_summary_chars as u64).div_ceil(4))
+        .saturating_add(1_500);
+    let completion = (summary.len() as u64).div_ceil(4);
+    super::TokenUsage {
+        prompt_tokens: prompt,
+        completion_tokens: completion,
+        total_tokens: prompt.saturating_add(completion),
+        ..Default::default()
+    }
+}
+
+/// [`estimate_compaction_usage`] for a chat whose `chat.compaction` is still the checkpoint
+/// that precedes `split_index`.
+pub(super) fn estimate_pending_compaction_usage(
+    chat: &Chat,
+    split_index: usize,
+    summary: &str,
+) -> super::TokenUsage {
+    let (from, prev_chars) = chat
+        .compaction
+        .as_ref()
+        .map_or((0, 0), |c| (c.before_index, c.summary.len()));
+    estimate_compaction_usage(chat, from, split_index, prev_chars, summary)
+}
+
 /// Runs an explicit manual compaction (e.g. from `/compact`) on an idle chat.
 pub async fn compact_chat(
     store: &ChatStore,
@@ -343,6 +387,35 @@ pub async fn compact_chat_with_config(
         None,
     )
     .await?;
+    chat.set_compaction_with_files(
+        plan.split_index,
+        summary.clone(),
+        plan.read_files,
+        plan.modified_files,
+    );
+    store.save_async(chat).await?;
+    Ok(Some(summary))
+}
+
+/// Partial manual compaction ("summarize up to here" from the rewind picker or
+/// `/compact before <N>`): summarizes every active message before the user turn at
+/// `before_index` into the standard summary checkpoint and keeps that turn and all later turns
+/// verbatim. Files are never touched. Returns `Ok(None)` when there is nothing new to compact
+/// before `before_index` (see [`context::plan_compaction_before`]).
+pub async fn compact_chat_before(
+    store: &ChatStore,
+    endpoint: &ModelEndpoint,
+    chat: &mut Chat,
+    before_index: usize,
+    focus_instructions: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    let Some(plan) = context::plan_compaction_before(chat, before_index) else {
+        return Ok(None);
+    };
+    let client = crate::wire::http_client();
+    let summary =
+        run_compaction_summary_with_plan(&client, endpoint, chat, &plan, focus_instructions, None)
+            .await?;
     chat.set_compaction_with_files(
         plan.split_index,
         summary.clone(),

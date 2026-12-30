@@ -2135,3 +2135,59 @@ fn external_harness_context_breakdown_uses_reported_usage_not_entropy_prompt() {
     assert_eq!(bd.compaction_buffer_tokens, 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn compaction_threshold_is_passed_to_codex_and_claude_only_when_configured() {
+    use super::{
+        CLAUDE_AUTO_COMPACT_ENV, CODEX_AUTO_COMPACT_KEY, codex_args_have_subcommand,
+        harness_compaction_threshold, spec_with_compaction_threshold,
+    };
+    let codex = find_harness_preset("codex").unwrap().to_spec();
+    let claude = find_harness_preset("claude-code").unwrap().to_spec();
+
+    // No threshold: specs are untouched and harnesses keep their own defaults.
+    assert_eq!(spec_with_compaction_threshold(codex.clone(), None), codex);
+
+    // Codex gets a `-c` override ahead of the subcommand and still runs `app-server --stdio`.
+    let c = spec_with_compaction_threshold(codex.clone(), Some(250_000));
+    assert_eq!(c.args[..2], ["-c".to_string(), format!("{CODEX_AUTO_COMPACT_KEY}=250000")]);
+    assert_eq!(codex_args_have_subcommand(&c.args), codex_args_have_subcommand(&codex.args));
+    assert!(codex_args_have_subcommand(&["app-server".into()]));
+    assert!(!codex_args_have_subcommand(&["-c".into(), "a=1".into(), "--config=b=2".into()]));
+
+    // Claude Code gets the env var, raised to its 100k minimum.
+    let cl = spec_with_compaction_threshold(claude.clone(), Some(60_000));
+    assert_eq!(cl.env.get(CLAUDE_AUTO_COMPACT_ENV).map(String::as_str), Some("100000"));
+
+    // The profile's own settings win.
+    let mut user_codex = codex.clone();
+    user_codex.args = vec!["-c".into(), format!("{CODEX_AUTO_COMPACT_KEY}=1"), "app-server".into()];
+    assert_eq!(spec_with_compaction_threshold(user_codex.clone(), Some(9)), user_codex);
+    let mut user_claude = claude.clone();
+    user_claude.args.push("--autocompact=300k".into());
+    assert_eq!(spec_with_compaction_threshold(user_claude.clone(), Some(200_000)), user_claude);
+
+    // The threshold comes from [model_compaction] for the harness model, or its price tier.
+    let mut cfg = EntropyConfig::default();
+    cfg.model_compaction.insert(
+        "gpt-5.6-*".into(),
+        entropy::CompactionConfig {
+            auto_compact_at: Some("200k".into()),
+            ..Default::default()
+        },
+    );
+    let mut conn = Connection::pending(&ConnectionSpec::from_provider_target(
+        &cfg,
+        &ProviderTarget::Harness("codex"),
+    ));
+    conn.context_window = 400_000;
+    conn.model = "gpt-5.6-terra".into();
+    let t = harness_compaction_threshold(&cfg, &conn).unwrap();
+    assert!((200_000..=204_800).contains(&t), "{t}");
+    conn.model = "gpt-5.4".into();
+    let tiered = harness_compaction_threshold(&cfg, &conn).unwrap();
+    assert_eq!(tiered, entropy::price_tier_compaction_cap(272_000));
+    conn.model = "some-unpriced-model".into();
+    assert_eq!(harness_compaction_threshold(&cfg, &conn), None);
+}
+

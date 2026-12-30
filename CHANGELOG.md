@@ -2,6 +2,33 @@
 
 All notable changes to Entropy are documented in this file.
 
+## [Unreleased]
+
+### What's new
+- **Know when Entropy needs you.** Desktop notifications when a turn finishes or an approval/question is waiting while the terminal is unfocused (background threads too), a status window title, tab progress (`OSC 9;4`) and program status (`OSC 7501`). Configure or disable each under `[terminal]`.
+- **Command palette (`Ctrl+P`, `/palette`).** Fuzzy-search every slash command, skill, custom agent, MCP prompt and keyboard action, with each entry's shortcut shown next to it.
+- **Settings screen (`/settings`, or bare `/config`).** Search and edit 37 common settings in place, see where each value comes from, and save to `config.toml` without losing your comments.
+- **Grouped tool activity.** Runs of tool calls collapse into one expandable row such as `▸ Read 2 files, ran 1 command (1 failed) · 2.5s`; failures, approvals and replies always stay visible. Choose with `transcript_verbosity = "grouped" | "normal" | "verbose"` or `/tools grouped|normal|verbose`.
+- **Remappable keybindings.** A user-level `[keybindings]` table maps action ids (the same ones the palette uses, e.g. `open_commands_view = ["ctrl+shift+b", "f6"]`) to one or more keys, or unbinds them with `[]`. `/keys`, the palette and footer hints show your effective keys, conflicts are reported in `/doctor` and `/status`, and edits apply on config reload.
+- **Send now (`Ctrl+Enter`, or `Ctrl+X` on any terminal).** Stops the running turn and sends your queued follow-ups plus the current draft as one message.
+- **Spending caps.** `[budget] session_usd`, `--max-cost <USD>` or `/budget` stop cloud spend at a limit, with warnings before it. The footer shows `$spent/$cap`; headless runs exit with code `3` and `finished_reason = "budget_exhausted"`.
+- **Per-model compaction.** `[model_compaction."<model>"]` sets `auto_compact_at`, `buffer` or `max_tokens` for one model (wildcards allowed), whichever profile serves it. Thresholds are also passed to Codex and Claude Code harnesses.
+- **Long-context pricing.** Requests above a model's price threshold are billed at the higher rate in the spending cap, footer cost and `/stats`, and auto-compaction stays just below that threshold by default. Built-in for OpenAI (272k), Gemini 3.1 Pro (200k), Claude Haiku 5.5 (100k) and newer Grok (200k) models; add your own with `[model_pricing."<model>".long_context]`.
+- **New commands.** `/init` writes or improves `AGENTS.md`; `/rename [title]` renames a session; `/commit split` has the agent split your changes into logical commits and verifies the result matches your working tree exactly.
+- **Summarize up to here.** Press `c` in the rewind picker (`Esc×2`) or run `/compact before <N>` to compact only the turns before turn N.
+- **Smaller composer niceties.** `↑` on an empty composer restores a draft you cleared with `Esc`/`Ctrl+C`, and Tab now completes more slash-command arguments (`/think first|summary`, `/agent`, `/mcp auth`, `/web-search on`, `/fold`, `/check`, `/trust`, `/width`, `/diff`).
+- **Hooks.** `post-tool` hooks with `rewrite = true` can rewrite or redact what the model sees, including sub-agent tool results and `batch` reads (`on_failure = "keep" | "block"`), plus new `needs-input`, `interrupt` and `subagent-stop` events.
+- **Local models.** Picking an unloaded model on a `llama-server` router asks it to load the model, more router states are shown, and `[profiles.<name>.sampling_by_effort.<level>]` sets temperature/top_p per reasoning level.
+
+### Behaviour changes
+- Grouped tool activity is the new default transcript view; `transcript_verbosity = "normal"` restores individual tool cards (an existing `expand_tools = true` still means `verbose`).
+- Bare `/config` now opens the settings screen instead of saving; use `/config save`.
+- Keybindings in a repository's `.entropy/config.toml` are ignored with a warning; set them in your user config.
+- Slash commands that save settings (`/theme`, `/width`, `/think`, …) now keep comments in `config.toml`.
+- A repository's `[model_pricing]` entries cheaper than the built-in rate need `/trust` before they apply, so a project can't quietly loosen your spending cap.
+- Models with a long-context price tier now compact just below it (for example about 258k on OpenAI models with larger windows). Set `max_tokens` in `[compaction]` or `[model_compaction]` to go past it.
+- Built-in prices for those models were updated to current list prices, so cost estimates for them change.
+
 ## [0.21.0] - 2026-12-30
 
 ### Remote SSH Workspaces, AI Guardian Approvals, Automations & Shared MCP Broker

@@ -33,6 +33,7 @@ pub(super) async fn emit_available_commands(
         json!({ "name": "btw", "description": "Ask a quick tool-free side question without polluting chat history (<question>)" }),
         json!({ "name": "clear", "description": "Reset model context in-thread while keeping scrollback history" }),
         json!({ "name": "compact", "description": "Compact earlier turns into a summary checkpoint ([focus])" }),
+        json!({ "name": "init", "description": "Generate or improve AGENTS.md for this workspace ([focus])" }),
         json!({ "name": "context", "description": "Inspect estimated context window usage and budget breakdown" }),
         json!({ "name": "undo", "description": "Restore file edits from the latest turn checkpoint" }),
         json!({ "name": "redo", "description": "Re-apply the most recently undone turn checkpoint" }),
@@ -68,6 +69,24 @@ pub(super) async fn emit_available_commands(
         }),
     )
     .await;
+}
+
+/// Expands `/init [focus]` into the focused `AGENTS.md` generation prompt (a normal agent turn).
+/// Plan mode / `--no-edits` refusal happens earlier in [`try_handle_acp_slash_command`].
+pub(super) fn expand_acp_init_prompt(trimmed: &str, cwd: &std::path::Path) -> Option<String> {
+    let without = trimmed.strip_prefix('/')?;
+    let (cmd, rest) = match without.split_once(char::is_whitespace) {
+        Some((c, r)) => (c.trim(), r.trim()),
+        None => (without.trim(), ""),
+    };
+    if !cmd.eq_ignore_ascii_case("init") {
+        return None;
+    }
+    let existing = entropy::workflows::existing_instruction_files(cwd);
+    Some(entropy::workflows::init_agents_md_prompt(
+        &existing,
+        (!rest.is_empty()).then_some(rest),
+    ))
 }
 
 /// Expands a `/skill_name [args]` invocation into its full prompt if `trimmed` matches a
@@ -378,6 +397,20 @@ pub(super) async fn try_handle_acp_slash_command(
             write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" })).await;
             true
         }
+        "init" => {
+            if sess.mode == "plan" || !sess.capabilities.edits {
+                write_rpc_error(
+                    writer,
+                    Some(req_id),
+                    JSONRPC_INVALID_PARAMS,
+                    "`/init` writes AGENTS.md and is disabled when file edits are off (`--no-edits` or `plan` mode)",
+                )
+                .await;
+                return true;
+            }
+            // Expanded into a normal agent turn by `expand_acp_init_prompt`.
+            false
+        }
         "context" | "ctx" => {
             let report = format_acp_context_breakdown(sess);
             emit_text_chunk(writer, session_id, "agent_message_chunk", &report).await;
@@ -550,9 +583,7 @@ pub(super) async fn try_handle_acp_slash_command(
             });
             let mut chat_clone = sess.chat.clone();
             let endpoint = sess.connection.endpoint();
-            let compaction_cfg = sess
-                .config
-                .effective_compaction(sess.connection.profile.as_deref());
+            let compaction_cfg = sess.connection.effective_compaction(&sess.config);
             let store = cfg.store.clone();
             let focus = (!rest.is_empty()).then(|| rest.to_string());
             let sid = session_id.to_string();
@@ -697,6 +728,7 @@ pub(super) async fn try_handle_acp_slash_command(
                 rules: sess.config.permissions.clone(),
                 secret_env_vars: entropy::collect_config_secret_env_vars(&sess.config),
                 direct_secrets: entropy::collect_config_direct_secrets(&sess.config),
+                spend: Some(sess.spend.clone()),
                 ..Default::default()
             };
             let sid = session_id.to_string();
@@ -981,9 +1013,7 @@ pub(super) async fn try_handle_acp_slash_command(
 }
 
 fn format_acp_context_breakdown(sess: &AcpSession) -> String {
-    let eff_comp = sess
-        .config
-        .effective_compaction(sess.connection.profile.as_deref());
+    let eff_comp = sess.connection.effective_compaction(&sess.config);
     let budget = ContextBudget::for_window_and_wire(
         sess.connection.context_window,
         sess.connection.wire,

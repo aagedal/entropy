@@ -62,6 +62,9 @@ pub struct Composer {
     next_paste_id: usize,
     text_gen: u64,
     layout_cache: RefCell<ComposerLayoutCache>,
+    /// Draft wiped by `Esc` / `Ctrl+C` (text + large-paste chips), restorable with `Up` on an
+    /// empty composer until the next submit or context switch.
+    cleared_draft: Option<ComposerSnapshot>,
 }
 
 impl Composer {
@@ -615,6 +618,19 @@ impl Composer {
         self.bump_text_gen();
     }
 
+    /// Replaces the whole draft with `text` (cursor at the end) as a single undoable edit.
+    pub fn replace_all(&mut self, text: &str) {
+        if self.text.is_empty() {
+            self.clear();
+            self.insert_str(text);
+            return;
+        }
+        self.clear();
+        let undo_len = self.undo_stack.len();
+        self.insert_str(text);
+        self.undo_stack.truncate(undo_len);
+    }
+
     pub fn clear(&mut self) {
         if !self.text.is_empty() {
             self.push_undo_snapshot();
@@ -626,6 +642,38 @@ impl Composer {
         self.draft_pasted_blocks_before_history.clear();
         self.pasted_blocks.clear();
         self.bump_text_gen();
+    }
+
+    /// Clears the draft like [`Self::clear`] but remembers it so [`Self::restore_cleared_draft`]
+    /// (`Up` on an empty composer) can bring it back. Returns `true` if a draft was kept.
+    pub fn clear_recoverable(&mut self) -> bool {
+        let kept = (!self.text.trim().is_empty()).then(|| ComposerSnapshot {
+            text: self.text.clone(),
+            cursor: self.cursor,
+            pasted_blocks: self.pasted_blocks.clone(),
+        });
+        self.clear();
+        let had_draft = kept.is_some();
+        if had_draft {
+            self.cleared_draft = kept;
+        }
+        had_draft
+    }
+
+    /// Restores the draft last wiped by [`Self::clear_recoverable`] into an empty composer.
+    pub fn restore_cleared_draft(&mut self) -> bool {
+        if !self.text.is_empty() || self.history_idx.is_some() {
+            return false;
+        }
+        let Some(snap) = self.cleared_draft.take() else {
+            return false;
+        };
+        self.push_undo_snapshot();
+        self.text = snap.text;
+        self.cursor = snap.cursor.min(self.text.len());
+        self.pasted_blocks = snap.pasted_blocks;
+        self.bump_text_gen();
+        true
     }
 
     /// Resets the composer for a thread or workspace context switch, replacing the draft without
@@ -641,6 +689,7 @@ impl Composer {
         self.pasted_blocks.clear();
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.cleared_draft = None;
         self.bump_text_gen();
     }
 
@@ -733,6 +782,7 @@ impl Composer {
     }
 
     pub fn take_and_record(&mut self) -> String {
+        self.cleared_draft = None;
         let submitted = self.expanded_text().trim().to_string();
         let mut was_sensitive = false;
         if !submitted.is_empty() {
@@ -1116,6 +1166,27 @@ const COPY_CMD_DESC: &str = "Pick & copy latest bash commands, outputs, code, or
 #[cfg(not(target_os = "macos"))]
 const COPY_CMD_DESC: &str = "Pick & copy latest bash commands, outputs, code, or replies (Alt+C)";
 
+/// Built-in slash commands as `(name, arg_hint, description, needs_arg)` rows.
+pub(super) fn builtin_slash_commands() -> &'static [(&'static str, &'static str, &'static str, bool)] {
+    BUILTIN_SLASH_COMMANDS
+}
+
+/// Formats an MCP prompt's arguments as a dimmed hint (`<required> [optional]`).
+pub(super) fn mcp_prompt_arg_hint(prompt: &entropy::McpPromptInfo) -> String {
+    prompt
+        .arguments
+        .iter()
+        .map(|a| {
+            if a.required {
+                format!("<{}>", a.name)
+            } else {
+                format!("[{}]", a.name)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub(super) fn is_builtin_slash_command(lower: &str) -> bool {
     BUILTIN_SLASH_COMMANDS.iter().any(|&(name, _, _, _)| name == lower)
 }
@@ -1131,6 +1202,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("vim", "[on|off]", "Toggle modal Vim editing inside the prompt composer", false),
     ("status", "", "Open tabbed live status panel (overview, context/cost, sandbox, tools)", false),
     ("stats", "[csv|json|cost]", "Inspect per-model token usage, API/local costs, and export CSV/JSON", false),
+    ("budget", "[<usd>|off|reset|status]", "Show or set the session spending cap for priced cloud usage", false),
     ("context", "[text|<size>|auto]", "Open visual context breakdown or override context window (e.g. /context 128k)", false),
     ("connect", "[target] [key]", "Connect to local, preset (openai/anthropic/openrouter/...), profile, or URL", false),
     ("agents", "", "Inspect, navigate, or cancel sub-agents (Ctrl+A)", false),
@@ -1152,16 +1224,18 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("web-search", "[on|off|status]", "Enable, disable, or inspect opt-in web search (default: duckduckgo)", false),
     ("memory", "[add|review|edit|clear]", "View, add to, review, edit, or clear .entropy/MEMORY.md", false),
     ("learn", "[focus]", "Distill durable project lessons from this session into .entropy/MEMORY.md", false),
+    ("init", "[focus]", "Generate or improve AGENTS.md for this workspace (agent explores build/test/layout)", false),
     ("continue", "", "Resume an interrupted turn (replays safe read-only calls)", false),
     ("new", "", "Start a fresh session", false),
     ("clear", "", "Reset model context in-thread while keeping scrollback history", false),
     ("fork", "", "Branch the current chat into a new session", false),
-    ("compact", "[focus]", "Compact earlier turns into a summary checkpoint (optional focus)", false),
+    ("rename", "[title]", "Rename the current session (suggests a title when omitted)", false),
+    ("compact", "[focus|before <N>]", "Compact earlier turns into a summary checkpoint (optional focus; `before N` keeps turn N onward)", false),
     ("handoff", "<next goal>", "Distill session into a fresh linked chat for the next goal", true),
     ("export", "[md|json] [path]", "Export full session transcript to Markdown or JSON", false),
     ("copy", "[bash|outputs|code|last|#]", COPY_CMD_DESC, false),
     ("select", "", "Enter Vim transcript copy & link-open mode (Alt+V / F8)", false),
-    ("commit", "[message]", "Stage all & commit (auto-drafts message if omitted)", false),
+    ("commit", "[message|split]", "Stage all & commit (auto-drafts message if omitted); `split` splits changes into logical commits", false),
     ("push", "", "Push current branch to remote (auto-sets upstream)", false),
     ("pr", "[--draft] [title]", "Push & open a GitHub PR via `gh` (or show open PR)", false),
     ("git", "", "Show Git working tree status and current PR", false),
@@ -1169,13 +1243,14 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("sandbox", "<mode>", "Set OS shell sandbox: workspace | workspace-net | off", true),
     ("attach", "<path>", "Attach a PNG/JPEG/WebP/GIF image to next message", true),
     ("detach", "", "Clear pending image attachments", false),
-    ("tools", "[preset|all|errors|none|zen]", "Open tools & presets overlay (read-only on external harnesses) or filter tool cards", false),
+    ("tools", "[preset|grouped|normal|verbose|all|errors|none|zen]", "Open tools & presets overlay (read-only on external harnesses) or filter tool cards", false),
     ("sidebar", "[show|hide|files]", "Toggle docked right-hand Sub-agents, Commands, or Changed-Files sidebars (F7)", false),
     ("fold", "[all|none|N]", "Fold or expand completed multi-step turns", false),
     ("stash", "[pop]", "Stash or restore the current composer draft", false),
     ("mcp", "[auth <server>|reconnect]", "Inspect, OAuth-login, or reconnect MCP servers", false),
     ("import", "[skills] [source] [--apply|--adapt]", "Import MCP servers or skills from other harnesses, local paths, or Git", false),
-    ("config", "[save|project|show|edit]", "Save defaults, pin project config, inspect, or edit config.toml", false),
+    ("settings", "[search]", "Search & edit common settings inline (saved to config.toml, applied live)", false),
+    ("config", "[save|project|show|edit]", "Open settings, save defaults, pin project config, inspect, or edit config.toml", false),
     ("trust", "[status|revoke]", "Review, trust, or revoke sensitive .entropy/config.toml settings", false),
     ("skills", "[show <name>|auto on|off|import ...]", "Browse/read skills, toggle auto-loading into context, or import skills", false),
     ("think", "<level>", "Set model reasoning budget: auto | off | low | medium | high | xhigh", true),
@@ -1185,6 +1260,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("width", "[cols|auto|off]", "Cap max conversation column width on wide terminals (default 120; /width off for full)", false),
     ("cd", "[path|-|~]", "Switch active workspace directory (resets trust, approvals, & session)", false),
     ("update", "[check|<version>|--force]", "Check for or install a new verified Entropy release", false),
+    ("palette", "", "Fuzzy-search every command, skill, agent & keybinding action (Ctrl+P)", false),
     ("keys", "", "Open keyboard shortcuts viewer (? or F1)", false),
     ("help", "", "Show slash commands", false),
     ("quit", "", "Exit Entropy", false),
@@ -1205,6 +1281,7 @@ const SANDBOX_OPTIONS: &[(&str, &str)] = &[
 ];
 
 const CONFIG_OPTIONS: &[(&str, &str)] = &[
+    ("settings", "Search & edit common settings inline (same as /settings)"),
     ("save", "Save current defaults to ~/.config/entropy/config.toml"),
     ("project", "Pin active profile/provider/model to .entropy/config.toml (no secrets)"),
     ("show", "Show active endpoint, profile, approvals, and extensions"),
@@ -1216,18 +1293,279 @@ const UPDATE_OPTIONS: &[(&str, &str)] = &[
     ("--force", "Force reinstall even if already up to date or managed externally"),
 ];
 
-const THINK_OPTIONS: &[(&str, &str)] = &[
+const THINK_LEVELS: &[(&str, &str)] = &[
     ("auto", "Use model/server default reasoning behavior"),
     ("off", "Disable thinking tokens where supported (fast local replies)"),
     ("low", "Light reasoning budget (Anthropic 2k / OpenAI low)"),
-    ("medium", "Balanced reasoning budget (Anthropic 8k / OpenAI medium)"),
-    ("high", "Deep reasoning budget (Anthropic 16k / OpenAI high)"),
-    ("xhigh", "Maximum reasoning budget (Anthropic 32k / OpenAI xhigh)"),
-    ("summary auto", "Responses API reasoning summary: server default"),
-    ("summary concise", "Responses API reasoning summary: concise"),
-    ("summary detailed", "Responses API reasoning summary: detailed"),
-    ("summary none", "Responses API reasoning summary: disabled"),
+    (
+        "medium",
+        "Balanced reasoning budget (Anthropic 8k / OpenAI medium)",
+    ),
+    (
+        "high",
+        "Deep reasoning budget (Anthropic 16k / OpenAI high)",
+    ),
+    (
+        "xhigh",
+        "Maximum reasoning budget (Anthropic 32k / OpenAI xhigh)",
+    ),
 ];
+
+const THINK_SUMMARY_OPTIONS: &[(&str, &str)] = &[
+    ("auto", "Responses API reasoning summary: server default"),
+    ("concise", "Responses API reasoning summary: concise"),
+    ("detailed", "Responses API reasoning summary: detailed"),
+    ("none", "Responses API reasoning summary: disabled"),
+];
+
+const PERSISTENT_OPTIONS: &[(&str, &str)] = &[
+    (
+        "on",
+        "Enable persistent edit-verification nudges before stopping",
+    ),
+    ("off", "Disable persistent mode"),
+];
+
+const VIM_OPTIONS: &[(&str, &str)] = &[
+    ("on", "Enable modal Vim Normal/Insert composer keybindings"),
+    ("off", "Disable modal Vim composer keybindings"),
+    (
+        "copy",
+        "Enter Vim transcript copy & quote mode (Alt+V / F8)",
+    ),
+];
+
+const SIDEBAR_OPTIONS: &[(&str, &str)] = &[
+    ("show", "Show docked right-hand sidebars"),
+    ("hide", "Hide docked right-hand sidebars"),
+    ("files", "Toggle the live Changed-Files sidebar"),
+];
+
+const MINIMAL_OPTIONS: &[(&str, &str)] = &[
+    (
+        "on",
+        "Enable bash-only minimal context mode (prompts security warning)",
+    ),
+    (
+        "off",
+        "Disable minimal context mode and restore full tools + approvals",
+    ),
+    (
+        "status",
+        "Show current minimal context mode & safety guard status",
+    ),
+];
+
+const FOLD_OPTIONS: &[(&str, &str)] = &[
+    (
+        "all",
+        "Fold every completed multi-step turn into a summary banner",
+    ),
+    ("none", "Expand all folded turns"),
+];
+
+const CHECK_OPTIONS: &[(&str, &str)] = &[
+    ("lsp", "Use LSP diagnostics after edits"),
+    (
+        "auto",
+        "Auto-detect a project checker (cargo check, tsc, ...)",
+    ),
+    ("off", "Disable the post-edit checker"),
+];
+
+const TRUST_OPTIONS: &[(&str, &str)] = &[
+    (
+        "status",
+        "Show workspace trust status for .entropy/config.toml",
+    ),
+    (
+        "allow",
+        "Review and trust sensitive project config settings",
+    ),
+    ("revoke", "Revoke trust for this workspace"),
+];
+
+const WIDTH_OPTIONS: &[(&str, &str)] = &[
+    ("auto", "Reset to the default conversation width cap"),
+    ("off", "Use the full terminal width"),
+];
+
+const DIFF_OPTIONS: &[(&str, &str)] = &[
+    ("turn", "Per-turn checkpoint diff (`/diff turn [N]`)"),
+    ("last", "Diff of the last agent turn"),
+];
+
+const WEB_SEARCH_OPTIONS: &[(&str, &str)] = &[
+    ("status", "Show web search status and active provider"),
+    (
+        "on",
+        "Enable web search (optionally `/web-search on <provider>`)",
+    ),
+    ("off", "Disable web search"),
+];
+
+const WEB_SEARCH_PROVIDERS: &[(&str, &str)] = &[
+    ("duckduckgo", "Zero-key DuckDuckGo HTML search (default)"),
+    ("searxng", "Self-hosted SearXNG JSON API"),
+    ("firecrawl", "Local or cloud Firecrawl search"),
+    ("brave", "Brave Search API (BRAVE_API_KEY)"),
+    ("tavily", "Tavily Search API (TAVILY_API_KEY)"),
+    ("exa", "Exa Search API"),
+    ("kagi", "Kagi Search API"),
+];
+
+/// Fixed-value argument completion for one slash command: typing `/<alias> <partial>` offers
+/// `/<canonical> <value>` for every value containing `<partial>`. Commands whose values are
+/// dynamic (models, themes, profiles, agents, ...) are handled in `compute_slash_suggestions`.
+struct StaticArgSpec {
+    aliases: &'static [&'static str],
+    canonical: &'static str,
+    badge: &'static str,
+    options: &'static [(&'static str, &'static str)],
+}
+
+/// Add a row here to give a slash command Tab-completable arguments.
+const STATIC_ARG_SPECS: &[StaticArgSpec] = &[
+    StaticArgSpec {
+        aliases: &["approvals", "approve"],
+        canonical: "approvals",
+        badge: "Policy",
+        options: APPROVAL_OPTIONS,
+    },
+    StaticArgSpec {
+        aliases: &["sandbox"],
+        canonical: "sandbox",
+        badge: "Sandbox",
+        options: SANDBOX_OPTIONS,
+    },
+    StaticArgSpec {
+        aliases: &["persistent"],
+        canonical: "persistent",
+        badge: "Mode",
+        options: PERSISTENT_OPTIONS,
+    },
+    StaticArgSpec {
+        aliases: &["vim"],
+        canonical: "vim",
+        badge: "Vim",
+        options: VIM_OPTIONS,
+    },
+    StaticArgSpec {
+        aliases: &["sidebar"],
+        canonical: "sidebar",
+        badge: "View",
+        options: SIDEBAR_OPTIONS,
+    },
+    StaticArgSpec {
+        aliases: &["minimal", "minimal-context"],
+        canonical: "minimal",
+        badge: "Mode",
+        options: MINIMAL_OPTIONS,
+    },
+    StaticArgSpec {
+        aliases: &["config"],
+        canonical: "config",
+        badge: "Config",
+        options: CONFIG_OPTIONS,
+    },
+    StaticArgSpec {
+        aliases: &["update"],
+        canonical: "update",
+        badge: "Update",
+        options: UPDATE_OPTIONS,
+    },
+    StaticArgSpec {
+        aliases: &["copy"],
+        canonical: "copy",
+        badge: "Copy",
+        options: COPY_OPTIONS,
+    },
+    StaticArgSpec {
+        aliases: &["goal"],
+        canonical: "goal",
+        badge: "Goal",
+        options: GOAL_OPTIONS,
+    },
+    StaticArgSpec {
+        aliases: &["fold"],
+        canonical: "fold",
+        badge: "View",
+        options: FOLD_OPTIONS,
+    },
+    StaticArgSpec {
+        aliases: &["check"],
+        canonical: "check",
+        badge: "Check",
+        options: CHECK_OPTIONS,
+    },
+    StaticArgSpec {
+        aliases: &["trust"],
+        canonical: "trust",
+        badge: "Trust",
+        options: TRUST_OPTIONS,
+    },
+    StaticArgSpec {
+        aliases: &["width"],
+        canonical: "width",
+        badge: "View",
+        options: WIDTH_OPTIONS,
+    },
+    StaticArgSpec {
+        aliases: &["diff"],
+        canonical: "diff",
+        badge: "Diff",
+        options: DIFF_OPTIONS,
+    },
+];
+
+fn arg_suggestion(
+    insert: String,
+    description: &str,
+    badge: &str,
+    arg_hint: &str,
+    needs_more_input: bool,
+) -> SlashSuggestion {
+    SlashSuggestion {
+        label: insert.trim_end().to_string(),
+        insert,
+        arg_hint: arg_hint.to_string(),
+        description: description.to_string(),
+        badge: Some(badge.to_string()),
+        needs_more_input,
+    }
+}
+
+/// Filters `options` by `arg_q` (case-insensitive substring) into `/<canonical> <value>` rows.
+fn static_arg_suggestions(
+    canonical: &str,
+    badge: &str,
+    options: &[(&str, &str)],
+    arg_q: &str,
+) -> Vec<SlashSuggestion> {
+    options
+        .iter()
+        .filter(|(opt, _)| arg_q.is_empty() || opt.to_ascii_lowercase().contains(arg_q))
+        .map(|(opt, desc)| arg_suggestion(format!("/{canonical} {opt}"), desc, badge, "", false))
+        .collect()
+}
+
+/// Returns the remainder after `sub` when `arg_q` is `<sub><whitespace>...`.
+fn strip_sub_arg<'a>(arg_q: &'a str, sub: &str) -> Option<&'a str> {
+    arg_q
+        .strip_prefix(sub)
+        .filter(|rest| rest.starts_with(char::is_whitespace))
+        .map(str::trim_start)
+}
+
+fn web_search_arg_suggestions(arg_q: &str) -> Vec<SlashSuggestion> {
+    if let Some(q) = strip_sub_arg(arg_q, "on").or_else(|| strip_sub_arg(arg_q, "enable")) {
+        if q.contains(char::is_whitespace) {
+            return Vec::new();
+        }
+        return static_arg_suggestions("web-search on", "Search", WEB_SEARCH_PROVIDERS, q);
+    }
+    static_arg_suggestions("web-search", "Search", WEB_SEARCH_OPTIONS, arg_q)
+}
 
 const IMPORT_OPTIONS: &[(&str, &str)] = &[
     ("skills", "Scan skills from Claude, Codex, Pi, OpenCode, Agents, Gemini, Cursor, path, or Git (dry run)"),
@@ -1529,35 +1867,13 @@ impl AppState {
         if let Some((cmd_raw, rest_raw)) = after_slash.split_once(char::is_whitespace) {
             let cmd = cmd_raw.trim().to_ascii_lowercase();
             let arg_q = rest_raw.trim_start().to_ascii_lowercase();
+            if let Some(spec) = STATIC_ARG_SPECS
+                .iter()
+                .find(|spec| spec.aliases.contains(&cmd.as_str()))
+            {
+                return static_arg_suggestions(spec.canonical, spec.badge, spec.options, &arg_q);
+            }
             match cmd.as_str() {
-                "approvals" | "approve" => {
-                    return APPROVAL_OPTIONS
-                        .iter()
-                        .filter(|(mode, _)| arg_q.is_empty() || mode.contains(&arg_q))
-                        .map(|(mode, desc)| SlashSuggestion {
-                            insert: format!("/approvals {mode}"),
-                            label: format!("/approvals {mode}"),
-                            arg_hint: String::new(),
-                            description: (*desc).to_string(),
-                            badge: Some("Policy".into()),
-                            needs_more_input: false,
-                        })
-                        .collect();
-                }
-                "sandbox" => {
-                    return SANDBOX_OPTIONS
-                        .iter()
-                        .filter(|(mode, _)| arg_q.is_empty() || mode.contains(&arg_q))
-                        .map(|(mode, desc)| SlashSuggestion {
-                            insert: format!("/sandbox {mode}"),
-                            label: format!("/sandbox {mode}"),
-                            arg_hint: String::new(),
-                            description: (*desc).to_string(),
-                            badge: Some("Sandbox".into()),
-                            needs_more_input: false,
-                        })
-                        .collect();
-                }
                 "entropy" => {
                     let loop_desc = if self.config.welcome_animation_loop_enabled() {
                         "Toggle continuous welcome animation loop (currently ON; saved to config)"
@@ -1585,62 +1901,6 @@ impl AppState {
                         })
                         .collect();
                 }
-                "persistent" => {
-                    const PERSISTENT_OPTS: &[(&str, &str)] = &[
-                        ("on", "Enable persistent edit-verification nudges before stopping"),
-                        ("off", "Disable persistent mode"),
-                    ];
-                    return PERSISTENT_OPTS
-                        .iter()
-                        .filter(|(opt, _)| arg_q.is_empty() || opt.contains(&arg_q))
-                        .map(|(opt, desc)| SlashSuggestion {
-                            insert: format!("/persistent {opt}"),
-                            label: format!("/persistent {opt}"),
-                            arg_hint: String::new(),
-                            description: (*desc).to_string(),
-                            badge: Some("Mode".into()),
-                            needs_more_input: false,
-                        })
-                        .collect();
-                }
-                "vim" => {
-                    const VIM_OPTS: &[(&str, &str)] = &[
-                        ("on", "Enable modal Vim Normal/Insert composer keybindings"),
-                        ("off", "Disable modal Vim composer keybindings"),
-                        ("copy", "Enter Vim transcript copy & quote mode (Alt+V / F8)"),
-                    ];
-                    return VIM_OPTS
-                        .iter()
-                        .filter(|(opt, _)| arg_q.is_empty() || opt.contains(&arg_q))
-                        .map(|(opt, desc)| SlashSuggestion {
-                            insert: format!("/vim {opt}"),
-                            label: format!("/vim {opt}"),
-                            arg_hint: String::new(),
-                            description: (*desc).to_string(),
-                            badge: Some("Vim".into()),
-                            needs_more_input: false,
-                        })
-                        .collect();
-                }
-                "sidebar" => {
-                    const SIDEBAR_OPTS: &[(&str, &str)] = &[
-                        ("show", "Show docked right-hand sidebars"),
-                        ("hide", "Hide docked right-hand sidebars"),
-                        ("files", "Toggle the live Changed-Files sidebar"),
-                    ];
-                    return SIDEBAR_OPTS
-                        .iter()
-                        .filter(|(opt, _)| arg_q.is_empty() || opt.contains(&arg_q))
-                        .map(|(opt, desc)| SlashSuggestion {
-                            insert: format!("/sidebar {opt}"),
-                            label: format!("/sidebar {opt}"),
-                            arg_hint: String::new(),
-                            description: (*desc).to_string(),
-                            badge: Some("View".into()),
-                            needs_more_input: false,
-                        })
-                        .collect();
-                }
                 "automations" | "automation" => {
                     let mut items = Vec::new();
                     for a in &self.config.automations {
@@ -1663,25 +1923,6 @@ impl AppState {
                         }
                     }
                     return items;
-                }
-                "minimal" | "minimal-context" => {
-                    const MINIMAL_OPTIONS: &[(&str, &str)] = &[
-                        ("on", "Enable bash-only minimal context mode (prompts security warning)"),
-                        ("off", "Disable minimal context mode and restore full tools + approvals"),
-                        ("status", "Show current minimal context mode & safety guard status"),
-                    ];
-                    return MINIMAL_OPTIONS
-                        .iter()
-                        .filter(|(opt, _)| arg_q.is_empty() || opt.contains(&arg_q))
-                        .map(|(opt, desc)| SlashSuggestion {
-                            insert: format!("/minimal {opt}"),
-                            label: format!("/minimal {opt}"),
-                            arg_hint: String::new(),
-                            description: (*desc).to_string(),
-                            badge: Some("Mode".into()),
-                            needs_more_input: false,
-                        })
-                        .collect();
                 }
                 "export" => {
                     const EXPORT_OPTIONS: &[(&str, &str)] = &[
@@ -1775,6 +2016,9 @@ impl AppState {
                         ("read-only", "Preset", "Read-only inspection and search (no edits or shell execution)"),
                         ("chat-only", "Preset", "No tools enabled (0 schema tokens; pure chat and Q&A)"),
                         ("all-tools", "Preset", "Every built-in, swarm, memory, git & web tool enabled"),
+                        ("grouped", "View", "Collapse tool runs into expandable activity rows (default)"),
+                        ("normal", "View", "One compact card per tool call"),
+                        ("verbose", "View", "Fully expanded tool cards (same as Ctrl+E)"),
                         ("all", "View", "Show all tool calls in transcript"),
                         ("errors", "View", "Hide successful tool calls; show only failures"),
                         ("none", "View", "Hide all completed tool cards"),
@@ -1789,34 +2033,6 @@ impl AppState {
                             arg_hint: String::new(),
                             description: (*desc).to_string(),
                             badge: Some((*badge).to_string()),
-                            needs_more_input: false,
-                        })
-                        .collect();
-                }
-                "config" => {
-                    return CONFIG_OPTIONS
-                        .iter()
-                        .filter(|(opt, _)| arg_q.is_empty() || opt.contains(&arg_q))
-                        .map(|(opt, desc)| SlashSuggestion {
-                            insert: format!("/config {opt}"),
-                            label: format!("/config {opt}"),
-                            arg_hint: String::new(),
-                            description: (*desc).to_string(),
-                            badge: Some("Config".into()),
-                            needs_more_input: false,
-                        })
-                        .collect();
-                }
-                "update" => {
-                    return UPDATE_OPTIONS
-                        .iter()
-                        .filter(|(opt, _)| arg_q.is_empty() || opt.contains(&arg_q))
-                        .map(|(opt, desc)| SlashSuggestion {
-                            insert: format!("/update {opt}"),
-                            label: format!("/update {opt}"),
-                            arg_hint: String::new(),
-                            description: (*desc).to_string(),
-                            badge: Some("Update".into()),
                             needs_more_input: false,
                         })
                         .collect();
@@ -1959,24 +2175,7 @@ impl AppState {
                     return out;
                 }
                 "think" | "effort" => {
-                    return THINK_OPTIONS
-                        .iter()
-                        .filter(|(opt, _)| arg_q.is_empty() || opt.contains(&arg_q))
-                        .map(|(opt, desc)| SlashSuggestion {
-                            insert: format!("/think {opt}"),
-                            label: format!("/think {opt}"),
-                            arg_hint: String::new(),
-                            description: (*desc).to_string(),
-                            badge: Some(
-                                if *opt == self.connection.reasoning_effort.config_value() {
-                                    "Active".into()
-                                } else {
-                                    "Think".into()
-                                },
-                            ),
-                            needs_more_input: false,
-                        })
-                        .collect();
+                    return self.think_arg_suggestions(&arg_q);
                 }
                 "theme" => {
                     let active = crate::ui::active_theme_name();
@@ -2034,34 +2233,6 @@ impl AppState {
                             arg_hint: String::new(),
                             description: (*desc).to_string(),
                             badge: Some("Review".into()),
-                            needs_more_input: false,
-                        })
-                        .collect();
-                }
-                "copy" => {
-                    return COPY_OPTIONS
-                        .iter()
-                        .filter(|(opt, _)| arg_q.is_empty() || opt.contains(&arg_q))
-                        .map(|(opt, desc)| SlashSuggestion {
-                            insert: format!("/copy {opt}"),
-                            label: format!("/copy {opt}"),
-                            arg_hint: String::new(),
-                            description: (*desc).to_string(),
-                            badge: Some("Copy".into()),
-                            needs_more_input: false,
-                        })
-                        .collect();
-                }
-                "goal" => {
-                    return GOAL_OPTIONS
-                        .iter()
-                        .filter(|(opt, _)| arg_q.is_empty() || opt.contains(&arg_q))
-                        .map(|(opt, desc)| SlashSuggestion {
-                            insert: format!("/goal {opt}"),
-                            label: format!("/goal {opt}"),
-                            arg_hint: String::new(),
-                            description: (*desc).to_string(),
-                            badge: Some("Goal".into()),
                             needs_more_input: false,
                         })
                         .collect();
@@ -2160,6 +2331,15 @@ impl AppState {
                     });
                     return matches;
                 }
+                "agent" => {
+                    return self.agent_arg_suggestions(&arg_q);
+                }
+                "mcp" => {
+                    return self.mcp_arg_suggestions(&arg_q);
+                }
+                "web-search" | "websearch" | "web" => {
+                    return web_search_arg_suggestions(&arg_q);
+                }
                 _ => return Vec::new(),
             }
         }
@@ -2230,22 +2410,7 @@ impl AppState {
                     continue;
                 }
                 let has_required = prompt.arguments.iter().any(|a| a.required);
-                let arg_hint = if prompt.arguments.is_empty() {
-                    String::new()
-                } else {
-                    prompt
-                        .arguments
-                        .iter()
-                        .map(|a| {
-                            if a.required {
-                                format!("<{}>", a.name)
-                            } else {
-                                format!("[{}]", a.name)
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                };
+                let arg_hint = mcp_prompt_arg_hint(&prompt);
                 let desc = if prompt.description.is_empty() {
                     format!("Run MCP prompt `{}` from `{}`", prompt.name, prompt.server)
                 } else {
@@ -2419,6 +2584,164 @@ impl AppState {
                 needs_more_input: false,
             });
             added += 1;
+        }
+        out
+    }
+
+    /// `/think` argument completion: effort levels plus `first <effort|clear>` and
+    /// `summary <mode>` subforms.
+    fn think_arg_suggestions(&self, arg_q: &str) -> Vec<SlashSuggestion> {
+        let badge = |is_active: bool| if is_active { "Active" } else { "Think" };
+        if let Some(q) = strip_sub_arg(arg_q, "first") {
+            let active = self.connection.first_step_effort.map(|e| e.config_value());
+            return THINK_LEVELS
+                .iter()
+                .copied()
+                .chain([(
+                    "clear",
+                    "Remove the first-step override (every step uses the main budget)",
+                )])
+                .filter(|(opt, _)| q.is_empty() || opt.contains(q))
+                .map(|(opt, desc)| {
+                    let is_active = active == Some(opt) || (active.is_none() && opt == "clear");
+                    arg_suggestion(
+                        format!("/think first {opt}"),
+                        desc,
+                        badge(is_active),
+                        "",
+                        false,
+                    )
+                })
+                .collect();
+        }
+        if let Some(q) = strip_sub_arg(arg_q, "summary") {
+            let active = self.connection.reasoning_summary.config_value();
+            return THINK_SUMMARY_OPTIONS
+                .iter()
+                .filter(|(opt, _)| q.is_empty() || opt.contains(q))
+                .map(|(opt, desc)| {
+                    arg_suggestion(
+                        format!("/think summary {opt}"),
+                        desc,
+                        badge(*opt == active),
+                        "",
+                        false,
+                    )
+                })
+                .collect();
+        }
+        let active = self.connection.reasoning_effort.config_value();
+        let mut out: Vec<SlashSuggestion> = THINK_LEVELS
+            .iter()
+            .filter(|(opt, _)| arg_q.is_empty() || opt.contains(arg_q))
+            .map(|(opt, desc)| {
+                arg_suggestion(
+                    format!("/think {opt}"),
+                    desc,
+                    badge(*opt == active),
+                    "",
+                    false,
+                )
+            })
+            .collect();
+        for (sub, hint, desc) in [
+            (
+                "first",
+                "<effort|clear>",
+                "Override the reasoning budget for the first step of each turn only",
+            ),
+            (
+                "summary",
+                "<auto|concise|detailed|none>",
+                "Set the Responses API reasoning summary mode",
+            ),
+        ] {
+            if arg_q.is_empty() || sub.contains(arg_q) {
+                out.push(arg_suggestion(
+                    format!("/think {sub} "),
+                    desc,
+                    "Think",
+                    hint,
+                    true,
+                ));
+            }
+        }
+        out
+    }
+
+    /// `/agent` argument completion: `list` plus discovered custom agent names.
+    fn agent_arg_suggestions(&self, arg_q: &str) -> Vec<SlashSuggestion> {
+        if arg_q.contains(char::is_whitespace) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if arg_q.is_empty() || "list".contains(arg_q) {
+            out.push(arg_suggestion(
+                "/agent list".into(),
+                "List custom agent roles",
+                "Agent",
+                "",
+                false,
+            ));
+        }
+        let agents =
+            entropy::discover_agents(Some(&self.workspace_root), self.is_workspace_trusted());
+        for agent in agents {
+            if arg_q.is_empty() || agent.name.to_ascii_lowercase().contains(arg_q) {
+                out.push(arg_suggestion(
+                    format!("/agent {} ", agent.name),
+                    &agent.description,
+                    agent.scope.label(),
+                    "<task>",
+                    true,
+                ));
+            }
+        }
+        out
+    }
+
+    /// `/mcp` argument completion: `auth <http server>` and `reconnect`.
+    fn mcp_arg_suggestions(&self, arg_q: &str) -> Vec<SlashSuggestion> {
+        if let Some(q) = strip_sub_arg(arg_q, "auth").or_else(|| strip_sub_arg(arg_q, "login")) {
+            if q.contains(char::is_whitespace) {
+                return Vec::new();
+            }
+            return self
+                .config
+                .mcp
+                .iter()
+                .filter(|(name, server)| {
+                    server.is_http() && (q.is_empty() || name.to_ascii_lowercase().contains(q))
+                })
+                .map(|(name, _)| {
+                    arg_suggestion(
+                        format!("/mcp auth {name}"),
+                        "OAuth-login to this HTTP MCP server",
+                        "MCP",
+                        "",
+                        false,
+                    )
+                })
+                .collect();
+        }
+        let mut out = Vec::new();
+        if arg_q.is_empty() || "auth".contains(arg_q) {
+            out.push(arg_suggestion(
+                "/mcp auth ".into(),
+                "OAuth-login to an HTTP MCP server",
+                "MCP",
+                "<server>",
+                true,
+            ));
+        }
+        if arg_q.is_empty() || "reconnect".contains(arg_q) {
+            out.push(arg_suggestion(
+                "/mcp reconnect".into(),
+                "Reconnect configured MCP servers",
+                "MCP",
+                "",
+                false,
+            ));
         }
         out
     }

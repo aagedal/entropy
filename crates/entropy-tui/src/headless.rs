@@ -108,6 +108,34 @@ enum JsonlWriter {
 pub(crate) struct JsonlSink {
     stats: std::sync::Mutex<JsonlStats>,
     writer: JsonlWriter,
+    /// Optional session spending tracker reported in the terminal summary (`budget`).
+    spend: std::sync::Mutex<Option<Arc<entropy::SpendTracker>>>,
+}
+
+/// Error returned by headless runs stopped by the `[budget]` / `--max-cost` spending cap
+/// (mapped to [`crate::EXIT_BUDGET_EXHAUSTED`] by `main`).
+#[derive(Debug)]
+pub(crate) struct BudgetExhausted(pub String);
+
+impl std::fmt::Display for BudgetExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BudgetExhausted {}
+
+/// Classifies a headless run outcome for the JSONL summary `finished_reason` field.
+pub(crate) fn headless_finished_reason(error: Option<&str>, budget_halted: bool) -> &'static str {
+    if budget_halted {
+        "budget_exhausted"
+    } else {
+        match error {
+            None => "completed",
+            Some("interrupted") => "interrupted",
+            Some(_) => "error",
+        }
+    }
 }
 
 impl JsonlSink {
@@ -131,6 +159,7 @@ impl JsonlSink {
                     tx: std::sync::Mutex::new(Some(tx)),
                     handle: std::sync::Mutex::new(Some(handle)),
                 },
+                spend: std::sync::Mutex::new(None),
             }
         } else {
             Self::with_writer(Box::new(io::stdout()))
@@ -141,7 +170,14 @@ impl JsonlSink {
         Self {
             stats: std::sync::Mutex::new(JsonlStats::default()),
             writer: JsonlWriter::Sync(std::sync::Mutex::new(writer)),
+            spend: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Attaches the run's spending tracker so the summary reports `budget` and detects
+    /// `finished_reason: "budget_exhausted"`.
+    pub(crate) fn set_spend_tracker(&self, spend: Arc<entropy::SpendTracker>) {
+        *self.spend.lock().unwrap_or_else(|e| e.into_inner()) = Some(spend);
     }
 
     fn write_json_line<T: serde::Serialize + ?Sized>(&self, value: &T) {
@@ -217,6 +253,13 @@ impl JsonlSink {
             } else {
                 None
             };
+            let spend = self
+                .spend
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|t| t.snapshot());
+            let budget_halted = spend.as_ref().is_some_and(|s| s.halts > 0);
             serde_json::json!({
                 "type": "summary",
                 "chat": chat_id,
@@ -243,6 +286,8 @@ impl JsonlSink {
                 "estimated_cost_usd": stats.estimated_cost_usd,
                 "ok": error.is_none(),
                 "error": error,
+                "finished_reason": headless_finished_reason(error, budget_halted),
+                "budget": spend.as_ref().map(entropy::SpendSnapshot::to_json),
             })
         };
         self.write_json_line(&summary);
@@ -358,6 +403,10 @@ pub(crate) async fn run_headless_with_jsonl_sink(
 ) -> anyhow::Result<()> {
     let started_at = Instant::now();
     let chat_id = chat.id.clone();
+    let spend = Arc::new(entropy::SpendTracker::from_config(&config));
+    if let Some(js) = &jsonl_sink {
+        js.set_spend_tracker(spend.clone());
+    }
     let verbosity = connection.endpoint_for_config(&config).text_verbosity;
     let emit_early_err = |err: anyhow::Error| -> anyhow::Error {
         if let Some(js) = &jsonl_sink {
@@ -586,6 +635,7 @@ pub(crate) async fn run_headless_with_jsonl_sink(
             minimal_context,
             toolset: Some(effective_toolset),
             chat_id: Some(chat.id.clone()),
+            spend: Some(spend.clone()),
         },
     ) {
         Ok(c) => c,
@@ -624,6 +674,12 @@ pub(crate) async fn run_headless_with_jsonl_sink(
         .await;
     if (interrupted.load(std::sync::atomic::Ordering::SeqCst) || *stopped_check.borrow()) && res.is_ok() {
         res = Err(anyhow::anyhow!("interrupted"));
+    }
+    if res.is_ok() && spend.halts() > 0 {
+        res = Err(anyhow::Error::new(BudgetExhausted(format!(
+            "session spending cap reached ({}); stopped before the next model request. Raise it with `--max-cost <USD>` or `[budget] session_usd`.",
+            spend.snapshot().short_label()
+        ))));
     }
     if let Some(js) = &jsonl_sink {
         let err_msg = res.as_ref().err().map(|e| format!("{e:#}"));

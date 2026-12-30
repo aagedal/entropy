@@ -230,6 +230,10 @@ impl BudgetStopReason {
     }
 }
 
+/// Sub-agent result text when the parent session's `[budget]` spending cap is reached.
+const SPEND_CAP_STOP: &str =
+    "Sub-agent stopped: the session spending cap was reached before its next model request.";
+
 fn budget_exhausted_reason(
     sub_budget: SubagentBudget,
     est_cumulative_tokens: u64,
@@ -323,6 +327,14 @@ pub struct SubagentCapabilities {
     /// Maximum sub-agent nesting depth (`0` or `1` = no nested sub-agents; `2` = depth-1
     /// sub-agents may fan out focused read-only child sub-agents). Clamped to `1..=2`.
     pub max_depth: u8,
+    /// Optional shared session spending tracker (`[budget]`): sub-agent requests are recorded
+    /// against the parent session's cap and the sub-agent stops once the cap is reached.
+    pub spend: Option<Arc<crate::budget::SpendTracker>>,
+    /// Parent session hooks. Only `post-tool` `rewrite = true` hooks apply inside sub-agents, so
+    /// redaction covers sub-agent tool results too (set from the parent's [`HookRunner`]).
+    ///
+    /// [`HookRunner`]: crate::hooks::HookRunner
+    pub hooks: Option<crate::hooks::HookRunner>,
 }
 
 impl SubagentCapabilities {
@@ -1414,6 +1426,12 @@ async fn run_subagent_loop_with_capabilities_body(
     let mut own_usage = TokenUsage::default();
     let mut has_own_usage = false;
     let mut own_steps: u64 = 0;
+    let long_context_above = crate::budget::long_context_threshold(
+        caps.spend.as_deref(),
+        &endpoint.model,
+        &endpoint.completions_url,
+    );
+    let mut own_long_context = crate::models::UsageTokens::default();
     let mut own_llm_ms: u64 = 0;
     let mut est_cumulative_tokens: u64 = 0;
     let inline_cap = subagent_inline_output_cap(endpoint.context_window);
@@ -1523,7 +1541,13 @@ async fn run_subagent_loop_with_capabilities_body(
         }
         let client = crate::wire::http_client();
         let wire = endpoint.wire_protocol();
-        let budget = ContextBudget::for_subagent(endpoint.context_window);
+        // Keep sub-agents below the model's long-context price tier like the main session.
+        let budget = ContextBudget::for_subagent(endpoint.context_window).with_compaction_config(
+            &crate::config::CompactionConfig {
+                price_tier_tokens: long_context_above,
+                ..Default::default()
+            },
+        );
         let mut prune_state = child_chat
             .as_ref()
             .map(|c| c.prune_state.clone())
@@ -1569,6 +1593,9 @@ async fn run_subagent_loop_with_capabilities_body(
             }
             if *subagent_cancel.borrow() {
                 return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string()));
+            }
+            if caps.spend.as_ref().is_some_and(|s| s.is_exhausted()) {
+                return Ok(SubagentOutcome::Cancelled(SPEND_CAP_STOP.to_string()));
             }
             if let Some(rx) = steer_rx.as_mut() {
                 let mut steers = Vec::new();
@@ -1696,10 +1723,15 @@ async fn run_subagent_loop_with_capabilities_body(
                 &mut run_usage,
                 &mut has_run_usage,
                 observer,
+                caps.spend.as_deref(),
+                endpoint,
             );
             own_steps = own_steps.saturating_add(1);
             if let Some(u) = reply.usage {
                 has_own_usage = true;
+                if long_context_above.is_some_and(|above| u.prompt_tokens > above) {
+                    own_long_context = own_long_context.saturating_add(u.into());
+                }
                 own_usage.prompt_tokens = own_usage.prompt_tokens.saturating_add(u.prompt_tokens);
                 own_usage.completion_tokens =
                     own_usage.completion_tokens.saturating_add(u.completion_tokens);
@@ -2381,6 +2413,8 @@ async fn run_subagent_loop_with_capabilities_body(
                                         secret_env_vars: caps_ref.secret_env_vars.clone(),
                                         direct_secrets: caps_ref.direct_secrets.clone(),
                                         max_depth: 1,
+                                        spend: caps_ref.spend.clone(),
+                                        hooks: caps_ref.hooks.clone(),
                                     };
                                     let max_steps_ceiling = sub_budget.max_steps.clamp(1, 8);
                                     let remaining_dur = deadline.map(|dl| {
@@ -2646,6 +2680,8 @@ async fn run_subagent_loop_with_capabilities_body(
                                     secret_env_vars: caps.secret_env_vars.clone(),
                                     direct_secrets: caps.direct_secrets.clone(),
                                     max_depth: 1,
+                                    spend: caps.spend.clone(),
+                                    hooks: caps.hooks.clone(),
                                 };
                                 let max_steps_ceiling = sub_budget.max_steps.clamp(1, 8);
                                 let remaining_dur = deadline.map(|dl| {
@@ -2943,6 +2979,29 @@ async fn run_subagent_loop_with_capabilities_body(
             for (call_idx, (sub_call, (executed, mut tool_out))) in
                 reply.calls.iter().zip(outputs).enumerate()
             {
+                if executed
+                    && let Some(hooks) = caps.hooks.as_ref()
+                    && hooks.has_rewrite_for_tool(&sub_call.name)
+                {
+                    // Redaction hooks run with a fresh channel: the bounded hook timeout decides,
+                    // and a stop must never let unredacted output into the child transcript.
+                    let (_keep, hook_cancel) = watch::channel(false);
+                    let outcome = hooks
+                        .run_post_tool_with_output(
+                            &sub_call.name,
+                            None,
+                            Some(&sub_call.arguments),
+                            crate::attachments::tool_result_text(&tool_out),
+                            hook_cancel,
+                        )
+                        .await;
+                    if let Some(rewritten) = &outcome.rewritten {
+                        crate::attachments::replace_tool_result_text(&mut tool_out, rewritten);
+                    }
+                    if let Some(diag) = &outcome.notes {
+                        crate::attachments::append_tool_result_note(&mut tool_out, diag);
+                    }
+                }
                 let failed = tool_output_failed(&sub_call.name, &tool_out);
                 if executed
                     && let Some(nudge) =
@@ -3017,6 +3076,9 @@ async fn run_subagent_loop_with_capabilities_body(
         }
         if *subagent_cancel.borrow() {
             return Ok(SubagentOutcome::Cancelled("Stopped by user.".to_string()));
+        }
+        if caps.spend.as_ref().is_some_and(|s| s.is_exhausted()) {
+            return Ok(SubagentOutcome::Cancelled(SPEND_CAP_STOP.to_string()));
         }
         let late_steers = close_and_drain_bg_steers(sessions, &mut steer_rx);
         if !late_steers.is_empty() {
@@ -3141,10 +3203,15 @@ async fn run_subagent_loop_with_capabilities_body(
                                 &mut run_usage,
                                 &mut has_run_usage,
                                 observer,
+                                caps.spend.as_deref(),
+                                endpoint,
                             );
                             own_steps = own_steps.saturating_add(1);
                             if let Some(u) = r.usage {
                                 has_own_usage = true;
+                                if long_context_above.is_some_and(|above| u.prompt_tokens > above) {
+                                    own_long_context = own_long_context.saturating_add(u.into());
+                                }
                                 own_usage.prompt_tokens =
                                     own_usage.prompt_tokens.saturating_add(u.prompt_tokens);
                                 own_usage.completion_tokens =
@@ -3203,10 +3270,15 @@ async fn run_subagent_loop_with_capabilities_body(
             &mut run_usage,
             &mut has_run_usage,
             observer,
+            caps.spend.as_deref(),
+            endpoint,
         );
         own_steps = own_steps.saturating_add(1);
         if let Some(u) = synth_reply.usage {
             has_own_usage = true;
+            if long_context_above.is_some_and(|above| u.prompt_tokens > above) {
+                own_long_context = own_long_context.saturating_add(u.into());
+            }
             own_usage.prompt_tokens = own_usage.prompt_tokens.saturating_add(u.prompt_tokens);
             own_usage.completion_tokens =
                 own_usage.completion_tokens.saturating_add(u.completion_tokens);
@@ -3343,6 +3415,7 @@ async fn run_subagent_loop_with_capabilities_body(
                 completion_tokens: own_usage.completion_tokens,
                 cached_tokens: own_usage.cached_tokens,
                 cache_write_tokens: own_usage.cache_write_tokens,
+                long_context: own_long_context,
                 llm_ms: own_llm_ms,
             })
             .await;
@@ -3822,13 +3895,19 @@ fn combine_persisted_usage(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_usage(
     sub_id: &str,
     step_usage: Option<TokenUsage>,
     cumulative: &mut TokenUsage,
     has_usage: &mut bool,
     observer: Option<&dyn SubagentObserver>,
+    spend: Option<&crate::budget::SpendTracker>,
+    endpoint: &ModelEndpoint,
 ) {
+    if let Some(spend) = spend {
+        spend.record_usage(&endpoint.model, &endpoint.completions_url, step_usage);
+    }
     let Some(u) = step_usage else { return };
     *has_usage = true;
     cumulative.prompt_tokens = cumulative.prompt_tokens.saturating_add(u.prompt_tokens);
@@ -4016,6 +4095,56 @@ impl SubagentHandler for DefaultSubagentHandler {
         call: ToolCall,
         cancel: watch::Receiver<bool>,
     ) -> Pin<Box<dyn Future<Output = String> + Send + '_>> {
+        self.run_impl(chat_id, call, cancel, None)
+    }
+
+    fn run_with_hooks(
+        &self,
+        chat_id: String,
+        call: ToolCall,
+        cancel: watch::Receiver<bool>,
+        hooks: Option<crate::hooks::HookRunner>,
+    ) -> Pin<Box<dyn Future<Output = String> + Send + '_>> {
+        self.run_impl(chat_id, call, cancel, hooks)
+    }
+}
+
+/// Fires detached `subagent-stop` hooks for a finished sub-agent.
+fn notify_subagent_stop(
+    hooks: Option<&crate::hooks::HookRunner>,
+    req: &SubagentRequest,
+    background: bool,
+    summary: &str,
+    cancelled: bool,
+) {
+    let Some(hooks) = hooks else {
+        return;
+    };
+    let outcome = crate::hooks::subagent_outcome(summary, cancelled);
+    let ctx = crate::hooks::subagent_stop_context(
+        &req.id,
+        &req.role,
+        req.mode.label(),
+        outcome,
+        background,
+        summary,
+    );
+    hooks.spawn_notify(
+        crate::hooks::HookEvent::SubagentStop,
+        Some(&req.role),
+        outcome,
+        ctx,
+    );
+}
+
+impl DefaultSubagentHandler {
+    fn run_impl(
+        &self,
+        chat_id: String,
+        call: ToolCall,
+        cancel: watch::Receiver<bool>,
+        hooks: Option<crate::hooks::HookRunner>,
+    ) -> Pin<Box<dyn Future<Output = String> + Send + '_>> {
         Box::pin(async move {
             let parsed_obj = crate::wire::parse_tool_args_object(&call.arguments);
             let action = parsed_obj
@@ -4136,7 +4265,10 @@ impl SubagentHandler for DefaultSubagentHandler {
                 let observer = self.observer.clone();
                 let persistence = self.persistence.clone();
                 let lsp = self.lsp.clone();
-                let capabilities = self.capabilities.clone();
+                let mut capabilities = self.capabilities.clone();
+                if hooks.is_some() {
+                    capabilities.hooks = hooks.clone();
+                }
                 let board = self.board.clone();
                 let spawn_chat_id = chat_id.clone();
                 let spawn_id = bg_id.clone();
@@ -4147,6 +4279,7 @@ impl SubagentHandler for DefaultSubagentHandler {
                 let role_label = req.role.clone();
                 let mode_label = req.mode.label();
                 let spawn_req = req;
+                let bg_hooks = hooks;
                 tokio::spawn(async move {
                     struct BgFinishGuard {
                         sessions: Arc<SessionManager>,
@@ -4182,6 +4315,13 @@ impl SubagentHandler for DefaultSubagentHandler {
                             "Stopped by user.".into(),
                             true,
                         );
+                        notify_subagent_stop(
+                            bg_hooks.as_ref(),
+                            &spawn_req,
+                            true,
+                            "Stopped by user.",
+                            true,
+                        );
                         return;
                     } else {
                         tokio::select! {
@@ -4198,6 +4338,13 @@ impl SubagentHandler for DefaultSubagentHandler {
                                     &spawn_chat_id,
                                     &spawn_id,
                                     "Stopped by user.".into(),
+                                    true,
+                                );
+                                notify_subagent_stop(
+                                    bg_hooks.as_ref(),
+                                    &spawn_req,
+                                    true,
+                                    "Stopped by user.",
                                     true,
                                 );
                                 return;
@@ -4229,6 +4376,13 @@ impl SubagentHandler for DefaultSubagentHandler {
                     .await;
                     let was_cancelled = *own_cancel.borrow();
                     finish_guard.armed = false;
+                    notify_subagent_stop(
+                        bg_hooks.as_ref(),
+                        &spawn_req,
+                        true,
+                        &summary,
+                        was_cancelled,
+                    );
                     bg_for_task.finish(&spawn_chat_id, &spawn_id, summary, was_cancelled);
                 });
 
@@ -4270,7 +4424,9 @@ impl SubagentHandler for DefaultSubagentHandler {
                 chat_id: chat_id.clone(),
                 id: req.id.clone(),
             };
-            Box::pin(run_subagent_loop_with_swarm_inner(
+            let parent_cancel_probe = cancel.clone();
+            let sub_cancel_probe = sub_cancel.clone();
+            let summary = Box::pin(run_subagent_loop_with_swarm_inner(
                 &self.project_name,
                 &chat_id,
                 &self.folders,
@@ -4283,13 +4439,22 @@ impl SubagentHandler for DefaultSubagentHandler {
                 self.persistence.as_ref(),
                 sub_budget,
                 self.lsp.clone(),
-                self.capabilities.clone(),
+                {
+                    let mut caps = self.capabilities.clone();
+                    if hooks.is_some() {
+                        caps.hooks = hooks.clone();
+                    }
+                    caps
+                },
                 self.sessions.as_deref(),
                 self.board.clone(),
                 None,
             ))
             .await
-            .0
+            .0;
+            let cancelled = *parent_cancel_probe.borrow() || *sub_cancel_probe.borrow();
+            notify_subagent_stop(hooks.as_ref(), &req, false, &summary, cancelled);
+            summary
         })
     }
 }

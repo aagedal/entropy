@@ -3,7 +3,7 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use entropy::{compact_chat_with_config, git, handoff_chat};
+use entropy::{compact_chat_before, compact_chat_with_config, git, handoff_chat};
 use tokio::sync::mpsc;
 
 use crate::connect::resolve_connection_spec_with_tools;
@@ -105,7 +105,7 @@ pub(crate) fn dispatch_action(
                 let _ = tx.send(TuiEvent::Connected {
                     seq,
                     chat_id: Some(chat_id),
-                    connection: conn,
+                    connection: Box::new(conn),
                 });
             });
         }
@@ -144,7 +144,7 @@ pub(crate) fn dispatch_action(
                 let _ = tx.send(TuiEvent::Connected {
                     seq,
                     chat_id: Some(chat_id),
-                    connection: conn,
+                    connection: Box::new(conn),
                 });
             });
         }
@@ -244,6 +244,7 @@ pub(crate) fn dispatch_action(
                 rules: state.config.permissions.clone(),
                 secret_env_vars: entropy::collect_config_secret_env_vars(&state.config),
                 direct_secrets: entropy::collect_config_direct_secrets(&state.config),
+                spend: Some(state.spend.clone()),
                 ..Default::default()
             };
             let tx = tx.clone();
@@ -341,6 +342,9 @@ pub(crate) fn dispatch_action(
             });
         }
         CommandAction::SideChat { question } => {
+            if refuse_when_budget_exhausted(state, "/btw") {
+                return LoopEffect::None;
+            }
             let endpoint = state.connection.endpoint_for_config(&state.config);
             let masker = crate::build_secret_masker(&state.config, &endpoint);
             let chat_snapshot = state.chat.clone();
@@ -456,6 +460,7 @@ pub(crate) fn dispatch_action(
                 rules: state.config.permissions.clone(),
                 secret_env_vars: entropy::collect_config_secret_env_vars(&state.config),
                 direct_secrets: entropy::collect_config_direct_secrets(&state.config),
+                spend: Some(state.spend.clone()),
                 ..Default::default()
             };
             let tx = tx.clone();
@@ -600,6 +605,23 @@ pub(crate) fn dispatch_action(
             sub_rules.allow_trusted_verify =
                 state.is_workspace_trusted() || state.sandbox.is_enabled();
             sub_rules.sandbox_enforces_path_rules = state.sandbox.is_enabled();
+            // Redaction (`post-tool` + `rewrite = true`) hooks also cover custom agents.
+            let rewrite_hooks = {
+                let rewrite: Vec<entropy::HookConfig> =
+                    state.config.hooks.iter().filter(|h| h.rewrite).cloned().collect();
+                (!rewrite.is_empty()).then(|| {
+                    let hook_runner: std::sync::Arc<dyn entropy::CommandRunner> =
+                        match &runner {
+                            Some(r) => r.clone(),
+                            None => std::sync::Arc::new(
+                                entropy::LocalShellRunner::new(&root).with_stripped_env(
+                                    entropy::collect_config_secret_env_vars(&state.config),
+                                ),
+                            ),
+                        };
+                    entropy::HookRunner::new(rewrite, hook_runner)
+                })
+            };
             let sub_caps = entropy::SubagentCapabilities {
                 runner,
                 sandbox: state.sandbox,
@@ -609,6 +631,8 @@ pub(crate) fn dispatch_action(
                 secret_env_vars,
                 direct_secrets,
                 max_depth: state.config.subagent.max_depth.unwrap_or(1),
+                spend: Some(state.spend.clone()),
+                hooks: rewrite_hooks,
             };
             let profile = entropy::RuntimeProfile::detect(&endpoint);
             let sub_budget = entropy::SubagentBudget::for_profile(&profile, agent.mode)
@@ -926,10 +950,16 @@ pub(crate) fn dispatch_action(
                 }
             });
         }
-        CommandAction::Compact { focus } => {
-            start_compact_task(state, focus, tx);
+        CommandAction::Compact {
+            focus,
+            before_index,
+        } => {
+            start_compact_task_with(state, focus, before_index, tx);
         }
         CommandAction::Handoff { goal } => {
+            if refuse_when_budget_exhausted(state, "/handoff") {
+                return LoopEffect::None;
+            }
             let store = state.store.clone();
             let endpoint = state.connection.endpoint();
             let source_chat = state.chat.clone();
@@ -1009,6 +1039,26 @@ pub(crate) fn dispatch_action(
                     seq: ws_seq,
                     result: res,
                 });
+            });
+        }
+        CommandAction::CommitSplit { focus } => start_commit_split(state, focus, tx),
+        CommandAction::SuggestChatTitle => {
+            let endpoint = state.connection.endpoint();
+            let title_ep = state
+                .config
+                .resolve_classifier_endpoint(&endpoint)
+                .unwrap_or(endpoint);
+            let masker = crate::build_secret_masker(&state.config, &title_ep);
+            let digest = masker
+                .mask(&entropy::workflows::chat_title_digest(&state.chat, 2_000))
+                .into_owned();
+            let chat_id = state.chat.id.clone();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let result = entropy::workflows::suggest_chat_title(&title_ep, &digest)
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(TuiEvent::ChatTitleSuggested { chat_id, result });
             });
         }
         CommandAction::ImportSkills { options } => {
@@ -1104,7 +1154,7 @@ pub(crate) fn dispatch_action(
                     let _ = tx.send(TuiEvent::Connected {
                         seq: connect_seq,
                         chat_id: None,
-                        connection: conn,
+                        connection: Box::new(conn),
                     });
                 });
             }
@@ -1170,7 +1220,7 @@ pub(crate) fn dispatch_action(
                     let _ = tx.send(TuiEvent::Connected {
                         seq: connect_seq,
                         chat_id: None,
-                        connection: conn,
+                        connection: Box::new(conn),
                     });
                 });
             }
@@ -1446,6 +1496,37 @@ pub(crate) fn start_compact_task(
     focus: Option<String>,
     tx: &mpsc::UnboundedSender<TuiEvent>,
 ) {
+    start_compact_task_with(state, focus, None, tx);
+}
+
+/// [`start_compact_task`] with an optional partial-compaction cut: when `before_index` is set,
+/// only the turns before that user message are summarized and later turns stay verbatim.
+/// Refuses a model-calling command once the session spending cap is exhausted (free local
+/// endpoints are never capped). Returns `true` when the command must not run.
+fn refuse_when_budget_exhausted(state: &mut AppState, what: &str) -> bool {
+    if !state.spend.is_exhausted() {
+        return false;
+    }
+    state.push_notice(
+        format!(
+            "Session spending cap reached ({}). `{what}` not run. {}",
+            state.spend.snapshot().short_label(),
+            entropy::budget::RAISE_HINT
+        ),
+        true,
+    );
+    true
+}
+
+pub(crate) fn start_compact_task_with(
+    state: &mut AppState,
+    focus: Option<String>,
+    before_index: Option<usize>,
+    tx: &mpsc::UnboundedSender<TuiEvent>,
+) {
+    if refuse_when_budget_exhausted(state, "/compact") {
+        return;
+    }
     let chat = state.chat.clone();
     let chat_id = chat.id.clone();
     let sessions = state.sessions.clone();
@@ -1467,14 +1548,14 @@ pub(crate) fn start_compact_task(
         state.external_harness.clone(),
         state.workspace_root.clone(),
         state.connection.clone(),
-        state
-            .config
-            .effective_compaction(state.connection.profile.as_deref()),
+        state.connection.effective_compaction(&state.config),
         chat,
         focus,
+        before_index,
         seq,
         stopped,
         tx.clone(),
+        state.spend.clone(),
     );
 }
 
@@ -1521,14 +1602,14 @@ pub(crate) fn start_background_compact_task(
         state.external_harness.clone(),
         state.workspace_root.clone(),
         conn.clone(),
-        state
-            .config
-            .effective_compaction(conn.profile.as_deref()),
+        conn.effective_compaction(&state.config),
         chat,
         focus,
+        None,
         seq,
         stopped,
         tx.clone(),
+        state.spend.clone(),
     );
     true
 }
@@ -1543,9 +1624,11 @@ fn spawn_compact_task_for_chat(
     compaction_cfg: entropy::CompactionConfig,
     mut chat: entropy::Chat,
     focus: Option<String>,
+    before_index: Option<usize>,
     seq: u64,
     mut stopped: tokio::sync::watch::Receiver<bool>,
     tx: mpsc::UnboundedSender<TuiEvent>,
+    spend: std::sync::Arc<entropy::budget::SpendTracker>,
 ) {
     let chat_id = chat.id.clone();
     if let Some(ext_spec) = connection.external_harness.as_deref().cloned() {
@@ -1619,12 +1702,44 @@ fn spawn_compact_task_for_chat(
             chat_id: chat_id.clone(),
             tx: Some(tx.clone()),
         };
+        // Compaction summary requests don't report usage; record an estimate so the
+        // spending cap sees this (often large) request.
+        let prev_checkpoint = chat
+            .compaction
+            .as_ref()
+            .map(|c| (c.before_index, c.summary.len()));
+        let compaction = async {
+            match before_index {
+                Some(idx) => {
+                    compact_chat_before(&store, &endpoint, &mut chat, idx, focus.as_deref()).await
+                }
+                None => {
+                    compact_chat_with_config(
+                        &store,
+                        &endpoint,
+                        &mut chat,
+                        4,
+                        focus.as_deref(),
+                        &compaction_cfg,
+                    )
+                    .await
+                }
+            }
+        };
         let res = tokio::select! {
-            r = compact_chat_with_config(&store, &endpoint, &mut chat, 4, focus.as_deref(), &compaction_cfg) => {
+            r = compaction => {
                 r.map_err(|e| format!("{e:#}"))
             }
             _ = stopped.wait_for(|s| *s) => Err("Compaction cancelled.".into()),
         };
+        if let Ok(Some(summary)) = &res
+            && let Some(new_split) = chat.compaction.as_ref().map(|c| c.before_index)
+        {
+            let (from, prev_chars) = prev_checkpoint.unwrap_or((0, 0));
+            let usage =
+                entropy::estimate_compaction_usage(&chat, from, new_split, prev_chars, summary);
+            spend.record_usage(&endpoint.model, &endpoint.completions_url, Some(usage));
+        }
         sessions.end_turn(&chat_id);
         guard.tx = None;
         let _ = tx.send(TuiEvent::CompactFinished {
@@ -1790,4 +1905,98 @@ pub(super) fn spawn_stats_refresh(state: &AppState, tx: &mpsc::UnboundedSender<T
             });
         });
     }
+}
+
+/// Snapshots the working tree (synchronously; a temporary-index `git add -A` + `write-tree`) and
+/// launches the `/commit split` agent turn, arming post-turn verification against the snapshot.
+fn start_commit_split(
+    state: &mut AppState,
+    focus: Option<String>,
+    tx: &mpsc::UnboundedSender<TuiEvent>,
+) {
+    if state.busy {
+        state.push_notice(
+            "Wait for the current turn to finish before running `/commit split`.",
+            true,
+        );
+        return;
+    }
+    let root = state.workspace_root.clone();
+    let snapshot = match git::snapshot_working_tree(&root) {
+        Ok(s) => s,
+        Err(e) => {
+            state.push_notice(format!("`/commit split`: {e:#}"), true);
+            return;
+        }
+    };
+    state.push_notice(
+        format!(
+            "Saved working-tree snapshot `{}` (`{}`); the agent will split changes into commits and the result is verified against it.",
+            &snapshot.commit[..snapshot.commit.len().min(10)],
+            git::COMMIT_SPLIT_BACKUP_REF
+        ),
+        false,
+    );
+    let prompt = entropy::workflows::commit_split_prompt(&snapshot, focus.as_deref());
+    let chat_id = state.chat.id.clone();
+    submit_user_message(state, prompt, tx);
+    if state.busy && state.chat.id == chat_id {
+        state.commit_split_pending = Some(crate::state::CommitSplitPending {
+            chat_id,
+            turn_id: state.active_turn_id,
+            workspace_seq: state.workspace_seq,
+            root,
+            snapshot,
+        });
+    } else {
+        state.push_notice("`/commit split` did not start; nothing was changed.", true);
+    }
+}
+
+/// Spawns verification for a finished `/commit split` turn (if any) and reports the outcome.
+pub(crate) fn spawn_commit_split_verification(
+    state: &mut AppState,
+    tx: &mpsc::UnboundedSender<TuiEvent>,
+) {
+    let Some(pending) = state.commit_split_verify.take() else {
+        return;
+    };
+    let tx = tx.clone();
+    tokio::spawn(async move {
+        let root = pending.root.clone();
+        let snapshot = pending.snapshot.clone();
+        let res = tokio::task::spawn_blocking(move || git::verify_commit_split(&root, &snapshot))
+            .await
+            .map_err(|e| anyhow::anyhow!("verification task failed: {e}"))
+            .and_then(|r| r);
+        let (message, is_error) = match res {
+            Ok(report) => (
+                report.to_markdown(),
+                report.outcome != git::CommitSplitOutcome::Success,
+            ),
+            Err(e) => (
+                format!(
+                    "`/commit split` verification failed: {e:#}. Your original working tree is saved as commit `{}` (`{}`); inspect with `git diff {}`.",
+                    &pending.snapshot.commit[..pending.snapshot.commit.len().min(10)],
+                    git::COMMIT_SPLIT_BACKUP_REF,
+                    &pending.snapshot.commit[..pending.snapshot.commit.len().min(10)],
+                ),
+                true,
+            ),
+        };
+        let (summary, changed_files) = match git::status_summary_with_files(&pending.root).await {
+            Some((s, files)) => (Some(s), files),
+            None => (None, Vec::new()),
+        };
+        let _ = tx.send(TuiEvent::GitUpdated {
+            seq: pending.workspace_seq,
+            summary,
+            changed_files,
+        });
+        let _ = tx.send(TuiEvent::GitActionFinished {
+            seq: pending.workspace_seq,
+            message,
+            is_error,
+        });
+    });
 }

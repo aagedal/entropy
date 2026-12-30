@@ -7,8 +7,9 @@ use serde_json::json;
 
 use super::{
     ActiveSubagent, AppState, ApplyEventOutcome, BashCommandStatus, MAX_PERSISTED_CHECKPOINTS,
-    MAX_SUBAGENT_STEP_OUTPUT_BYTES, Overlay, PendingApproval, SubagentStep, TrackedBashCommand,
-    TuiEvent, compute_approval_diff_preview_with_rules, filtered_models, truncate_inline,
+    MAX_SUBAGENT_STEP_OUTPUT_BYTES, Overlay, PendingApproval, QueuedTurnItem, SubagentStep,
+    TrackedBashCommand, TuiEvent, compute_approval_diff_preview_with_rules, filtered_models,
+    truncate_inline,
 };
 
 /// Maximum rolling live/retained output retained per tracked foreground bash command (64 KiB).
@@ -254,7 +255,7 @@ impl AppState {
                         }
                     } else if role == "user" && !self.queued_turn_items.is_empty() {
                         // A queued steer/follow-up has been injected into the transcript.
-                        self.queued_turn_items.remove(0);
+                        super::pop_consumed_queued_item(&mut self.queued_turn_items, &message);
                     }
                     self.chat.messages.push(message);
                     if self.auto_follow {
@@ -741,6 +742,9 @@ impl AppState {
                     );
                 }
             }
+            TuiEvent::ChatTitleSuggested { chat_id, result } => {
+                self.apply_chat_title_suggestion(&chat_id, result);
+            }
             TuiEvent::GitActionFinished {
                 seq,
                 message,
@@ -898,6 +902,7 @@ impl AppState {
                 self.cache_warm_in_flight = false;
                 self.last_llm_activity = Some(Instant::now());
                 if let Ok(Some(u)) = result {
+                    self.spend.record_usage(&model, &completions_url, Some(u));
                     let cost = entropy::estimate_cost_usd(
                         &model,
                         &completions_url,
@@ -1254,6 +1259,7 @@ impl AppState {
                 chat_id,
                 connection: conn,
             } => {
+                let conn = *conn;
                 let is_broadcast = chat_id.is_none();
                 if let Some(ref target_chat_id) = chat_id {
                     let expected = self
@@ -1599,6 +1605,9 @@ impl AppState {
                 self.busy_label = None;
                 self.turn_started_at = None;
                 self.step_started_at = None;
+                // Send-now pressed during compaction/handoff only stops that operation; never
+                // let the flag fire on a later turn's `TurnFinished`.
+                self.send_now_armed = false;
                 match result {
                     Ok(Some(_)) => {
                         if let Ok(reloaded) = self.store.load(&self.project_id, &chat_id) {
@@ -1636,6 +1645,9 @@ impl AppState {
                 self.busy_label = None;
                 self.turn_started_at = None;
                 self.step_started_at = None;
+                // Send-now pressed during compaction/handoff only stops that operation; never
+                // let the flag fire on a later turn's `TurnFinished`.
+                self.send_now_armed = false;
                 match result {
                     Ok(msg) => self.push_notice(msg, false),
                     Err(e) => self.push_notice(e, true),
@@ -1657,6 +1669,9 @@ impl AppState {
                 self.busy_label = None;
                 self.turn_started_at = None;
                 self.step_started_at = None;
+                // Send-now pressed during compaction/handoff only stops that operation; never
+                // let the flag fire on a later turn's `TurnFinished`.
+                self.send_now_armed = false;
                 match result {
                     Ok(handoff) => {
                         self.clear_chat_runtime_state(&source_chat_id);
@@ -1999,6 +2014,13 @@ impl AppState {
                 checkpoint,
                 chat: finished_chat,
             } => {
+                if self
+                    .commit_split_pending
+                    .as_ref()
+                    .is_some_and(|p| p.chat_id == chat_id && p.turn_id == turn_id)
+                {
+                    self.commit_split_verify = self.commit_split_pending.take();
+                }
                 if turn_project_id == self.project_id
                     && chat_id == self.chat.id
                     && (turn_id == 0 || turn_id == self.active_turn_id)
@@ -2018,6 +2040,18 @@ impl AppState {
                             if cmd.exit_summary.is_none() {
                                 cmd.exit_summary = Some("stopped".into());
                             }
+                        }
+                    }
+                    if std::mem::take(&mut self.send_now_armed) {
+                        let items = std::mem::take(&mut self.queued_turn_items);
+                        if let Some(restored) =
+                            super::absorb_withdrawn_follow_ups(&mut self.queued_prompt, items)
+                        {
+                            self.restore_queued_prompt_to_composer(restored);
+                            self.push_notice(
+                                "Restored withdrawn follow-ups to the composer.",
+                                false,
+                            );
                         }
                     }
                     self.queued_turn_items.clear();
@@ -2101,6 +2135,7 @@ impl AppState {
                     if used_subagent {
                         self.load_persisted_subagents();
                     }
+                    self.last_turn_failed = error.is_some();
                     if let Some(err) = error {
                         self.push_notice(err, true);
                     }
@@ -2343,9 +2378,10 @@ impl AppState {
             let insert_at = self
                 .queued_turn_items
                 .iter()
-                .position(|(is_steer, _)| !*is_steer)
+                .position(|item| !item.is_steer)
                 .unwrap_or(self.queued_turn_items.len());
-            self.queued_turn_items.insert(insert_at, (true, preview));
+            self.queued_turn_items
+                .insert(insert_at, QueuedTurnItem::steer(preview));
         }
         self.answer_approval(false, false);
         self.set_toast("Denied tool call with guidance.");
@@ -2428,9 +2464,9 @@ impl AppState {
             let insert_at = self
                 .queued_turn_items
                 .iter()
-                .position(|(is_steer, _)| !*is_steer)
+                .position(|item| !item.is_steer)
                 .unwrap_or(self.queued_turn_items.len());
-            self.queued_turn_items.insert(insert_at, (true, preview.clone()));
+            self.queued_turn_items.insert(insert_at, QueuedTurnItem::steer(preview.clone()));
             self.set_info_toast(format!("Steer queued: {preview}"));
             true
         } else {
@@ -2491,11 +2527,95 @@ impl AppState {
             } else {
                 format!("{} (+{} image(s))", truncate_inline(text, 50), images.len())
             };
-            self.queued_turn_items.push((false, preview.clone()));
+            self.queued_turn_items.push(QueuedTurnItem::follow_up(
+                preview.clone(),
+                super::QueuedPrompt {
+                    text: text.to_string(),
+                    images: images.to_vec(),
+                },
+            ));
             self.set_info_toast(format!("Follow-up queued: {preview}"));
             true
         } else {
             false
+        }
+    }
+
+    /// "Send now" (`Ctrl+Enter` / `Ctrl+X`): stops the running turn through the same path as `Esc`
+    /// (checkpoint/undo semantics unchanged) and queues every pending follow-up plus the current
+    /// composer draft as ONE message that `flush_queued_work` sends once the turn has ended.
+    /// Returns `false` when idle so the caller can fall back to a normal submit.
+    pub fn send_now(&mut self) -> bool {
+        if !self.busy {
+            return false;
+        }
+        let draft_text = self.composer.expanded_text().trim().to_string();
+        let follow_ups = self
+            .queued_turn_items
+            .iter()
+            .filter(|item| item.follow_up.is_some())
+            .count();
+        if draft_text.is_empty()
+            && self.pending_images.is_empty()
+            && self.queued_prompt.is_none()
+            && follow_ups == 0
+        {
+            self.set_info_toast("Nothing to send — type a message first (Esc stops the turn).");
+            return true;
+        }
+        if !draft_text.is_empty() {
+            let _ = self.composer.take_and_record();
+            self.on_composer_edited();
+        }
+        let draft = super::QueuedPrompt {
+            text: draft_text,
+            images: std::mem::take(&mut self.pending_images),
+        };
+        self.queued_prompt = Some(super::merge_queued_prompts(
+            self.queued_prompt
+                .take()
+                .into_iter()
+                .chain(std::iter::once(draft)),
+        ));
+        // Withdraw queued follow-ups from the engine so they are not appended on stop; they are
+        // merged back into `queued_prompt` when `TurnFinished` arrives (events are FIFO, so any
+        // follow-up the engine consumed first has already left `queued_turn_items`).
+        self.sessions.discard_queued_follow_ups(&self.chat.id);
+        self.send_now_armed = true;
+        let dropped_compact = self.queued_compact.take().is_some();
+        self.sessions.stop(&self.chat.id);
+        let mut extra = match follow_ups {
+            0 => String::new(),
+            1 => " (merged with 1 queued follow-up)".into(),
+            n => format!(" (merged with {n} queued follow-ups)"),
+        };
+        if dropped_compact {
+            extra.push_str("; the queued /compact was cancelled");
+        }
+        self.push_notice(
+            format!("Stopping current turn — sending your message{extra} as soon as it ends…"),
+            false,
+        );
+        true
+    }
+
+    /// Prepends `queued` to the composer draft (and its images to the pending attachments).
+    pub(crate) fn restore_queued_prompt_to_composer(&mut self, queued: super::QueuedPrompt) {
+        if !queued.text.is_empty() {
+            if self.composer.text.is_empty() {
+                self.composer.insert_str(&queued.text);
+            } else {
+                let existing = self.composer.expanded_text();
+                self.composer.clear();
+                self.composer
+                    .insert_str(&format!("{}\n\n{existing}", queued.text));
+            }
+            self.on_composer_edited();
+        }
+        if !queued.images.is_empty() {
+            let mut merged = queued.images;
+            merged.append(&mut self.pending_images);
+            self.pending_images = merged;
         }
     }
 }

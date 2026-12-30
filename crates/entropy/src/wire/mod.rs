@@ -429,7 +429,10 @@ const RESERVED_EXTRA_BODY_KEYS: &[&str] = &[
 
 /// Merges `endpoint.request_overrides.extra_body` onto `body` while guarding core structural keys.
 pub(crate) fn apply_extra_body_overrides(body: &mut Value, endpoint: &ModelEndpoint) {
-    let extra = &endpoint.request_overrides.extra_body;
+    merge_extra_body(body, &endpoint.request_overrides.extra_body);
+}
+
+fn merge_extra_body(body: &mut Value, extra: &std::collections::BTreeMap<String, Value>) {
     if extra.is_empty() {
         return;
     }
@@ -446,6 +449,9 @@ pub(crate) fn apply_extra_body_overrides(body: &mut Value, endpoint: &ModelEndpo
 /// Applies optional per-profile/endpoint sampling overrides (`temperature`, `top_p`) and
 /// `extra_body` JSON parameters onto an outgoing wire request body without overwriting core
 /// structural fields (`model`, `messages`, `input`, `contents`, `system`, `tools`, `stream`).
+/// A `sampling_by_effort` entry matching the request's effective reasoning effort
+/// (`endpoint.reasoning_effort`, already swapped for `first_step_effort` on first steps) takes
+/// precedence. Sampling fields never touch the prompt prefix, so prompt/KV caches stay warm.
 pub(crate) fn apply_endpoint_request_overrides(
     body: &mut Value,
     endpoint: &ModelEndpoint,
@@ -455,6 +461,7 @@ pub(crate) fn apply_endpoint_request_overrides(
     if ov.is_empty() {
         return;
     }
+    let (temperature, top_p, extra_body) = ov.sampling_for_effort(endpoint.reasoning_effort);
     // Anthropic rejects `temperature != 1.0` and `top_p` when extended thinking is active;
     // OpenAI reasoning models (o1/o3/o4/gpt-5+) reject `temperature`/`top_p` while reasoning is active.
     let anthropic_thinking =
@@ -470,7 +477,7 @@ pub(crate) fn apply_endpoint_request_overrides(
             WireProtocol::AnthropicMessages | WireProtocol::GoogleGenAi => false,
         };
 
-    if let Some(temp) = ov.temperature.filter(|t| t.is_finite()) {
+    if let Some(temp) = temperature.filter(|t| t.is_finite()) {
         let allow_temp = !openai_reasoning_active
             && (!anthropic_thinking || (temp - 1.0).abs() <= f64::EPSILON);
         if allow_temp {
@@ -487,7 +494,7 @@ pub(crate) fn apply_endpoint_request_overrides(
             }
         }
     }
-    if let Some(top_p) = ov.top_p.filter(|p| p.is_finite())
+    if let Some(top_p) = top_p.filter(|p| p.is_finite())
         && !anthropic_thinking
         && !openai_reasoning_active
     {
@@ -503,7 +510,7 @@ pub(crate) fn apply_endpoint_request_overrides(
             }
         }
     }
-    apply_extra_body_overrides(body, endpoint);
+    merge_extra_body(body, &extra_body);
 }
 
 pub(crate) fn apply_local_default_max_tokens(

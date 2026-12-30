@@ -1,5 +1,6 @@
 //! TUI application state, multi-line composer, overlays, and slash-command controller.
 
+pub(crate) mod activity;
 mod app_overlays;
 mod caches;
 mod commands;
@@ -7,6 +8,8 @@ mod composer;
 mod copy;
 mod events;
 mod helpers;
+mod palette;
+mod settings;
 mod threads;
 mod tools_inspect;
 mod tree;
@@ -29,26 +32,33 @@ pub use copy::{
 };
 #[cfg(test)]
 pub use copy::extract_fenced_code_blocks;
+pub use settings::SettingsOverlayState;
 pub use helpers::{approval_label, fmt_duration_ms, parse_context_window_arg, truncate_inline};
 pub(crate) use helpers::{
     canonicalize_workspace_path, mutate_global_config_file, parse_mcp_command_line,
 };
+#[cfg(test)]
+pub use palette::PALETTE_MRU_CAP;
+pub use palette::{CommandPaletteState, PaletteEntry, PaletteKind, PaletteTarget};
 pub use threads::{BackgroundThread, ThreadStatus};
-pub(crate) use threads::{ensure_title_from_prompt, restore_queued_prompt_to_bg_draft};
+pub(crate) use threads::{
+    absorb_withdrawn_follow_ups, ensure_title_from_prompt, restore_queued_prompt_to_bg_draft,
+};
 pub use tools_inspect::{
     ParsedToolInstructions, ToolInspectState, extract_schema_params, extract_tool_instructions,
 };
 pub use tree::{build_session_tree, filtered_models, filtered_providers};
+pub(crate) use types::{merge_queued_prompts, pop_consumed_queued_item};
 pub use types::{
     ActiveSubagent, AgentDetailView, ApplyEventOutcome, BashCommandStatus, CliConfigOverrides,
-    CommandAction, CommandDetailView, CommandViewItem, MainAgentActivity, McpAddForm,
-    McpOverlayState, McpServerDetailView, NoticeEntry, Overlay, PendingApproval,
+    CommandAction, CommandDetailView, CommandViewItem, CommitSplitPending, MainAgentActivity,
+    McpAddForm, McpOverlayState, McpServerDetailView, NoticeEntry, Overlay, PendingApproval,
     PendingQuestionState, PendingWorkspaceTrust, ProviderApiKeyPrompt, ProviderOption,
-    ProviderTarget, QueuedPrompt, RewindTurn, ScreenSelection, SelectionMode, SelectionPoint,
-    SlashSuggestion, StatsCostPrompt, SubagentStep, ThreadConfirmAction, ToastKind, ToolSaveTarget,
-    ToolVisibility, TrackedBashCommand, TranscriptCopyMode, TranscriptRowAction, TranscriptSearch,
-    TranscriptSelection, TuiEvent, TuiEventSink, TuiSubagentObserver, UpdateProgressState,
-    VimVisualKind, WorkspaceCapabilities, WorktreeSessionEntry,
+    ProviderTarget, QueuedPrompt, QueuedTurnItem, RewindTurn, ScreenSelection, SelectionMode,
+    SelectionPoint, SlashSuggestion, StatsCostPrompt, SubagentStep, ThreadConfirmAction, ToastKind,
+    ToolSaveTarget, ToolVisibility, TrackedBashCommand, TranscriptCopyMode, TranscriptRowAction,
+    TranscriptSearch, TranscriptSelection, TranscriptVerbosity, TuiEvent, TuiEventSink, TuiSubagentObserver,
+    UpdateProgressState, VimVisualKind, WorkspaceCapabilities, WorktreeSessionEntry,
     compute_approval_diff_preview_with_rules, compute_approval_full_preview_with_rules,
 };
 #[cfg(test)]
@@ -131,6 +141,8 @@ pub struct AppState {
     pub persistent_mode: bool,
     /// Staged memory/skill suggestions awaiting explicit user review (`/memory review`).
     pub pending_reviews: entropy::PendingReviewQueue,
+    /// Effective keybindings: `NAMED_ACTIONS` defaults overlaid with user `[keybindings]`.
+    pub keymap: crate::input::Keymap,
     /// Opt-in modal Vim editing inside the prompt composer (`/vim` or `vim_composer = true`).
     pub vim_composer_enabled: bool,
     /// True when modal Vim composer is currently in Normal mode (false = Insert mode).
@@ -188,6 +200,9 @@ pub struct AppState {
     /// Monotonic generation bumped whenever `notices` is pushed, cleared, or modified.
     pub notices_gen: u64,
     pub busy: bool,
+    /// Whether the foreground chat's most recent turn ended with an error (terminal attention
+    /// signals report it as `error` until seen).
+    pub last_turn_failed: bool,
     pub active_turn_id: u64,
     /// Tracks whether the active turn invoked any non-read-only tool (used to skip unnecessary
     /// post-turn full workspace file re-indexing on pure Q&A / read-only turns).
@@ -205,8 +220,17 @@ pub struct AppState {
     /// Queued `/compact [focus]` entered while a turn is running; runs automatically as soon as
     /// the current turn finishes (prior to flushing any queued follow-up prompt).
     pub queued_compact: Option<Option<String>>,
-    /// Visible mid-turn queued steers (`true`) and follow-ups (`false`) shown in a persistent strip while busy.
-    pub queued_turn_items: Vec<(bool, String)>,
+    /// In-flight `/commit split` turn awaiting verification against its working-tree snapshot.
+    pub commit_split_pending: Option<CommitSplitPending>,
+    /// Finished `/commit split` turn whose verification the main loop should spawn next.
+    pub commit_split_verify: Option<CommitSplitPending>,
+    /// Set by "send now" (`Ctrl+Enter` / `Ctrl+X`): when the stopped turn finishes, any queued
+    /// follow-ups withdrawn from the engine are merged into `queued_prompt` (or restored to the
+    /// composer if that was cancelled meanwhile).
+    pub send_now_armed: bool,
+    /// Visible mid-turn queued steers and follow-ups (with follow-up payloads for "send now")
+    /// shown in a persistent strip while busy.
+    pub queued_turn_items: Vec<QueuedTurnItem>,
     pub streaming_content: String,
     /// Monotonic generation bumped whenever `streaming_content` changes via `set_streaming_delta` / `clear_streaming`.
     pub streaming_content_gen: u64,
@@ -234,6 +258,11 @@ pub struct AppState {
     pub subagent_usage: TokenUsage,
     /// Cumulative estimated cloud USD cost rolled up from sub-agents in this session.
     pub subagent_cost_usd: Option<f64>,
+    /// Process-wide spending tracker shared by main turns, background threads, sub-agents, and
+    /// external harness turns (`[budget]` / `--max-cost` / `/budget`).
+    pub spend: Arc<entropy::SpendTracker>,
+    /// `/budget` runtime override of the configured cap (`Some(None)` = explicitly off).
+    pub budget_override: Option<Option<f64>>,
     /// Whether session-scoped persistent shell (`cwd`/env persistence) is active.
     pub persistent_shell: bool,
     /// Session-scoped persistent shell runner preserving `cwd`/env across turns.
@@ -284,6 +313,11 @@ pub struct AppState {
     pub overlay: Option<Overlay>,
     pub show_thinking: bool,
     pub expand_tools: bool,
+    /// Collapse consecutive tool calls within a turn into one expandable activity row
+    /// (`transcript_verbosity = "grouped"`). Only effective while `expand_tools` is off.
+    pub group_tool_activity: bool,
+    /// Start message indices of grouped tool-activity rows the user expanded in place.
+    pub expanded_activity_groups: HashSet<usize>,
     pub tool_visibility: ToolVisibility,
     /// User-message indices of completed multi-step turns whose intermediate work is folded.
     pub folded_turns: HashSet<usize>,
@@ -299,6 +333,8 @@ pub struct AppState {
     /// When true, collapses the right-hand docked Sub-agents / Commands sidebars on wide terminals
     /// (falling back to compact status pills until toggled back with `F7` or `/sidebar`).
     pub sidebar_hidden: bool,
+    /// Recently run command-palette entry keys for this session, most recent first.
+    pub palette_mru: Vec<String>,
     /// Single-slot composer prompt stash (`/stash` to save/pop a draft without losing it).
     pub prompt_stash: Option<String>,
     pub inline_mode: bool,
@@ -418,8 +454,14 @@ impl AppState {
             .to_string();
         let project_id = initial_chat.project.clone();
         let usage_size = connection.context_window;
+        let spend = Arc::new(entropy::SpendTracker::from_config(&config));
         let show_thinking = config.show_thinking.unwrap_or(false);
-        let expand_tools = config.expand_tools.unwrap_or(false);
+        let verbosity = TranscriptVerbosity::from_config(
+            config.transcript_verbosity.as_deref(),
+            config.expand_tools,
+        );
+        let expand_tools = verbosity == TranscriptVerbosity::Verbose;
+        let group_tool_activity = verbosity == TranscriptVerbosity::Grouped;
         let post_edit_check = config
             .post_edit_check
             .clone()
@@ -456,6 +498,14 @@ impl AppState {
         // `rebuild_lsp_manager()` enables LSP once workspace trust is applied via
         // `with_workspace_trust`, `with_cli_launch_flags`, or `/trust`.
         let lsp_manager = None;
+        let keymap = crate::input::Keymap::from_config(&config.keybindings);
+        for warn in &keymap.warnings {
+            notices.push(NoticeEntry {
+                after_message: initial_chat.messages.len(),
+                is_error: true,
+                text: warn.clone(),
+            });
+        }
         let vim_composer_enabled = config.vim_composer_enabled();
         let accessible_mode = config.screen_reader_enabled();
         let files_sidebar_enabled = config.show_files_sidebar_enabled();
@@ -480,6 +530,7 @@ impl AppState {
             plan_mode,
             persistent_mode: false,
             pending_reviews: entropy::PendingReviewQueue::default(),
+            keymap,
             vim_composer_enabled,
             composer_vim_normal: false,
             composer_vim_pending_d: false,
@@ -512,6 +563,7 @@ impl AppState {
             notices,
             notices_gen: 0,
             busy: false,
+            last_turn_failed: false,
             active_turn_id: 0,
             turn_may_have_mutated_files: false,
             last_turn_may_have_mutated_files: false,
@@ -521,6 +573,9 @@ impl AppState {
             step_started_at: None,
             queued_prompt: None,
             queued_compact: None,
+            commit_split_pending: None,
+            commit_split_verify: None,
+            send_now_armed: false,
             queued_turn_items: Vec::new(),
             streaming_content: String::new(),
             streaming_content_gen: 0,
@@ -541,6 +596,8 @@ impl AppState {
             session_turns: 0,
             subagent_usage: TokenUsage::default(),
             subagent_cost_usd: None,
+            spend,
+            budget_override: None,
             persistent_shell,
             persistent_runner: None,
             worktree_info: None,
@@ -576,6 +633,8 @@ impl AppState {
             pending_minimal_save: None,
             show_thinking,
             expand_tools,
+            group_tool_activity,
+            expanded_activity_groups: HashSet::new(),
             tool_visibility: ToolVisibility::ShowAll,
             folded_turns: HashSet::new(),
             expanded_tool_calls: HashSet::new(),
@@ -583,6 +642,7 @@ impl AppState {
             transcript_hit_rows: RefCell::new(Vec::new()),
             visible_plain_lines: RefCell::new((0, Vec::new())),
             sidebar_hidden: false,
+            palette_mru: Vec::new(),
             prompt_stash: None,
             inline_mode: false,
             raw_mode: false,
@@ -785,6 +845,112 @@ impl AppState {
         }
     }
 
+    /// Re-applies `[budget]` / `[model_pricing]` from the current config to the shared spending
+    /// tracker (keeping any `/budget` runtime override).
+    pub fn sync_budget_from_config(&mut self) {
+        self.spend.apply_config(&self.config, self.budget_override);
+    }
+
+    /// Multi-line `/budget status` report (cap, spend, remaining, unpriced and local calls).
+    pub fn budget_status_text(&self) -> String {
+        let snap = self.spend.snapshot();
+        let source = match self.budget_override {
+            Some(_) => "set via /budget for this session",
+            None if self.cli_overrides.max_cost_usd.is_some() => "--max-cost",
+            None if snap.limit_usd.is_some() => "[budget] session_usd",
+            None => "not set",
+        };
+        let mut lines = vec![format!("Session budget: {} ({source})", snap.summary())];
+        if snap.limit_usd.is_some() && !snap.warn_at.is_empty() {
+            let pcts: Vec<String> = snap
+                .warn_at
+                .iter()
+                .map(|w| format!("{:.0}%", w * 100.0))
+                .collect();
+            lines.push(format!("Warnings at {}.", pcts.join(", ")));
+        }
+        if snap.local_calls > 0 {
+            lines.push(format!(
+                "{} local request{} (free, not counted).",
+                snap.local_calls,
+                if snap.local_calls == 1 { "" } else { "s" }
+            ));
+        }
+        if snap.halts > 0 {
+            lines.push(format!(
+                "Stopped {} turn{} at the cap.",
+                snap.halts,
+                if snap.halts == 1 { "" } else { "s" }
+            ));
+        }
+        lines.push(
+            "Covers main turns, sub-agents, background threads, and external harness turns since Entropy started. Use `/budget <usd>`, `/budget off`, or `/budget reset`."
+                .into(),
+        );
+        lines.join("\n")
+    }
+
+    /// Handles `/budget [<usd>|off|reset|status]` (runtime-only override; config is unchanged).
+    pub fn handle_budget_command(&mut self, rest: &str) {
+        let arg = rest.trim().to_ascii_lowercase();
+        match arg.as_str() {
+            "" | "status" | "show" => {
+                let text = self.budget_status_text();
+                self.push_notice(text, false);
+            }
+            "off" | "none" | "disable" | "unlimited" => {
+                self.budget_override = Some(None);
+                self.sync_budget_from_config();
+                self.push_notice(
+                    format!(
+                        "Spending cap disabled for this session ({} spent so far).",
+                        entropy::format_usd(self.spend.spent_usd())
+                    ),
+                    false,
+                );
+            }
+            "reset" | "default" | "config" => {
+                self.budget_override = None;
+                self.sync_budget_from_config();
+                let text = self.budget_status_text();
+                self.push_notice(text, false);
+            }
+            other => match entropy::budget::parse_usd(other) {
+                Some(usd) if usd > 0.0 => {
+                    self.budget_override = Some(Some(usd));
+                    self.sync_budget_from_config();
+                    let snap = self.spend.snapshot();
+                    let mut text = format!("Session spending cap set to {}.", snap.short_label());
+                    if snap.is_exhausted() {
+                        text.push_str(" Spend already exceeds it — raise it further to continue.");
+                    }
+                    self.push_notice(text, false);
+                }
+                Some(_) => {
+                    self.budget_override = Some(None);
+                    self.sync_budget_from_config();
+                    self.push_notice("Spending cap disabled for this session.", false);
+                }
+                None => self.push_notice(
+                    "Usage: /budget [<usd>|off|reset|status] — e.g. `/budget 5` caps priced cloud spend at $5.00 for this session.",
+                    true,
+                ),
+            },
+        }
+    }
+
+    /// Returns the refusal notice when the session spending cap is exhausted (new prompts are
+    /// held until the cap is raised or disabled).
+    pub fn budget_block_notice(&self) -> Option<String> {
+        self.spend.is_exhausted().then(|| {
+            format!(
+                "Session spending cap reached ({}). Prompt not sent. {}",
+                self.spend.snapshot().short_label(),
+                entropy::budget::RAISE_HINT
+            )
+        })
+    }
+
     /// Total estimated cloud USD cost across both main turns and sub-agents in this session.
     pub fn total_session_cost_usd(&self) -> Option<f64> {
         match (self.session_metrics.estimated_cost_usd, self.subagent_cost_usd) {
@@ -934,12 +1100,29 @@ impl AppState {
             .filter(|k| k.trim().eq_ignore_ascii_case(&key))
             .cloned()
             .collect();
+        // The `/stats` prompt only edits base rates; keep a configured long-context tier.
+        let keep_tier = |rate: Option<entropy::CustomModelPricing>,
+                         prior: Option<&entropy::CustomModelPricing>| {
+            rate.map(|mut r| {
+                if r.long_context.is_none() {
+                    r.long_context = prior.and_then(|p| p.long_context);
+                }
+                r
+            })
+        };
+        let rate_local = keep_tier(
+            rate,
+            existing_keys
+                .first()
+                .and_then(|k| self.config.model_pricing.get(k)),
+        );
         for k in &existing_keys {
             self.config.model_pricing.remove(k);
         }
-        if let Some(pricing) = rate {
+        if let Some(pricing) = rate_local {
             self.config.model_pricing.insert(key.clone(), pricing);
         }
+        self.spend.set_custom_pricing(self.config.model_pricing.clone());
         if !cfg!(test)
             && let Some(path) = EntropyConfig::global_path()
         {
@@ -950,10 +1133,12 @@ impl AppState {
                     .filter(|k| k.trim().eq_ignore_ascii_case(&key))
                     .cloned()
                     .collect();
+                let rate_global =
+                    keep_tier(rate, stale.first().and_then(|k| global.model_pricing.get(k)));
                 for k in stale {
                     global.model_pricing.remove(&k);
                 }
-                if let Some(pricing) = rate {
+                if let Some(pricing) = rate_global {
                     global.model_pricing.insert(key.clone(), pricing);
                 }
             });
@@ -1221,6 +1406,7 @@ impl AppState {
             );
         }
         self.config = merged;
+        self.sync_budget_from_config();
         if !self.toolset_user_override {
             self.toolset = next_toolset;
         }
@@ -1433,6 +1619,19 @@ impl AppState {
                 false,
             );
         }
+    }
+
+    /// Rebuilds the effective keymap when `config.keybindings` changed (config reloads), pushing
+    /// any keybinding warnings as notices. Returns `true` when the keymap was rebuilt.
+    pub fn sync_keymap(&mut self) -> bool {
+        if self.keymap.is_built_from(&self.config.keybindings) {
+            return false;
+        }
+        self.keymap = crate::input::Keymap::from_config(&self.config.keybindings);
+        for warn in self.keymap.warnings.clone() {
+            self.push_notice(warn, true);
+        }
+        true
     }
 
     pub fn push_notice(&mut self, text: impl Into<String>, is_error: bool) {
@@ -2026,6 +2225,60 @@ impl AppState {
         }
     }
 
+    /// Effective transcript verbosity derived from `expand_tools` + `group_tool_activity`.
+    pub fn transcript_verbosity(&self) -> TranscriptVerbosity {
+        if self.expand_tools {
+            TranscriptVerbosity::Verbose
+        } else if self.group_tool_activity {
+            TranscriptVerbosity::Grouped
+        } else {
+            TranscriptVerbosity::Normal
+        }
+    }
+
+    /// Applies a transcript verbosity level (`/tools grouped|normal|verbose`).
+    pub fn set_transcript_verbosity(&mut self, verbosity: TranscriptVerbosity) {
+        self.expand_tools = verbosity == TranscriptVerbosity::Verbose;
+        self.group_tool_activity = verbosity == TranscriptVerbosity::Grouped;
+        if verbosity == TranscriptVerbosity::Grouped {
+            // Grouping only applies to the unfiltered view; leave errors/none/zen filters behind.
+            self.tool_visibility = ToolVisibility::ShowAll;
+        }
+        self.expanded_activity_groups.clear();
+        self.fold_state_gen = self.fold_state_gen.wrapping_add(1);
+        self.transcript_selection = None;
+    }
+
+    /// Whether the transcript currently collapses tool runs into activity rows. Grouping steps
+    /// aside whenever the user asked to see more (`Ctrl+E` / verbose), filtered tool cards, raw
+    /// mode, inline scrollback mode, or an active `Ctrl+F` search (so matches inside tool output
+    /// stay findable and visible).
+    pub fn activity_grouping_active(&self) -> bool {
+        self.group_tool_activity
+            && !self.expand_tools
+            && !self.raw_mode
+            && !self.inline_mode
+            && self.tool_visibility == ToolVisibility::ShowAll
+            && self
+                .transcript_search
+                .as_ref()
+                .is_none_or(|s| s.query.trim().is_empty())
+    }
+
+    /// Toggles in-place expansion of the grouped tool-activity row starting at `group_start`.
+    /// Returns `true` if the group is now expanded.
+    pub fn toggle_activity_group(&mut self, group_start: usize) -> bool {
+        let now_expanded = if self.expanded_activity_groups.remove(&group_start) {
+            false
+        } else {
+            self.expanded_activity_groups.insert(group_start);
+            true
+        };
+        self.fold_state_gen = self.fold_state_gen.wrapping_add(1);
+        self.transcript_selection = None;
+        now_expanded
+    }
+
     /// Toggles individual expansion for a specific tool call ID (e.g. one read inside a stacked
     /// read-only tool group). Returns `true` if now individually expanded.
     pub fn toggle_tool_call_expanded(&mut self, call_id: &str) -> bool {
@@ -2049,6 +2302,46 @@ impl AppState {
             }
         }
         now_expanded
+    }
+
+    /// `Ctrl+T`: collapse / expand model reasoning blocks.
+    pub fn toggle_thinking_visibility(&mut self) {
+        self.show_thinking = !self.show_thinking;
+        self.transcript_selection = None;
+    }
+
+    /// `Ctrl+E` (empty composer): toggle compact vs. full tool cards.
+    pub fn toggle_expand_tools(&mut self) {
+        self.expand_tools = !self.expand_tools;
+        self.transcript_selection = None;
+    }
+
+    /// `F7`: collapse / restore the docked right-hand sidebars.
+    pub fn toggle_docked_sidebars(&mut self) {
+        self.sidebar_hidden = !self.sidebar_hidden;
+        self.transcript_selection = None;
+        self.set_toast(if self.sidebar_hidden {
+            "Docked sidebars hidden (F7 to restore)."
+        } else {
+            "Docked sidebars visible."
+        });
+    }
+
+    /// `Ctrl+R`: open reverse prompt-history search (or explain that history is empty).
+    pub fn open_history_search(&mut self) {
+        if self.composer.history.is_empty() {
+            self.set_toast("No prompt history yet.");
+        } else {
+            self.overlay = Some(Overlay::HistorySearch {
+                query: String::new(),
+                selected: 0,
+            });
+        }
+    }
+
+    /// `?` / `F1` / `/keys`: open the keyboard shortcuts viewer.
+    pub fn open_shortcuts_overlay(&mut self) {
+        self.overlay = Some(Overlay::Shortcuts { scroll: 0 });
     }
 
     /// Explicitly stashes `draft` into the prompt stash (used by `/stash <draft>`).
@@ -2177,6 +2470,7 @@ impl AppState {
         self.pending_question = None;
         self.queued_prompt = None;
         self.queued_compact = None;
+        self.send_now_armed = false;
         self.queued_turn_items.clear();
         self.exit_transcript_copy_mode();
         self.close_transcript_search();
@@ -2190,6 +2484,7 @@ impl AppState {
         self.bash_command_seq = 0;
         self.folded_turns.clear();
         self.expanded_tool_calls.clear();
+        self.expanded_activity_groups.clear();
         self.fold_state_gen = self.fold_state_gen.wrapping_add(1);
         self.transcript_hit_rows.borrow_mut().clear();
         if clear_checkpoints {
@@ -2476,6 +2771,7 @@ impl AppState {
 
         let reconnect_mcp = !new_config.mcp.is_empty();
         self.config = new_config;
+        self.sync_budget_from_config();
         self.workspace_trust = loaded.trust;
         self.pending_trust = new_pending_trust;
         self.approvals = next_approvals;

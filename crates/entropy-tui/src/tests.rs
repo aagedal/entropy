@@ -127,38 +127,46 @@ fn jsonl_sink_filters_deltas_and_emits_real_usage_summary() {
 
 #[test]
 fn alt_shortcuts_handle_alt_chords_and_macos_option_chars() {
+    // Remappable Alt / F-key shortcuts resolve through the default keymap.
+    let keymap = Keymap::default();
+    let bound = |key: KeyEvent, opt: bool| keymap.lookup(key, opt).map(|action| action.id);
+    for (ch, id) in [
+        ('p', "open_provider_picker"),
+        ('m', "open_model_picker"),
+        ('r', "open_raw_scrollback"),
+        ('c', "open_copy_picker"),
+        ('t', "open_threads"),
+        ('s', "stash_draft"),
+        ('v', "enter_copy_mode"),
+    ] {
+        for opt in [false, true] {
+            assert_eq!(
+                bound(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::ALT), opt),
+                Some(id)
+            );
+        }
+    }
     assert_eq!(
-        match_alt_shortcut(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT)),
-        Some(AltShortcut::Provider)
+        bound(KeyEvent::new(KeyCode::F(9), KeyModifiers::NONE), false),
+        Some("open_threads")
     );
     assert_eq!(
-        match_alt_shortcut(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT)),
-        Some(AltShortcut::Model)
+        bound(KeyEvent::new(KeyCode::Char('†'), KeyModifiers::NONE), true),
+        Some("open_threads")
     );
     assert_eq!(
-        match_alt_shortcut(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::ALT)),
-        Some(AltShortcut::RawScrollback)
-    );
-    assert_eq!(
-        match_alt_shortcut(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT)),
-        Some(AltShortcut::CopyPicker)
-    );
-    assert_eq!(
-        match_alt_shortcut(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT)),
-        Some(AltShortcut::Threads)
-    );
-    assert_eq!(
-        match_alt_shortcut_with(KeyEvent::new(KeyCode::F(9), KeyModifiers::NONE), false),
-        Some(AltShortcut::Threads)
-    );
-    assert_eq!(
-        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('†'), KeyModifiers::NONE), true),
-        Some(AltShortcut::Threads)
-    );
-    assert_eq!(
-        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('†'), KeyModifiers::NONE), false),
+        bound(KeyEvent::new(KeyCode::Char('†'), KeyModifiers::NONE), false),
         None
     );
+    assert_eq!(
+        bound(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            false
+        ),
+        Some("open_command_palette")
+    );
+
+    // Built-in (non-remappable) Alt editing chords.
     assert_eq!(
         match_alt_shortcut(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT)),
         Some(AltShortcut::WordLeft)
@@ -176,53 +184,54 @@ fn alt_shortcuts_handle_alt_chords_and_macos_option_chars() {
         Some(AltShortcut::FollowUpEnter)
     );
     assert_eq!(
-        match_alt_shortcut(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)),
+        match_alt_shortcut(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT)),
+        None
+    );
+    assert_eq!(
+        match_alt_shortcut(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)),
         None
     );
 
     // Non-Alt function-key fallbacks work on every OS regardless of `macos_option_shortcuts`.
     for opt in [false, true] {
+        for (f, id) in [
+            (2, "open_provider_picker"),
+            (3, "open_model_picker"),
+            (4, "open_raw_scrollback"),
+            (5, "open_copy_picker"),
+        ] {
+            assert_eq!(
+                bound(KeyEvent::new(KeyCode::F(f), KeyModifiers::NONE), opt),
+                Some(id)
+            );
+        }
         assert_eq!(
-            match_alt_shortcut_with(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE), opt),
-            Some(AltShortcut::Provider)
-        );
-        assert_eq!(
-            match_alt_shortcut_with(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE), opt),
-            Some(AltShortcut::Model)
-        );
-        assert_eq!(
-            match_alt_shortcut_with(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE), opt),
-            Some(AltShortcut::RawScrollback)
-        );
-        assert_eq!(
-            match_alt_shortcut_with(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE), opt),
-            Some(AltShortcut::CopyPicker)
-        );
-        assert_eq!(
-            match_alt_shortcut_with(KeyEvent::new(KeyCode::F(2), KeyModifiers::CONTROL), opt),
+            bound(KeyEvent::new(KeyCode::F(2), KeyModifiers::CONTROL), opt),
             None
         );
     }
 
     // Opt-in macOS Option-composed characters: off leaves symbols free to type; on maps shortcuts.
     for ch in ['π', '∏', 'µ', 'μ', '’', '®', '∫', 'ƒ', '∂'] {
+        let key = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
         assert_eq!(
-            match_alt_shortcut_with(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), false),
+            bound(key, false),
             None,
             "{ch} must stay typeable when macos_option_shortcuts is false"
         );
+        assert_eq!(match_alt_shortcut_with(key, false), None);
     }
     assert_eq!(
-        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('π'), KeyModifiers::NONE), true),
-        Some(AltShortcut::Provider)
+        bound(KeyEvent::new(KeyCode::Char('π'), KeyModifiers::NONE), true),
+        Some("open_provider_picker")
     );
     assert_eq!(
-        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('µ'), KeyModifiers::NONE), true),
-        Some(AltShortcut::Model)
+        bound(KeyEvent::new(KeyCode::Char('µ'), KeyModifiers::NONE), true),
+        Some("open_model_picker")
     );
     assert_eq!(
-        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('®'), KeyModifiers::NONE), true),
-        Some(AltShortcut::RawScrollback)
+        bound(KeyEvent::new(KeyCode::Char('®'), KeyModifiers::NONE), true),
+        Some("open_raw_scrollback")
     );
     assert_eq!(
         match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('∫'), KeyModifiers::NONE), true),
@@ -238,31 +247,20 @@ fn alt_shortcuts_handle_alt_chords_and_macos_option_chars() {
     );
     // Nordic macOS layouts (Norwegian/Swedish/Danish/Finnish) compose Opt+M as `’` (U+2019).
     assert_eq!(
-        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('’'), KeyModifiers::NONE), true),
-        Some(AltShortcut::Model)
+        bound(KeyEvent::new(KeyCode::Char('’'), KeyModifiers::NONE), true),
+        Some("open_model_picker")
     );
     assert_eq!(
-        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('’'), KeyModifiers::ALT), true),
-        Some(AltShortcut::Model)
+        bound(KeyEvent::new(KeyCode::Char('’'), KeyModifiers::ALT), true),
+        Some("open_model_picker")
     );
     // `ç` (French/Portuguese/Turkish) and `ß` (German/Austrian QWERTZ primary key) are
     // legitimately typed in prose and must never trigger CopyPicker or StashDraft.
-    assert_eq!(
-        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('ç'), KeyModifiers::NONE), true),
-        None
-    );
-    assert_eq!(
-        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('ß'), KeyModifiers::NONE), true),
-        None
-    );
-    assert_eq!(
-        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT), true),
-        Some(AltShortcut::StashDraft)
-    );
-    assert_eq!(
-        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT), false),
-        Some(AltShortcut::StashDraft)
-    );
+    for ch in ['ç', 'ß'] {
+        let key = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+        assert_eq!(bound(key, true), None);
+        assert_eq!(match_alt_shortcut_with(key, true), None);
+    }
 
     // Config helper defaults to OS behavior and respects explicit overrides + safe project split.
     let default_cfg = EntropyConfig::default();
@@ -4420,7 +4418,7 @@ async fn background_thread_flushes_queued_compact_then_prompt_and_handles_stop_a
     state.apply_event(TuiEvent::Connected {
         seq: state.connect_seq,
         chat_id: None,
-        connection: offline_conn,
+        connection: Box::new(offline_conn),
     });
     flush_queued_work(&mut state, &tx);
     {
@@ -4639,4 +4637,101 @@ fn parse_mcp_command_line_keeps_windows_paths_and_empty_args() {
     // An empty command is still rejected.
     assert_eq!(parse(""), None);
     assert_eq!(parse(r#""" arg"#), None);
+}
+
+#[test]
+fn submit_is_refused_and_prompt_restored_when_spending_cap_is_exhausted() {
+    let dir = std::env::temp_dir().join(format!("entropy-budget-submit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut config = EntropyConfig::default();
+    config.budget.session_usd = Some(1.0);
+    let conn = Connection::pending(&ConnectionSpec {
+        url: Some("https://api.anthropic.com/v1".into()),
+        model: Some("claude-sonnet-4-5".into()),
+        ..Default::default()
+    });
+    let mut state = AppState::new(
+        dir.clone(),
+        ChatStore::at(dir.join("chats")),
+        conn,
+        config,
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        Chat::new("p1"),
+    );
+    state.spend.record_usd("claude-sonnet-4-5", false, Some(1.5));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    submit_user_message(&mut state, "keep going".into(), &tx);
+    assert!(state.chat.messages.is_empty(), "no user message may be appended");
+    assert!(state.queued_prompt.is_none());
+    assert_eq!(state.composer.text, "keep going");
+    let notice = state.notices.last().expect("refusal notice");
+    assert!(notice.is_error && notice.text.contains("spending cap"), "{}", notice.text);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn headless_summary_reports_budget_and_finished_reason() {
+    use crate::headless::headless_finished_reason;
+    assert_eq!(headless_finished_reason(None, false), "completed");
+    assert_eq!(headless_finished_reason(Some("interrupted"), false), "interrupted");
+    assert_eq!(headless_finished_reason(Some("boom"), false), "error");
+    assert_eq!(headless_finished_reason(Some("cap"), true), "budget_exhausted");
+
+    let buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for SharedBuf {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let sink = JsonlSink::with_writer(Box::new(SharedBuf(buf.clone())));
+    let spend = Arc::new(entropy::SpendTracker::new(Some(1.0), &[]));
+    spend.record_usd("claude-sonnet-4-5", false, Some(1.25));
+    let _ = spend.note_halt();
+    sink.set_spend_tracker(spend);
+    let conn = Connection::pending(&ConnectionSpec {
+        model: Some("claude-sonnet-4-5".into()),
+        ..Default::default()
+    });
+    sink.emit_summary(
+        "c1",
+        &conn,
+        entropy::TextVerbosity::Auto,
+        Duration::from_millis(5),
+        Some("session spending cap reached"),
+    );
+    let raw = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+    let summary: serde_json::Value = serde_json::from_str(raw.lines().last().unwrap()).unwrap();
+    assert_eq!(summary["finished_reason"], "budget_exhausted");
+    assert_eq!(summary["ok"], false);
+    assert_eq!(summary["budget"]["limit_usd"], 1.0);
+    assert_eq!(summary["budget"]["exhausted"], true);
+    assert!((summary["budget"]["spent_usd"].as_f64().unwrap() - 1.25).abs() < 1e-9);
+}
+
+#[test]
+fn max_cost_flag_parses_usd_and_overrides_config_budget() {
+    let cli = Cli::try_parse_from(["entropy", "--max-cost", "$2.50"]).unwrap();
+    assert_eq!(cli.max_cost, Some(2.5));
+    assert!(Cli::try_parse_from(["entropy", "--max-cost", "lots"]).is_err());
+    assert!(Cli::try_parse_from(["entropy", "--max-cost", "-1"]).is_err());
+
+    let mut cfg = EntropyConfig::default();
+    cfg.budget.session_usd = Some(10.0);
+    let overrides = crate::state::CliConfigOverrides {
+        max_cost_usd: Some(0.0),
+        ..Default::default()
+    };
+    overrides.apply(&mut cfg);
+    assert_eq!(cfg.budget.effective_session_usd(), None, "--max-cost 0 disables the cap");
 }

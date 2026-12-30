@@ -123,6 +123,11 @@
     },
     "show_thinking": { "type": "boolean" },
     "expand_tools": { "type": "boolean" },
+    "transcript_verbosity": {
+      "type": "string",
+      "enum": ["grouped", "normal", "verbose"],
+      "description": "TUI tool-activity verbosity: grouped (default; consecutive tool calls collapse into one expandable activity row), normal (compact per-call cards), or verbose (fully expanded cards, same as expand_tools = true)."
+    },
     "theme": { "type": "string" },
     "max_conversation_width": {
       "type": "integer",
@@ -145,6 +150,30 @@
       "enum": ["auto", "on", "off"],
       "description": "Accessible / screen-reader TUI mode (disables decorative animations and spinners)."
     },
+    "terminal": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Terminal attention signals emitted by the interactive TUI.",
+      "properties": {
+        "notifications": {
+          "type": "string",
+          "enum": ["auto", "osc9", "osc777", "bell", "off"],
+          "description": "Desktop notification method when a turn finishes or input is needed while the terminal is unfocused ('auto' detects the terminal, falling back to the bell)."
+        },
+        "title": {
+          "type": "boolean",
+          "description": "Reflect turn status and project name in the terminal window/tab title (default true; false in accessible mode)."
+        },
+        "progress": {
+          "type": "boolean",
+          "description": "Emit OSC 9;4 tab/taskbar progress while a turn runs (default true; false in accessible mode)."
+        },
+        "program_status": {
+          "type": "boolean",
+          "description": "Emit OSC 7501 program status reports (working / blocked / done / error; default true)."
+        }
+      }
+    },
     "show_files_sidebar": {
       "type": "boolean",
       "default": false,
@@ -159,12 +188,84 @@
           "input_per_mtok": { "type": "number", "minimum": 0 },
           "output_per_mtok": { "type": "number", "minimum": 0 },
           "cache_read_per_mtok": { "type": "number", "minimum": 0 },
-          "cache_write_per_mtok": { "type": "number", "minimum": 0 }
+          "cache_write_per_mtok": { "type": "number", "minimum": 0 },
+          "long_context": {
+            "type": "object",
+            "description": "Optional long-context tier: requests whose prompt (cached tokens included) exceeds above_tokens are billed entirely at these rates.",
+            "properties": {
+              "above_tokens": { "type": "integer", "minimum": 1 },
+              "input_per_mtok": { "type": "number", "minimum": 0 },
+              "output_per_mtok": { "type": "number", "minimum": 0 },
+              "cache_read_per_mtok": { "type": "number", "minimum": 0 },
+              "cache_write_per_mtok": { "type": "number", "minimum": 0 }
+            },
+            "required": ["above_tokens"],
+            "additionalProperties": false
+          }
         },
         "additionalProperties": false
       }
     },
+    "budget": {
+      "type": "object",
+      "description": "Session spending cap for priced cloud API usage (main turns, sub-agents, background threads, external harness turns). Local endpoints are free. Untrusted project configs may only lower the cap.",
+      "additionalProperties": false,
+      "properties": {
+        "session_usd": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Maximum estimated USD spend per Entropy session; the running turn stops at the next step boundary once reached (0 or unset disables)."
+        },
+        "warn_at": {
+          "type": "array",
+          "items": { "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1 },
+          "description": "Fractions of session_usd that trigger a one-time warning (default [0.5, 0.8])."
+        }
+      }
+    },
     "macos_option_shortcuts": { "type": "boolean" },
+    "keybindings": {
+      "type": "object",
+      "description": "User-remappable TUI keybindings (user ~/.config/entropy/config.toml only; ignored in project .entropy/config.toml). Maps a named action id to one chord or a list of chords, e.g. open_commands_view = [\"ctrl+shift+b\", \"f6\"]; use [] or \"none\" to unbind. Chord syntax: modifiers ctrl, alt (opt/option), shift, super (cmd) joined with + to a key (letter, digit, symbol, enter, tab, esc, space, backspace, delete, insert, up/down/left/right, home/end, pageup/pagedown, f1-f24). Invalid entries keep the default and produce a warning.",
+      "propertyNames": {
+        "enum": [
+          "toggle_plan_mode",
+          "open_provider_picker",
+          "open_model_picker",
+          "toggle_thinking",
+          "toggle_tool_cards",
+          "open_subagents",
+          "open_commands_view",
+          "toggle_sidebar",
+          "open_sessions",
+          "open_threads",
+          "open_transcript_search",
+          "open_history_search",
+          "open_copy_picker",
+          "enter_copy_mode",
+          "copy_last_response",
+          "open_rewind",
+          "open_theme_picker",
+          "open_shortcuts",
+          "stash_draft",
+          "pop_queued_prompt",
+          "jump_prev_user_message",
+          "jump_next_user_message",
+          "open_raw_scrollback",
+          "edit_in_external_editor",
+          "paste_clipboard_image",
+          "open_command_palette",
+          "send_now",
+          "quit"
+        ]
+      },
+      "additionalProperties": {
+        "oneOf": [
+          { "type": "string" },
+          { "type": "array", "items": { "type": "string" } }
+        ]
+      }
+    },
     "auto_update_check": { "type": "boolean" },
     "image_auto_resize": {
       "type": "boolean",
@@ -321,9 +422,23 @@
         "max_tokens": {
           "type": "integer",
           "minimum": 0,
-          "description": "Optional absolute soft compaction token ceiling (0 disables provider-aware soft caps on 1M cloud models)."
+          "description": "Explicit auto-compaction token ceiling; overrides built-in caps (the 1M Anthropic soft cap and long-context price tiers). 0 uses the window default."
         },
         "background": { "type": "boolean" }
+      }
+    },
+    "model_compaction": {
+      "type": "object",
+      "description": "Per-model compaction overrides layered on top of [compaction] and [profiles.<name>.compaction]. Keys match model names case-insensitively, may use * wildcards, and ignore a gateway prefix.",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "buffer": { "type": "string" },
+          "auto_compact_at": { "type": "string" },
+          "max_tokens": { "type": "integer", "minimum": 0 },
+          "background": { "type": "boolean" }
+        }
       }
     },
     "subagent": {
@@ -432,6 +547,22 @@
           "temperature": { "type": "number", "minimum": 0, "maximum": 2 },
           "top_p": { "type": "number", "minimum": 0, "maximum": 1 },
           "extra_body": { "type": "object" },
+          "sampling_by_effort": {
+            "type": "object",
+            "description": "Per-reasoning-effort sampling overrides applied when a request's effective effort (including first_step_effort) matches the key.",
+            "propertyNames": {
+              "enum": ["auto", "off", "low", "medium", "high", "xhigh", "x-high", "extra-high", "extra_high"]
+            },
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "temperature": { "type": "number", "minimum": 0, "maximum": 2 },
+                "top_p": { "type": "number", "minimum": 0, "maximum": 1 },
+                "extra_body": { "type": "object" }
+              }
+            }
+          },
           "headers": {
             "type": "object",
             "additionalProperties": { "type": "string" }
@@ -577,13 +708,25 @@
               "post-tool",
               "pre-compact",
               "stop",
-              "post-turn"
+              "post-turn",
+              "needs-input",
+              "interrupt",
+              "subagent-stop"
             ]
           },
           "command": { "type": "string" },
           "tools": { "type": "array", "items": { "type": "string" } },
           "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 120 },
-          "enabled": { "type": "boolean" }
+          "enabled": { "type": "boolean" },
+          "rewrite": {
+            "type": "boolean",
+            "description": "post-tool only: pipe the tool result to the hook's stdin and replace it with the hook's output (exit 0)."
+          },
+          "on_failure": {
+            "type": "string",
+            "enum": ["keep", "block"],
+            "description": "rewrite hooks only: on failure keep the original result plus a diagnostic note (default), or replace it with a [withheld: ...] notice."
+          }
         }
       }
     },
@@ -602,6 +745,7 @@
           "sandbox": { "type": "string", "enum": ["off", "workspace", "workspace-net"] },
           "approvals": { "type": "string", "enum": ["commands", "everything", "never"] },
           "max_steps": { "type": "integer", "minimum": 1 },
+          "max_cost_usd": { "type": "number", "minimum": 0, "description": "Per-run spending cap in USD (overrides [budget] session_usd unless --max-cost is passed)." },
           "enabled": { "type": "boolean" }
         }
       }

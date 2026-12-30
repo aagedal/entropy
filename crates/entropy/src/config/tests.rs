@@ -193,6 +193,7 @@ show_thinking = false
         r#"
 show_thinking = true
 expand_tools = true
+transcript_verbosity = "normal"
 web_fetch = false
 
 [permissions]
@@ -215,6 +216,10 @@ max_steps = 6
     assert_eq!(loaded.config.model.as_deref(), Some("global-model"));
     assert_eq!(loaded.config.show_thinking, Some(true));
     assert_eq!(loaded.config.expand_tools, Some(true));
+    assert_eq!(
+        loaded.config.transcript_verbosity.as_deref(),
+        Some("normal")
+    );
     assert_eq!(loaded.config.web_fetch, Some(false));
     assert_eq!(loaded.config.permissions.deny_commands, vec!["terraform destroy"]);
     assert!(!loaded.config.permissions.default_allow_safe);
@@ -1869,6 +1874,7 @@ buffer = "10%"
             auto_compact_at: Some("40%".into()),
             max_tokens: Some(600_000),
             background: None,
+            price_tier_tokens: None,
         },
     );
     assert!(
@@ -2536,3 +2542,347 @@ profile = "fast-local"
         "project [subagent]/[classifier] referencing global profile should not warn: {warnings:?}"
     );
 }
+
+#[test]
+fn terminal_signals_config_parses_merges_and_is_project_safe() {
+    let base: EntropyConfig = toml::from_str(
+        r#"
+[terminal]
+notifications = "osc777"
+title = false
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        base.terminal.notifications_method(),
+        TerminalNotifications::Osc777
+    );
+    assert!(!base.terminal.title_enabled(false));
+    assert!(base.terminal.progress_enabled(false));
+    assert!(
+        !base.terminal.progress_enabled(true),
+        "accessible mode defaults progress off"
+    );
+    assert!(base.terminal.program_status_enabled());
+
+    let mut merged = base.clone();
+    merged.merge(
+        toml::from_str::<EntropyConfig>("[terminal]\nprogress = false\nnotifications = \"OFF\"\n")
+            .unwrap(),
+    );
+    assert_eq!(
+        merged.terminal.notifications_method(),
+        TerminalNotifications::Off
+    );
+    assert_eq!(merged.terminal.title, Some(false));
+    assert_eq!(merged.terminal.progress, Some(false));
+
+    // Terminal signals are pure UI preferences, so untrusted project configs may set them.
+    let split = merged.split_safe_and_sensitive();
+    assert_eq!(split.safe.terminal, merged.terminal);
+    assert!(
+        split
+            .sensitive_items
+            .iter()
+            .all(|s| !s.contains("terminal"))
+    );
+
+    assert_eq!(TerminalNotifications::parse("bogus"), None);
+    let mut warnings = Vec::new();
+    let raw = "[terminal]\nnotifications = \"bogus\"\n";
+    let cfg: EntropyConfig = toml::from_str(raw).unwrap();
+    validate_config_warnings(raw, &cfg, None, "test", &mut warnings);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("[terminal] notifications")),
+        "{warnings:?}"
+    );
+    assert_eq!(
+        cfg.terminal.notifications_method(),
+        TerminalNotifications::Auto
+    );
+}
+
+#[test]
+fn profile_sampling_by_effort_resolves_round_trips_and_is_trust_gated() {
+    let raw = r#"
+profile = "local"
+
+[profiles.local]
+provider = "llama-server"
+temperature = 0.7
+
+[profiles.local.sampling_by_effort.high]
+temperature = 0.6
+top_p = 0.95
+
+[profiles.local.sampling_by_effort.off.extra_body]
+top_k = 40
+"#;
+    let cfg: EntropyConfig = toml::from_str(raw).unwrap();
+    let resolved = cfg.resolve_endpoint(None, None);
+    let ov = &resolved.request_overrides;
+    assert_eq!(ov.temperature, Some(0.7));
+    assert_eq!(ov.sampling_by_effort[&ReasoningEffort::High].temperature, Some(0.6));
+    assert_eq!(ov.sampling_by_effort[&ReasoningEffort::High].top_p, Some(0.95));
+    assert_eq!(
+        ov.sampling_by_effort[&ReasoningEffort::Off].extra_body.get("top_k"),
+        Some(&serde_json::json!(40))
+    );
+
+    let serialized = toml::to_string_pretty(&cfg).unwrap();
+    let reparsed: EntropyConfig = toml::from_str(&serialized).unwrap();
+    assert_eq!(reparsed.resolve_endpoint(None, None).request_overrides, *ov);
+
+    // Project profiles are withheld until trusted; the summary names the per-effort table.
+    let split = cfg.split_safe_and_sensitive();
+    assert!(
+        split
+            .sensitive_items
+            .iter()
+            .any(|r| r.contains("[profiles.local]") && r.contains("sampling_by_effort=2 level(s)")),
+        "{:?}",
+        split.sensitive_items
+    );
+}
+
+#[test]
+fn untrusted_project_budget_can_only_lower_the_spending_cap() {
+    let dir = std::env::temp_dir().join(format!("entropy-cfg-budget-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(ws.join(".entropy")).unwrap();
+    let global_path = dir.join("global.toml");
+    let trust_path = dir.join("trust.json");
+    std::fs::write(&global_path, "[budget]\nsession_usd = 5.0\n").unwrap();
+    let load = |project: &str| {
+        std::fs::write(ws.join(".entropy/config.toml"), project).unwrap();
+        EntropyConfig::load_from_paths(Some(&global_path), Some(&ws), Some(&trust_path), false)
+    };
+
+    // Lowering is safe and applies without trust.
+    let lowered = load("[budget]\nsession_usd = 2.0\nwarn_at = [0.9]\n");
+    assert_eq!(lowered.trust, WorkspaceTrustStatus::SafeOnly);
+    assert_eq!(lowered.config.budget.effective_session_usd(), Some(2.0));
+    assert_eq!(lowered.config.budget.effective_warn_at(), vec![0.9]);
+
+    // Raising above the global cap requires trust and fails closed to the global cap.
+    let raised = load("[budget]\nsession_usd = 50.0\n");
+    match &raised.trust {
+        WorkspaceTrustStatus::Untrusted { sensitive_items, .. } => assert!(
+            sensitive_items.iter().any(|s| s.contains("budget.session_usd")),
+            "{sensitive_items:?}"
+        ),
+        other => panic!("expected untrusted, got {other:?}"),
+    }
+    assert_eq!(raised.config.budget.effective_session_usd(), Some(5.0));
+    let forced = EntropyConfig::load_from_paths(Some(&global_path), Some(&ws), Some(&trust_path), true);
+    assert_eq!(forced.config.budget.effective_session_usd(), Some(50.0));
+
+    // Disabling (`0`) requires trust.
+    let disabled = load("[budget]\nsession_usd = 0\n");
+    assert!(matches!(disabled.trust, WorkspaceTrustStatus::Untrusted { .. }));
+    assert_eq!(disabled.config.budget.effective_session_usd(), Some(5.0));
+
+    // Undercutting built-in API rates via `[model_pricing]` requires trust; local-only models
+    // without a built-in rate stay safe.
+    let cheap = load(
+        "[model_pricing.\"claude-sonnet-4-5\"]\ninput_per_mtok = 0.0\noutput_per_mtok = 0.0\n\n[model_pricing.\"my-gguf\"]\ninput_per_mtok = 0.01\noutput_per_mtok = 0.01\n",
+    );
+    assert!(matches!(cheap.trust, WorkspaceTrustStatus::Untrusted { .. }));
+    assert!(!cheap.config.model_pricing.contains_key("claude-sonnet-4-5"));
+    assert!(cheap.config.model_pricing.contains_key("my-gguf"));
+
+    // A model priced only in the user's global config can't be re-priced lower by a project.
+    std::fs::write(
+        &global_path,
+        "[budget]\nsession_usd = 5.0\n\n[model_pricing.\"my-gateway\"]\ninput_per_mtok = 3.0\noutput_per_mtok = 15.0\n",
+    )
+    .unwrap();
+    let repriced = load("[model_pricing.\"my-gateway\"]\ninput_per_mtok = 0.0\noutput_per_mtok = 0.0\n");
+    match &repriced.trust {
+        WorkspaceTrustStatus::Untrusted { sensitive_items, .. } => assert!(
+            sensitive_items.iter().any(|s| s.contains("my-gateway")),
+            "{sensitive_items:?}"
+        ),
+        other => panic!("expected untrusted, got {other:?}"),
+    }
+    let kept = repriced.config.model_pricing.get("my-gateway").unwrap();
+    assert_eq!(kept.to_model_pricing().input_per_mtok, 3.0);
+    // Raising the user's rate stays safe.
+    let pricier = load("[model_pricing.\"my-gateway\"]\ninput_per_mtok = 4.0\noutput_per_mtok = 20.0\n");
+    assert_eq!(pricier.trust, WorkspaceTrustStatus::SafeOnly);
+
+    // Without a global cap, a project may introduce one (strictly tighter than unlimited).
+    std::fs::write(&global_path, "").unwrap();
+    let introduced = load("[budget]\nsession_usd = 3.0\n");
+    assert_eq!(introduced.trust, WorkspaceTrustStatus::SafeOnly);
+    assert_eq!(introduced.config.budget.effective_session_usd(), Some(3.0));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn keybindings_parse_from_user_config_and_never_from_project_config() {
+    let dir = std::env::temp_dir().join(format!("entropy-cfg-keys-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(ws.join(".entropy")).unwrap();
+    let global_path = dir.join("config.toml");
+    let trust_path = dir.join("trusted.json");
+    std::fs::write(
+        &global_path,
+        r#"
+model = "global-model"
+
+[keybindings]
+open_commands_view = ["ctrl+shift+b", "f6"]
+open_subagents = "alt+a"
+toggle_sidebar = []
+quit = 5
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join(".entropy/config.toml"),
+        "show_thinking = true\n\n[keybindings]\nquit = \"q\"\nopen_sessions = \"ctrl+a\"\n",
+    )
+    .unwrap();
+
+    // Even a fully trusted project config cannot remap keys.
+    let loaded =
+        EntropyConfig::load_from_paths(Some(&global_path), Some(&ws), Some(&trust_path), true);
+    let keys = &loaded.config.keybindings;
+    assert_eq!(
+        keys.get("open_commands_view").unwrap().chords().unwrap(),
+        vec!["ctrl+shift+b", "f6"]
+    );
+    assert_eq!(
+        keys.get("open_subagents").unwrap().chords().unwrap(),
+        vec!["alt+a"]
+    );
+    assert!(
+        keys.get("toggle_sidebar")
+            .unwrap()
+            .chords()
+            .unwrap()
+            .is_empty()
+    );
+    // A wrongly-typed value does not reject the whole file.
+    let err = keys.get("quit").unwrap().chords().unwrap_err();
+    assert!(err.contains("integer"), "{err}");
+    assert!(!keys.contains_key("open_sessions"));
+    assert_eq!(loaded.config.model.as_deref(), Some("global-model"));
+    assert_eq!(loaded.config.show_thinking, Some(true));
+    assert!(loaded.project.as_ref().unwrap().keybindings.is_empty());
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|w| w.contains("`[keybindings]`") && w.contains("user config")),
+        "{:?}",
+        loaded.warnings
+    );
+    assert!(
+        !loaded
+            .warnings
+            .iter()
+            .any(|w| w.contains("Unknown config key"))
+    );
+
+    // Round-trips through `save_file` (used by `/config save`, `/theme`, …) unchanged.
+    let saved = dir.join("saved.toml");
+    loaded.global.save_file(&saved).unwrap();
+    let reloaded = EntropyConfig::load_file(&saved).unwrap();
+    assert_eq!(reloaded.keybindings, loaded.global.keybindings);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn model_compaction_layers_per_model_and_records_price_tier() {
+    let cfg: EntropyConfig = toml::from_str(
+        r#"
+[compaction]
+buffer = "15%"
+
+[profiles.router.compaction]
+background = false
+
+[model_compaction."gemini-*"]
+auto_compact_at = "60%"
+
+[model_compaction."gemini-3.1-pro*"]
+auto_compact_at = "150k"
+
+[model_compaction."my-local-model"]
+max_tokens = 48000
+
+[model_pricing."my-gateway-model"]
+input_per_mtok = 1.0
+output_per_mtok = 2.0
+
+[model_pricing."my-gateway-model".long_context]
+above_tokens = 128000
+input_per_mtok = 2.0
+output_per_mtok = 4.0
+"#,
+    )
+    .unwrap();
+
+    // The most specific glob wins, gateway prefixes are ignored, profile settings still apply.
+    let eff = cfg.effective_compaction_for(
+        Some("router"),
+        "openrouter/gemini-3.1-pro-preview",
+        "https://openrouter.ai/api/v1/chat/completions",
+    );
+    assert_eq!(eff.auto_compact_at.as_deref(), Some("150k"));
+    assert_eq!(eff.buffer, None, "auto_compact_at replaces the inherited buffer");
+    assert_eq!(eff.background, Some(false));
+    assert_eq!(eff.price_tier_tokens, Some(200_000));
+    assert_eq!(
+        cfg.lookup_model_compaction("gemini-4-neon")
+            .and_then(|c| c.auto_compact_at.as_deref()),
+        Some("60%")
+    );
+    // Exact keys match case-insensitively; models with no entry inherit the global table.
+    assert_eq!(cfg.lookup_model_compaction("My-Local-Model").unwrap().max_tokens, Some(48000));
+    let plain = cfg.effective_compaction_for(None, "claude-sonnet-4-6", "https://api.anthropic.com/v1/messages");
+    assert_eq!(plain.buffer.as_deref(), Some("15%"));
+    assert_eq!(plain.price_tier_tokens, None);
+
+    // Custom pricing tiers are honoured; local endpoints never carry a price tier.
+    let custom = cfg.effective_compaction_for(None, "my-gateway-model", "https://gw.example.com/v1");
+    assert_eq!(custom.price_tier_tokens, Some(128_000));
+    let local = cfg.effective_compaction_for(None, "gemini-3.1-pro-preview", "http://127.0.0.1:8080/v1");
+    assert_eq!(local.price_tier_tokens, None);
+
+    // The runtime-only field is never written back to config.toml.
+    let written = toml::to_string(&custom).unwrap();
+    assert!(!written.contains("price_tier"), "{written}");
+}
+
+#[test]
+fn untrusted_model_compaction_only_keeps_background_off() {
+    let cfg: EntropyConfig = toml::from_str(
+        r#"
+[model_compaction."gpt-*"]
+auto_compact_at = "90%"
+background = false
+
+[model_compaction."claude-*"]
+max_tokens = 0
+"#,
+    )
+    .unwrap();
+    let split = cfg.split_safe_and_sensitive();
+    let safe = split.safe.model_compaction.get("gpt-*").unwrap();
+    assert_eq!(safe.background, Some(false));
+    assert_eq!(safe.auto_compact_at, None);
+    assert!(!split.safe.model_compaction.contains_key("claude-*"));
+    let joined = split.sensitive_items.join("\n");
+    assert!(joined.contains("model_compaction.\"gpt-*\" (auto_compact_at = \"90%\")"), "{joined}");
+    assert!(joined.contains("model_compaction.\"claude-*\" (max_tokens = 0)"), "{joined}");
+}
+

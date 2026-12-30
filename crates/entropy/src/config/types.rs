@@ -156,6 +156,10 @@ pub struct ProfileConfig {
     /// Optional provider-specific extra top-level JSON request fields (e.g. `top_k`, `min_p`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra_body: BTreeMap<String, Value>,
+    /// Optional per-reasoning-effort sampling overrides
+    /// (`[profiles.<name>.sampling_by_effort.high] temperature = 0.6`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sampling_by_effort: BTreeMap<ReasoningEffort, crate::models::SamplingOverrides>,
     /// Optional custom HTTP headers sent on outgoing model API requests (e.g.
     /// `OpenAI-Organization`, `anthropic-beta`, `cf-aig-authorization`, `HTTP-Referer`, `X-Title`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -446,6 +450,129 @@ impl ClassifierConfig {
     }
 }
 
+/// How the interactive TUI raises desktop notifications (`[terminal] notifications`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalNotifications {
+    /// Pick a method from terminal detection (`TERM_PROGRAM`, …), falling back to the bell.
+    Auto,
+    /// iTerm2-style `OSC 9` notification (iTerm2, WezTerm, Ghostty, kitty, …).
+    Osc9,
+    /// rxvt/foot-style `OSC 777;notify` notification.
+    Osc777,
+    /// Plain terminal bell (`BEL`).
+    Bell,
+    /// No notifications.
+    Off,
+}
+
+impl TerminalNotifications {
+    /// Parses a config value (`"auto"`, `"osc9"`, `"osc777"`, `"bell"`, `"off"`; case-insensitive).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "osc9" => Some(Self::Osc9),
+            "osc777" => Some(Self::Osc777),
+            "bell" => Some(Self::Bell),
+            "off" | "none" | "false" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+/// One `[keybindings]` entry in the user `config.toml`: a single chord string (`"alt+a"`), a list
+/// of chords (`["ctrl+shift+b", "f6"]`), or an empty list / `"none"` to unbind the action.
+///
+/// Values are kept as raw strings here; the interactive TUI parses and validates chords (the core
+/// library stays UI-agnostic). Any other TOML value type is preserved as [`Self::Invalid`] so a
+/// typo in one binding produces a warning instead of rejecting the whole config file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum KeybindingSpec {
+    One(String),
+    Many(Vec<String>),
+    Invalid(toml::Value),
+}
+
+impl KeybindingSpec {
+    /// Chord strings for this entry, or a description of the unsupported value type.
+    pub fn chords(&self) -> Result<Vec<&str>, String> {
+        match self {
+            Self::One(chord) => Ok(vec![chord.as_str()]),
+            Self::Many(chords) => Ok(chords.iter().map(String::as_str).collect()),
+            Self::Invalid(value) => Err(format!(
+                "expected a chord string or a list of chord strings, found {}",
+                value.type_str()
+            )),
+        }
+    }
+}
+
+/// Terminal attention signals emitted by the interactive TUI (`[terminal]` in `config.toml`):
+/// desktop notifications, window title, `OSC 9;4` progress, and `OSC 7501` program status.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalConfig {
+    /// `"auto"` (default), `"osc9"`, `"osc777"`, `"bell"`, or `"off"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notifications: Option<String>,
+    /// Reflect turn status and project name in the terminal window/tab title (default `true`,
+    /// `false` in accessible mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<bool>,
+    /// Emit `OSC 9;4` taskbar/tab progress while a turn runs (default `true`, `false` in
+    /// accessible mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<bool>,
+    /// Emit `OSC 7501` program status reports (working / blocked / done / error; default `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_status: Option<bool>,
+}
+
+impl TerminalConfig {
+    pub fn is_empty(&self) -> bool {
+        self.notifications.is_none()
+            && self.title.is_none()
+            && self.progress.is_none()
+            && self.program_status.is_none()
+    }
+
+    pub fn merge(&mut self, other: TerminalConfig) {
+        if other.notifications.is_some() {
+            self.notifications = other.notifications;
+        }
+        if other.title.is_some() {
+            self.title = other.title;
+        }
+        if other.progress.is_some() {
+            self.progress = other.progress;
+        }
+        if other.program_status.is_some() {
+            self.program_status = other.program_status;
+        }
+    }
+
+    /// Effective notification method (`Auto` when unset; invalid values fall back to `Auto`).
+    pub fn notifications_method(&self) -> TerminalNotifications {
+        self.notifications
+            .as_deref()
+            .and_then(TerminalNotifications::parse)
+            .unwrap_or(TerminalNotifications::Auto)
+    }
+
+    /// Whether the window title should be managed (`accessible` flips the default to `false`).
+    pub fn title_enabled(&self, accessible: bool) -> bool {
+        self.title.unwrap_or(!accessible)
+    }
+
+    /// Whether `OSC 9;4` progress should be emitted (`accessible` flips the default to `false`).
+    pub fn progress_enabled(&self, accessible: bool) -> bool {
+        self.progress.unwrap_or(!accessible)
+    }
+
+    pub fn program_status_enabled(&self) -> bool {
+        self.program_status.unwrap_or(true)
+    }
+}
+
 /// Context compaction settings (`[compaction]` in `config.toml`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionConfig {
@@ -464,6 +591,11 @@ pub struct CompactionConfig {
     /// background before hitting the hard compaction threshold so turns don't stall.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<bool>,
+    /// Resolved at runtime (never read from or written to `config.toml`): prompt size above which
+    /// the active model is billed at a long-context price tier. Auto-compaction stays just below
+    /// it unless `max_tokens` is set. See [`crate::config::EntropyConfig::effective_compaction_for`].
+    #[serde(skip)]
+    pub price_tier_tokens: Option<u64>,
 }
 
 impl CompactionConfig {
@@ -506,6 +638,20 @@ impl CompactionConfig {
         if other.background.is_some() {
             self.background = other.background;
         }
+        if other.price_tier_tokens.is_some() {
+            self.price_tier_tokens = other.price_tier_tokens;
+        }
+    }
+
+    /// `true` when the user set an explicit trigger (`auto_compact_at`, `buffer`, or a non-zero
+    /// `max_tokens`) or the model has a long-context price tier, i.e. when an external harness
+    /// should be told Entropy's threshold rather than keep its own default.
+    pub fn has_threshold_override(&self) -> bool {
+        let set = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+        set(&self.auto_compact_at)
+            || set(&self.buffer)
+            || self.max_tokens.is_some_and(|t| t > 0)
+            || (self.price_tier_tokens.is_some() && self.max_tokens != Some(0))
     }
 }
 
@@ -528,6 +674,7 @@ impl std::fmt::Debug for ProfileConfig {
             .field("temperature", &self.temperature)
             .field("top_p", &self.top_p)
             .field("extra_body", &self.extra_body)
+            .field("sampling_by_effort", &self.sampling_by_effort)
             .field("header_keys", &self.headers.keys().collect::<Vec<_>>())
             .field("minimal_context", &self.minimal_context)
             .field("toolset", &self.toolset)
@@ -1108,6 +1255,41 @@ impl std::fmt::Debug for WebSearchConfig {
     }
 }
 
+/// Optional session spending cap (`[budget]`) for priced cloud API usage.
+///
+/// The cap covers everything one Entropy process triggers (main turns, sub-agents, background
+/// threads, and external CLI harness turns). Local/LAN endpoints are free and never count.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BudgetConfig {
+    /// Maximum estimated API spend in USD per session (`0` or unset disables the cap).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_usd: Option<f64>,
+    /// Fractions of `session_usd` at which a one-time warning is shown (defaults to `[0.5, 0.8]`;
+    /// values outside `0 < x < 1` are ignored).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warn_at: Option<Vec<f64>>,
+}
+
+impl BudgetConfig {
+    pub fn is_empty(&self) -> bool {
+        self.session_usd.is_none() && self.warn_at.is_none()
+    }
+
+    /// Effective session cap in USD (`None` when unset, `0`, negative, or non-finite).
+    pub fn effective_session_usd(&self) -> Option<f64> {
+        self.session_usd.filter(|v| v.is_finite() && *v > 0.0)
+    }
+
+    /// Effective sorted, de-duplicated warning thresholds (`0 < x < 1`).
+    pub fn effective_warn_at(&self) -> Vec<f64> {
+        crate::budget::normalize_warn_at(
+            self.warn_at
+                .as_deref()
+                .unwrap_or(&crate::budget::DEFAULT_WARN_AT),
+        )
+    }
+}
+
 /// Optional user-defined per-model token pricing in USD per 1,000,000 tokens (e.g. for
 /// estimating local-model power/hardware costs or overriding cloud API rates).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -1124,21 +1306,60 @@ pub struct CustomModelPricing {
     /// Optional cache-write cost in USD per 1,000,000 tokens (defaults to `input_per_mtok`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_per_mtok: Option<f64>,
+    /// Optional long-context tier (`[model_pricing."<model>".long_context]`): requests whose
+    /// prompt exceeds `above_tokens` are billed entirely at these rates. A custom entry replaces
+    /// the built-in rate completely, so leave this out only if the model has no such tier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_context: Option<CustomLongContextPricing>,
+}
+
+/// Long-context tier of a custom `[model_pricing]` entry, in USD per 1,000,000 tokens.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct CustomLongContextPricing {
+    /// Prompt size (total input tokens) above which the tier applies to the whole request.
+    pub above_tokens: u64,
+    #[serde(default)]
+    pub input_per_mtok: f64,
+    #[serde(default)]
+    pub output_per_mtok: f64,
+    /// Defaults to the base cached-read rate scaled by the tier's input/base input ratio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_per_mtok: Option<f64>,
+    /// Defaults to the base cache-write rate scaled by the tier's input/base input ratio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_per_mtok: Option<f64>,
 }
 
 impl CustomModelPricing {
     pub fn to_model_pricing(self) -> crate::models::ModelPricing {
-        crate::models::ModelPricing {
-            input_per_mtok: self.input_per_mtok.max(0.0),
-            output_per_mtok: self.output_per_mtok.max(0.0),
-            cache_read_per_mtok: self
-                .cache_read_per_mtok
+        let base = crate::models::ModelPricing::flat(
+            self.input_per_mtok.max(0.0),
+            self.output_per_mtok.max(0.0),
+            self.cache_read_per_mtok
                 .unwrap_or(self.input_per_mtok)
                 .max(0.0),
-            cache_write_per_mtok: self
-                .cache_write_per_mtok
+            self.cache_write_per_mtok
                 .unwrap_or(self.input_per_mtok)
                 .max(0.0),
+        );
+        match self.long_context.filter(|t| t.above_tokens > 0) {
+            Some(t) => {
+                let mut priced = base.with_long_context(
+                    t.above_tokens,
+                    t.input_per_mtok.max(0.0),
+                    t.output_per_mtok.max(0.0),
+                );
+                if let Some(tier) = priced.long_context.as_mut() {
+                    if let Some(v) = t.cache_read_per_mtok {
+                        tier.cache_read_per_mtok = v.max(0.0);
+                    }
+                    if let Some(v) = t.cache_write_per_mtok {
+                        tier.cache_write_per_mtok = v.max(0.0);
+                    }
+                }
+                priced
+            }
+            None => base,
         }
     }
 }

@@ -514,6 +514,9 @@ struct RunningTurn {
     stop: watch::Sender<bool>,
     steer_tx: mpsc::UnboundedSender<Value>,
     follow_up_tx: mpsc::UnboundedSender<Value>,
+    /// Set by [`SessionManager::discard_queued_follow_ups`]: queued follow-ups still waiting in the
+    /// channel are dropped instead of being appended to the chat when the turn winds down.
+    discard_follow_ups: bool,
 }
 
 struct PendingApprovalEntry {
@@ -611,6 +614,7 @@ impl SessionManager {
                     stop,
                     steer_tx,
                     follow_up_tx,
+                    discard_follow_ups: false,
                 },
             );
             // Clear any prior tombstone atomically under the same `running -> deleted` lock order
@@ -630,18 +634,25 @@ impl SessionManager {
     /// Atomically checks for any late `steer` / `follow_up` messages under the `running` lock.
     /// If none are queued, closes both receivers under the lock so no concurrent `steer()` or
     /// `follow_up()` call can return `true` after the turn decides to exit.
+    /// Follow-ups withdrawn via [`Self::discard_queued_follow_ups`] are drained and dropped.
     pub(crate) fn try_finish_or_drain(
         &self,
+        chat_id: &str,
         steer_rx: &mut mpsc::UnboundedReceiver<Value>,
         follow_up_rx: &mut mpsc::UnboundedReceiver<Value>,
     ) -> Vec<Value> {
-        let _running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        let discard_follow_ups = running
+            .get(chat_id)
+            .is_some_and(|turn| turn.discard_follow_ups);
         let mut pending = Vec::new();
         while let Ok(msg) = steer_rx.try_recv() {
             pending.push(msg);
         }
         while let Ok(msg) = follow_up_rx.try_recv() {
-            pending.push(msg);
+            if !discard_follow_ups {
+                pending.push(msg);
+            }
         }
         if pending.is_empty() {
             steer_rx.close();
@@ -708,6 +719,29 @@ impl SessionManager {
         } else {
             false
         }
+    }
+
+    /// Withdraws every follow-up still queued for the running turn on `chat_id`: from now on the
+    /// turn drops (instead of appending) any follow-up it has not consumed yet. Used by the TUI's
+    /// "send now" action, which re-sends those follow-ups merged into a single new message once
+    /// the stopped turn has finished. Returns `false` when no turn is running for `chat_id`.
+    pub fn discard_queued_follow_ups(&self, chat_id: &str) -> bool {
+        let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(turn) = running.get_mut(chat_id) {
+            turn.discard_follow_ups = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether queued follow-ups for the running turn on `chat_id` were withdrawn.
+    pub(crate) fn follow_ups_discarded(&self, chat_id: &str) -> bool {
+        self.running
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(chat_id)
+            .is_some_and(|turn| turn.discard_follow_ups)
     }
 
     fn subagent_cancel_key(chat_id: &str, subagent_id: &str) -> String {

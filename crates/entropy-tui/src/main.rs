@@ -11,6 +11,7 @@ mod resume;
 mod rpc;
 mod state;
 mod stdio_writer;
+mod term_status;
 mod ui;
 #[cfg(test)]
 mod tests;
@@ -53,8 +54,7 @@ use crate::connect::{
 };
 use crate::headless::run_headless;
 use crate::input::{
-    AltShortcut, LoopEffect, MouseEffect, handle_key_event, handle_mouse_event,
-    handle_overlay_paste, match_alt_shortcut_with,
+    LoopEffect, MouseEffect, handle_key_event, handle_mouse_event, handle_overlay_paste,
 };
 use crate::platform::{
     EnableButtonMouseCapture, copy_last_response, copy_text_to_clipboard, open_config_editor,
@@ -360,6 +360,11 @@ struct Cli {
     /// Maximum model turns per prompt before stopping (default 100).
     #[arg(long)]
     max_steps: Option<usize>,
+
+    /// Session spending cap in USD for priced cloud API usage (overrides `[budget] session_usd`;
+    /// `0` disables). Runs stop at the next step boundary once reached (headless exits with code 3).
+    #[arg(long = "max-cost", value_name = "USD", env = "ENTROPY_MAX_COST", value_parser = parse_max_cost_arg)]
+    max_cost: Option<f64>,
 
     /// Disable file write/edit tools (read-only mode).
     #[arg(long)]
@@ -883,6 +888,9 @@ async fn main() -> anyhow::Result<()> {
         if cli.max_steps.is_none() {
             cli.max_steps = Some(auto.max_steps.unwrap_or(40));
         }
+        if cli.max_cost.is_none() {
+            cli.max_cost = auto.max_cost_usd;
+        }
         if cli.approvals.is_none()
             && let Some(app) = auto.approvals.as_deref().map(str::trim).filter(|s| !s.is_empty())
         {
@@ -1329,6 +1337,7 @@ async fn main() -> anyhow::Result<()> {
         edit_mode: cli.edit_mode.map(Into::into),
         image_max_dimension: cli.image_max_dimension,
         no_image_resize: cli.no_image_resize,
+        max_cost_usd: cli.max_cost,
     };
     cli_overrides.apply(&mut config);
 
@@ -1626,6 +1635,13 @@ async fn main() -> anyhow::Result<()> {
                 wt.path.display()
             );
         }
+        if let Err(err) = &res
+            && err.downcast_ref::<headless::BudgetExhausted>().is_some()
+        {
+            eprintln!("Error: {err}");
+            io::stderr().flush().ok();
+            std::process::exit(EXIT_BUDGET_EXHAUSTED);
+        }
         return res;
     }
 
@@ -1715,6 +1731,15 @@ pub(crate) fn filter_allowed_mcp_servers(
         .collect()
 }
 
+/// Parses `--max-cost <USD>` (`5`, `$2.50`, `0` = disabled).
+fn parse_max_cost_arg(raw: &str) -> Result<f64, String> {
+    entropy::budget::parse_usd(raw)
+        .ok_or_else(|| format!("invalid USD amount `{raw}` (expected e.g. `5`, `2.50`, or `0`)"))
+}
+
+/// Process exit code for headless `-p` / `--automation` runs stopped by the spending cap.
+pub(crate) const EXIT_BUDGET_EXHAUSTED: i32 = 3;
+
 /// Optional host-delegated I/O overrides (used by ACP v1 `fs/*` and `terminal/*`).
 #[derive(Default)]
 pub(crate) struct TurnHostOverrides {
@@ -1729,6 +1754,8 @@ pub(crate) struct TurnHostOverrides {
     pub minimal_context: bool,
     pub toolset: Option<entropy::ToolSet>,
     pub chat_id: Option<String>,
+    /// Shared session spending tracker (`[budget]` / `--max-cost` / `/budget`).
+    pub spend: Option<Arc<entropy::SpendTracker>>,
 }
 
 /// Constructs a session-scoped [`entropy::PersistentShellRunner`] that applies OS sandboxing (if
@@ -1787,6 +1814,7 @@ pub(crate) fn build_turn_config_with_host(
             connection.source_label
         );
     }
+    let spend = host.spend.clone();
     let folders = vec![WorkspaceFolder {
         path: workspace_root.clone(),
         writable: capabilities.edits,
@@ -2024,6 +2052,9 @@ pub(crate) fn build_turn_config_with_host(
                 secret_env_vars: config_secret_env_vars.clone(),
                 direct_secrets: config_direct_secrets.clone(),
                 max_depth: config.subagent.max_depth.unwrap_or(1),
+                spend: spend.clone(),
+                // Model-spawned sub-agents get the parent's hooks per call (`run_with_hooks`).
+                hooks: None,
             },
             swarm_enabled: effective_toolset.swarm,
             board: shared_board.clone(),
@@ -2056,6 +2087,8 @@ pub(crate) fn build_turn_config_with_host(
                     ],
                     timeout_secs: Some(120),
                     enabled: true,
+                    rewrite: false,
+                    on_failure: entropy::HookFailurePolicy::Keep,
                 });
             }
         }
@@ -2238,7 +2271,7 @@ pub(crate) fn build_turn_config_with_host(
         subagents,
         extra_tools,
         hooks,
-        compaction: config.effective_compaction(connection.profile.as_deref()),
+        compaction: connection.effective_compaction(config),
         minimal_context,
         resource_meter: config.resource_meter_enabled(),
         tasks_enabled: effective_toolset.tasks,
@@ -2246,6 +2279,7 @@ pub(crate) fn build_turn_config_with_host(
         guardian_endpoint,
         persistent: false,
         max_steps: MAX_STEPS,
+        spend,
     })
 }
 
@@ -2295,6 +2329,7 @@ where
     F: FnOnce() -> io::Result<()>,
 {
     let _ = execute!(out, EndSynchronizedUpdate);
+    term_status::emergency_reset(out);
     let _ = execute!(out, DisableFocusChange);
     if pop_kbd {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
@@ -2593,6 +2628,7 @@ async fn run_tui(
     // Best-effort restore every terminal mode without short-circuiting so a failure in
     // `disable_raw_mode()` never skips leaving the alternate screen or showing the cursor.
     let _ = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
+    term_status::emergency_reset(terminal.backend_mut());
     let _ = execute!(terminal.backend_mut(), DisableFocusChange);
     if KBD_ENHANCED.swap(false, Ordering::SeqCst) {
         let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
@@ -2756,7 +2792,7 @@ async fn tui_event_loop<W: io::Write>(
             let _ = tx.send(TuiEvent::Connected {
                 seq: connect_seq,
                 chat_id: None,
-                connection: conn,
+                connection: Box::new(conn),
             });
         });
     }
@@ -2822,6 +2858,7 @@ async fn tui_event_loop<W: io::Write>(
     let mut osc7577 = resume::Osc7577Resume::from_env();
     let mut last_osc_key: Option<OscResumeKey> = None;
     let mut terminal_focused = true;
+    let mut attention = term_status::Tracker::default();
     let mut warm_handle: Option<tokio::task::JoinHandle<()>> = None;
     let mut warm_handle_seq: u64 = 0;
     const IDLE_WARM_AFTER: Duration = Duration::from_secs(270);
@@ -2872,6 +2909,12 @@ async fn tui_event_loop<W: io::Write>(
                 });
             }
         }
+        // Terminal attention signals (OSC 7501 status, OSC 9;4 progress, title, notifications).
+        // Written straight to the backend here, where its buffer is already flushed.
+        let _ = attention.emit(
+            terminal.backend_mut(),
+            &term_status::snapshot(&state, terminal_focused),
+        );
         if (state.busy || state.warm_seq != warm_handle_seq)
             && let Some(handle) = warm_handle.take()
         {
@@ -2987,6 +3030,7 @@ async fn tui_event_loop<W: io::Write>(
                             dirty = true;
                             if key.kind == KeyEventKind::Press {
                                 urgent_draw = true;
+                                attention.mark_seen();
                             }
                             let prev_minimal_key = state.minimal_context;
                             let prev_mcp_seq_key = state.mcp_seq;
@@ -3165,6 +3209,7 @@ async fn tui_event_loop<W: io::Write>(
                         }
                         Event::FocusGained => {
                             terminal_focused = true;
+                            attention.mark_seen();
                         }
                         _ => {}
                     }
@@ -3353,6 +3398,7 @@ async fn tui_event_loop<W: io::Write>(
                     && !state.connection.connecting
                     && !state.cache_warm_in_flight
                     && !state.chat.messages.is_empty()
+                    && !state.spend.is_exhausted()
                     && state.idle_warm_count < MAX_IDLE_WARMS
                     && state
                         .last_llm_activity
@@ -3371,6 +3417,7 @@ async fn tui_event_loop<W: io::Write>(
                         minimal_context: state.minimal_context,
                         toolset: Some(state.effective_toolset()),
                         chat_id: Some(state.chat.id.clone()),
+                        spend: None,
                     };
                     if let Ok(mut turn_cfg) = build_turn_config_with_host(
                         &state.project_name,
@@ -3412,9 +3459,7 @@ async fn tui_event_loop<W: io::Write>(
                             entropy::WireProtocol::AnthropicMessages,
                         )
                         .with_compaction_config(
-                            &state
-                                .config
-                                .effective_compaction(state.connection.profile.as_deref()),
+                            &state.connection.effective_compaction(&state.config),
                         );
                         let _ = entropy::context::reapply_existing_pruning_stubs(
                             &mut active,
@@ -3599,11 +3644,16 @@ fn enter_raw_scrollback_view<W: io::Write>(
         } else {
             write!(out, "{plain}")?;
         }
-        writeln!(
-            out,
-            "--- Press Enter, Esc, q, {}, or F4 to return to Entropy ---",
-            ui::ALT_R_LABEL
-        )?;
+        let toggle_keys = state.keymap.label("open_raw_scrollback");
+        if toggle_keys.is_empty() {
+            writeln!(out, "--- Press Enter, Esc, or q to return to Entropy ---")?;
+        } else {
+            writeln!(
+                out,
+                "--- Press Enter, Esc, q, or {} to return to Entropy ---",
+                toggle_keys.replace(" / ", ", ")
+            )?;
+        }
         out.flush()
     })();
 
@@ -3616,10 +3666,10 @@ fn enter_raw_scrollback_view<W: io::Write>(
                     let exit = matches!(
                         key.code,
                         KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q')
-                    ) || matches!(
-                        match_alt_shortcut_with(key, macos_opt_chars),
-                        Some(AltShortcut::RawScrollback)
-                    ) || (key.modifiers.contains(KeyModifiers::CONTROL)
+                    ) || state
+                        .keymap
+                        .is_bound(key, "open_raw_scrollback", macos_opt_chars)
+                        || (key.modifiers.contains(KeyModifiers::CONTROL)
                         && key.code == KeyCode::Char('c'));
                     if exit {
                         break;
@@ -3930,6 +3980,7 @@ pub(crate) fn spawn_model_refresh(state: &mut AppState, tx: &mpsc::UnboundedSend
 /// foreground thread and any idle, connected parked background threads (in deterministic
 /// `open_thread_order` order).
 pub(crate) fn flush_queued_work(state: &mut AppState, tx: &mpsc::UnboundedSender<TuiEvent>) {
+    input::spawn_commit_split_verification(state, tx);
     // 1. Active foreground thread.
     if !state.busy
         && !state.connection.connecting
@@ -4146,6 +4197,14 @@ fn submit_background_user_message(
     queued: QueuedPrompt,
     tx: &mpsc::UnboundedSender<TuiEvent>,
 ) -> bool {
+    if let Some(notice) = state.budget_block_notice() {
+        if let Some(bg) = state.background_threads.get_mut(chat_id) {
+            crate::state::restore_queued_prompt_to_bg_draft(bg, queued);
+            bg.push_notice(notice, true);
+            bg.unread = true;
+        }
+        return false;
+    }
     let (stopped, steer_rx, follow_up_rx) =
         match state.sessions.begin_turn(chat_id, &state.project_id) {
             Ok(chans) => chans,
@@ -4224,6 +4283,20 @@ pub(crate) fn submit_user_message(
             "An operation is already running on this chat — press Esc to cancel or wait a moment.",
             false,
         );
+        return;
+    }
+
+    if let Some(notice) = state.budget_block_notice() {
+        // Never drop the blocked prompt: a queued/send-now message may arrive while the user is
+        // already typing the next draft, so prepend it like a cancelled queued prompt.
+        // (Images already moved into `pending_images` and stay there.)
+        if !text.is_empty() {
+            state.restore_queued_prompt_to_composer(crate::state::QueuedPrompt {
+                text: text.clone(),
+                images: Vec::new(),
+            });
+        }
+        state.push_notice(notice, true);
         return;
     }
 
@@ -4309,6 +4382,10 @@ pub(crate) fn submit_user_message(
 }
 
 pub(crate) fn resume_interrupted_turn(state: &mut AppState, tx: &mpsc::UnboundedSender<TuiEvent>) {
+    if let Some(notice) = state.budget_block_notice() {
+        state.push_notice(notice, true);
+        return;
+    }
     if state.connection.missing_required_key() {
         let env_hint = state
             .connection
@@ -4361,6 +4438,10 @@ fn launch_turn_task(
     save_before_run: bool,
 ) -> bool {
     if let Some(ext_spec) = state.connection.external_harness.as_deref().cloned() {
+        let ext_spec = crate::harness::spec_with_compaction_threshold(
+            ext_spec,
+            crate::harness::harness_compaction_threshold(&state.config, &state.connection),
+        );
         return launch_external_harness_turn_task(
             state,
             ext_spec,
@@ -4398,6 +4479,7 @@ fn launch_turn_task(
         minimal_context: state.minimal_context,
         toolset: Some(state.effective_toolset()),
         chat_id: Some(state.chat.id.clone()),
+        spend: Some(state.spend.clone()),
     };
     let mut cfg = match build_turn_config_with_host(
         &state.project_name,
@@ -4483,6 +4565,10 @@ fn launch_background_turn_task(
     };
 
     if let Some(ext_spec) = bg_conn.external_harness.as_deref().cloned() {
+        let ext_spec = crate::harness::spec_with_compaction_threshold(
+            ext_spec,
+            crate::harness::harness_compaction_threshold(&state.config, &bg_conn),
+        );
         let turn_id = state.next_unique_turn_id();
         if let Some(bg) = state.background_threads.get_mut(chat_id) {
             bg.active_turn_id = turn_id;
@@ -4534,6 +4620,7 @@ fn launch_background_turn_task(
             checkpoint,
             tx.clone(),
             save_before_run,
+            state.spend.clone(),
         );
         return true;
     }
@@ -4567,6 +4654,7 @@ fn launch_background_turn_task(
         minimal_context: bg_minimal_context,
         toolset: Some(bg_toolset),
         chat_id: Some(chat_id.to_string()),
+        spend: Some(state.spend.clone()),
     };
     let mut cfg = match build_turn_config_with_host(
         &state.project_name,
@@ -4845,6 +4933,7 @@ fn launch_external_harness_turn_task(
         checkpoint,
         tx.clone(),
         save_before_run,
+        state.spend.clone(),
     );
     true
 }
@@ -4874,6 +4963,7 @@ fn spawn_external_harness_turn_task(
     checkpoint: Arc<CheckpointRecorder>,
     tx: mpsc::UnboundedSender<TuiEvent>,
     save_before_run: bool,
+    spend: Arc<entropy::SpendTracker>,
 ) {
     let chat_id = chat_clone.id.clone();
     tokio::spawn(async move {
@@ -4940,10 +5030,17 @@ fn spawn_external_harness_turn_task(
             .await;
         }
 
-        let sink: Arc<dyn EventSink> = Arc::new(
-            TuiEventSink::new(tx.clone(), turn_id, workspace_root.clone())
-                .with_path_rules(path_rules),
-        );
+        let budget_model = model
+            .clone()
+            .unwrap_or_else(|| ext_spec.command.clone());
+        let sink: Arc<dyn EventSink> = Arc::new(BudgetRecordingSink {
+            inner: Arc::new(
+                TuiEventSink::new(tx.clone(), turn_id, workspace_root.clone())
+                    .with_path_rules(path_rules),
+            ),
+            spend,
+            model: budget_model,
+        });
         let req = crate::harness::ExternalTurnRequest {
             spec: ext_spec,
             provider_id,
@@ -4983,6 +5080,39 @@ fn spawn_external_harness_turn_task(
             chat: Some(Box::new(chat_clone)),
         });
     });
+}
+
+/// Records external CLI harness turn costs (reported via `HarnessEvent::Metrics`) against the
+/// shared session spending tracker and surfaces newly crossed `[budget]` thresholds as notices.
+pub(crate) struct BudgetRecordingSink {
+    pub inner: Arc<dyn EventSink>,
+    pub spend: Arc<entropy::SpendTracker>,
+    pub model: String,
+}
+
+impl EventSink for BudgetRecordingSink {
+    fn emit(&self, event: entropy::HarnessEvent) {
+        let notices = match &event {
+            entropy::HarnessEvent::Metrics { chat, metrics } => {
+                self.spend.record_usd(&self.model, false, metrics.estimated_cost_usd);
+                Some((chat.clone(), self.spend.take_notices()))
+            }
+            _ => None,
+        };
+        self.inner.emit(event);
+        if let Some((chat, notices)) = notices {
+            for text in notices {
+                self.inner.emit(entropy::HarnessEvent::Notice {
+                    chat: chat.clone(),
+                    text,
+                });
+            }
+        }
+    }
+
+    fn wants_deltas(&self) -> bool {
+        self.inner.wants_deltas()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -519,6 +519,8 @@ pub struct TranscriptPrefixKey {
     pub notices_count: usize,
     pub busy: bool,
     pub empty_welcome: bool,
+    /// Whether tool runs are collapsed into grouped activity rows.
+    pub grouped: bool,
 }
 
 /// One segment stored in the cached finalized prefix of `TranscriptCache`.
@@ -532,6 +534,11 @@ pub enum PrefixSegment {
     /// Clickable collapsed-turn summary banner for a folded multi-step turn.
     FoldBanner {
         turn_idx: usize,
+        lines: Vec<Line<'static>>,
+    },
+    /// Clickable grouped tool-activity row for the group starting at `group_start`.
+    ActivityBanner {
+        group_start: usize,
         lines: Vec<Line<'static>>,
     },
     /// Static owned lines (leading spacer, context-cleared divider, etc.).
@@ -599,6 +606,12 @@ pub struct TranscriptCache {
     /// transcripts stay fresh across busy/clear/compaction transitions without rescanning every 80ms.
     pub foldable_spans_key: Option<(usize, bool, Option<usize>, Option<usize>)>,
     pub foldable_spans: Vec<(usize, usize, usize, usize)>,
+    /// Incrementally maintained grouped tool-activity runs (only synced while grouping is active).
+    pub activity: super::activity::ActivityIndex,
+    /// `(group_start, group_end)` of a trailing activity group committed to the finalized prefix
+    /// while it still touched the end of `messages`; if that group later grows the prefix is
+    /// rebuilt so its summary row never goes stale.
+    pub prefix_activity_guard: Option<(usize, usize)>,
 }
 
 impl TranscriptCache {
@@ -610,6 +623,7 @@ impl TranscriptCache {
         self.prefix_msg_end = 0;
         self.prefix_notice_cursor = 0;
         self.prefix_user_lines.clear();
+        self.prefix_activity_guard = None;
         self.prefix_gen = self.prefix_gen.wrapping_add(1);
     }
 
@@ -637,6 +651,7 @@ impl TranscriptCache {
         self.search.clear();
         self.foldable_spans_key = None;
         self.foldable_spans.clear();
+        self.activity.clear();
     }
 
     /// Stores a finalized message's rendered lines and updates line-count/memory accounting.
@@ -760,6 +775,7 @@ impl TranscriptCache {
         self.search.clear();
         self.foldable_spans_key = None;
         self.foldable_spans.clear();
+        self.activity.clear();
     }
 
     /// Incrementally indexes newly appended chat messages (or resets if messages shrank).

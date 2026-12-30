@@ -9,8 +9,8 @@ use tokio::sync::mpsc;
 
 use crate::connect::ConnectionSpec;
 use crate::state::{
-    AgentDetailView, AppState, CommandAction, CommandDetailView, Overlay, TuiEvent,
-    filtered_models, filtered_providers,
+    AgentDetailView, AppState, CommandAction, CommandDetailView, Overlay, PaletteEntry,
+    PaletteTarget, TuiEvent, filtered_models, filtered_providers,
 };
 use crate::{spawn_git_probe, spawn_model_refresh};
 
@@ -173,6 +173,22 @@ pub(super) fn handle_overlay_key(
             Overlay::HistorySearch { query, selected } if !query.is_empty() => {
                 query.clear();
                 *selected = 0;
+                state.overlay = Some(overlay);
+                return LoopEffect::None;
+            }
+            Overlay::Palette(palette) if !palette.filter.is_empty() => {
+                palette.filter.clear();
+                palette.selected = 0;
+                state.overlay = Some(overlay);
+                return LoopEffect::None;
+            }
+            Overlay::Settings(st) if st.input.is_some() || !st.filter.is_empty() => {
+                if st.input.is_some() {
+                    st.input = None;
+                } else {
+                    st.filter.clear();
+                    st.selected = 0;
+                }
                 state.overlay = Some(overlay);
                 return LoopEffect::None;
             }
@@ -1741,10 +1757,12 @@ pub(super) fn handle_overlay_key(
             }
         }
         Overlay::Commands { selected, detail } => {
-            // `Ctrl+B` or `F6` cleanly toggles the Commands overlay closed.
-            if (is_ctrl_shortcut(key.modifiers) && key.code == KeyCode::Char('b'))
-                || key.code == KeyCode::F(6)
-            {
+            // The `open_commands_view` binding (`Ctrl+B` / `F6`) cleanly toggles the overlay closed.
+            if state.keymap.is_bound(
+                key,
+                "open_commands_view",
+                state.config.macos_option_shortcuts_enabled(),
+            ) {
                 return LoopEffect::None;
             }
             let items = state.command_summaries();
@@ -2511,6 +2529,11 @@ pub(super) fn handle_overlay_key(
                 _ => {}
             }
         }
+        Overlay::Settings(st) => {
+            if let Some(effect) = handle_settings_key(state, st, key) {
+                return effect;
+            }
+        }
         Overlay::Rewind { turns, selected } => {
             match key.code {
                 KeyCode::Up => {
@@ -2548,6 +2571,17 @@ pub(super) fn handle_overlay_key(
                     }
                     return LoopEffect::None;
                 }
+                KeyCode::Char('c') if no_ctrl_alt => {
+                    // "Summarize up to here": compact every turn before the selected one, keeping
+                    // it and later turns verbatim (no file changes).
+                    if let Some(turn) = turns.get(*selected).cloned()
+                        && let Some(action) =
+                            state.prepare_compact_before_turn(turn.message_index, None)
+                    {
+                        return dispatch_action(state, action, tx);
+                    }
+                    return LoopEffect::None;
+                }
                 KeyCode::Char('q') if no_ctrl_alt => {
                     return LoopEffect::None;
                 }
@@ -2560,10 +2594,12 @@ pub(super) fn handle_overlay_key(
             archived,
             confirm_action,
         } => {
-            // Pressing `Opt+T` / `Alt+T` again closes the Threads overview cleanly.
-            if match_alt_shortcut_with(key, state.config.macos_option_shortcuts_enabled())
-                == Some(AltShortcut::Threads)
-            {
+            // Pressing the `open_threads` binding (`Opt+T` / `Alt+T`) again closes the overview.
+            if state.keymap.is_bound(
+                key,
+                "open_threads",
+                state.config.macos_option_shortcuts_enabled(),
+            ) {
                 return LoopEffect::None;
             }
             if is_ctrl_shortcut(key.modifiers) {
@@ -3064,6 +3100,55 @@ pub(super) fn handle_overlay_key(
                 }
             }
         }
+        Overlay::Palette(palette) => {
+            let len = palette.filtered_indices().len();
+            let last = len.saturating_sub(1);
+            const PAGE: usize = 10;
+            palette.selected = palette.selected.min(last);
+            if is_ctrl_shortcut(key.modifiers) {
+                match key.code {
+                    KeyCode::Char('p') | KeyCode::Char('k') => {
+                        palette.selected = palette.selected.saturating_sub(1);
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('j') => {
+                        palette.selected = (palette.selected + 1).min(last);
+                    }
+                    KeyCode::Char('u') => {
+                        palette.filter.clear();
+                        palette.selected = 0;
+                    }
+                    KeyCode::Char('w') => {
+                        pop_filter_word(&mut palette.filter);
+                        palette.selected = 0;
+                    }
+                    _ => {}
+                }
+            } else {
+                match key.code {
+                    KeyCode::Up => palette.selected = palette.selected.saturating_sub(1),
+                    KeyCode::Down => palette.selected = (palette.selected + 1).min(last),
+                    KeyCode::PageUp => palette.selected = palette.selected.saturating_sub(PAGE),
+                    KeyCode::PageDown => palette.selected = (palette.selected + PAGE).min(last),
+                    KeyCode::Backspace => {
+                        pop_grapheme(&mut palette.filter);
+                        palette.selected = 0;
+                    }
+                    KeyCode::Enter => {
+                        let chosen = palette.selected_entry().cloned();
+                        state.overlay_scroll = 0;
+                        if let Some(entry) = chosen {
+                            return run_palette_entry(state, &entry, tx);
+                        }
+                        return LoopEffect::None;
+                    }
+                    KeyCode::Char(ch) if is_text_char_modifiers(key.modifiers) => {
+                        palette.filter.push(ch);
+                        palette.selected = 0;
+                    }
+                    _ => {}
+                }
+            }
+        }
         Overlay::HistorySearch { query, selected } => {
             let match_indices = state.cached_history_search_indices(query);
             let len = match_indices.len();
@@ -3115,12 +3200,16 @@ pub(super) fn handle_overlay_key(
             }
         }
         Overlay::Models { items, filter, selected, loading, error } => {
-            match match_alt_shortcut_with(key, state.config.macos_option_shortcuts_enabled()) {
-                Some(AltShortcut::Provider) => {
+            match state
+                .keymap
+                .lookup_modified(key, state.config.macos_option_shortcuts_enabled())
+                .map(|action| action.id)
+            {
+                Some("open_provider_picker") => {
                     state.open_providers_overlay();
                     return LoopEffect::None;
                 }
-                Some(AltShortcut::Model) => {
+                Some("open_model_picker") => {
                     state.overlay = None;
                     return LoopEffect::None;
                 }
@@ -3315,12 +3404,16 @@ pub(super) fn handle_overlay_key(
                     }
                 }
             } else {
-                match match_alt_shortcut_with(key, state.config.macos_option_shortcuts_enabled()) {
-                    Some(AltShortcut::Model) => {
+                match state
+                    .keymap
+                    .lookup_modified(key, state.config.macos_option_shortcuts_enabled())
+                    .map(|action| action.id)
+                {
+                    Some("open_model_picker") => {
                         let action = state.open_models_overlay();
                         return dispatch_action(state, action, tx);
                     }
-                    Some(AltShortcut::Provider) => {
+                    Some("open_provider_picker") => {
                         state.overlay = None;
                         return LoopEffect::None;
                     }
@@ -3875,9 +3968,10 @@ pub(super) fn handle_overlay_key(
             filter,
             selected,
         } => {
-            if matches!(
-                match_alt_shortcut_with(key, state.config.macos_option_shortcuts_enabled()),
-                Some(AltShortcut::CopyPicker)
+            if state.keymap.is_bound(
+                key,
+                "open_copy_picker",
+                state.config.macos_option_shortcuts_enabled(),
             ) {
                 state.screen_selection = None;
                 return LoopEffect::None;
@@ -3971,6 +4065,132 @@ pub(super) fn handle_overlay_key(
 
     state.overlay = Some(overlay);
     LoopEffect::None
+}
+
+/// Runs the chosen palette entry and records it as recently used.
+fn run_palette_entry(
+    state: &mut AppState,
+    entry: &PaletteEntry,
+    tx: &mpsc::UnboundedSender<TuiEvent>,
+) -> LoopEffect {
+    state.record_palette_use(&entry.key);
+    match &entry.target {
+        PaletteTarget::Action(id) => match super::named_actions::named_action(id) {
+            Some(action) => (action.handler)(state, tx),
+            None => LoopEffect::None,
+        },
+        PaletteTarget::Run(command) => {
+            let action = state.handle_slash_command(command);
+            dispatch_action(state, action, tx)
+        }
+        PaletteTarget::Insert(text) => {
+            state.insert_palette_command(text);
+            LoopEffect::None
+        }
+    }
+}
+
+/// Keys for the `/settings` overlay. Returns `Some(effect)` when the overlay should close (or
+/// hand off to another overlay) instead of being restored.
+fn handle_settings_key(
+    state: &mut AppState,
+    st: &mut crate::state::SettingsOverlayState,
+    key: KeyEvent,
+) -> Option<LoopEffect> {
+    let ctrl = is_ctrl_shortcut(key.modifiers);
+    if let Some(input) = st.input.as_mut() {
+        if ctrl {
+            match key.code {
+                KeyCode::Char('u') => {
+                    input.buffer.clear();
+                    input.error = None;
+                }
+                KeyCode::Char('w') => {
+                    pop_filter_word(&mut input.buffer);
+                    input.error = None;
+                }
+                _ => {}
+            }
+        } else {
+            match key.code {
+                KeyCode::Enter => state.submit_setting_input(st),
+                KeyCode::Backspace => {
+                    pop_grapheme(&mut input.buffer);
+                    input.error = None;
+                }
+                KeyCode::Char(ch) if is_text_char_modifiers(key.modifiers) => {
+                    input.buffer.push(ch);
+                    input.error = None;
+                }
+                _ => {}
+            }
+        }
+        return None;
+    }
+    let selected_kind = st.selected_setting().map(|i| entropy::SETTINGS[i].kind);
+    let is_int = matches!(selected_kind, Some(entropy::SettingKind::Int { .. }));
+    if ctrl {
+        match key.code {
+            KeyCode::Char('e') => return Some(LoopEffect::EditConfig),
+            KeyCode::Char('d') => state.reset_selected_setting(st),
+            KeyCode::Char('p') => st.move_selection(-1),
+            KeyCode::Char('n') => st.move_selection(1),
+            KeyCode::Char('u') => {
+                st.filter.clear();
+                st.selected = 0;
+            }
+            KeyCode::Char('w') => {
+                pop_filter_word(&mut st.filter);
+                st.selected = 0;
+            }
+            _ => {}
+        }
+        return None;
+    }
+    match key.code {
+        KeyCode::Up => st.move_selection(-1),
+        KeyCode::Down => st.move_selection(1),
+        KeyCode::PageUp => st.move_selection(-10),
+        KeyCode::PageDown => st.move_selection(10),
+        KeyCode::Home => st.selected = 0,
+        KeyCode::End => st.move_selection(isize::MAX / 2),
+        KeyCode::Left if !is_int => state.cycle_selected_setting(st, false),
+        KeyCode::Right if !is_int => state.cycle_selected_setting(st, true),
+        KeyCode::Enter => {
+            let key_name = st.selected_setting().map(|i| entropy::SETTINGS[i].key);
+            match selected_kind {
+                Some(_) if key_name == Some("theme") => {
+                    state.open_themes_overlay();
+                    return Some(LoopEffect::None);
+                }
+                Some(entropy::SettingKind::Int { .. } | entropy::SettingKind::Text { .. }) => {
+                    AppState::begin_setting_input(st);
+                }
+                Some(_) => state.cycle_selected_setting(st, true),
+                None => {}
+            }
+        }
+        // Space edits only with an empty search; otherwise it is part of a multi-word query
+        // (`web search`) and must never silently change (and save) the highlighted setting.
+        KeyCode::Char(' ') if st.filter.is_empty() => state.cycle_selected_setting(st, true),
+        KeyCode::Char(' ') => {
+            if !st.filter.ends_with(' ') {
+                st.filter.push(' ');
+            }
+            st.selected = 0;
+        }
+        KeyCode::Delete => state.reset_selected_setting(st),
+        KeyCode::Backspace => {
+            pop_grapheme(&mut st.filter);
+            st.selected = 0;
+        }
+        KeyCode::Char(ch) if is_text_char_modifiers(key.modifiers) => {
+            st.filter.push(ch);
+            st.selected = 0;
+        }
+        _ => {}
+    }
+    None
 }
 
 /// Routes bracketed-paste text into filterable/searchable overlays instead of silently dropping it.
@@ -4076,9 +4296,24 @@ pub(crate) fn handle_overlay_paste(
             }
         }
         Overlay::ThemeEditor(editor) => editor.handle_paste(&single),
+        Overlay::Settings(st) => {
+            if let Some(input) = st.input.as_mut() {
+                input.buffer.push_str(&single);
+                input.error = None;
+            } else {
+                st.filter.push_str(&single);
+                st.selected = 0;
+            }
+            true
+        }
         Overlay::HistorySearch { query, selected } => {
             query.push_str(&single);
             *selected = 0;
+            true
+        }
+        Overlay::Palette(palette) => {
+            palette.filter.push_str(&single);
+            palette.selected = 0;
             true
         }
         _ => false,

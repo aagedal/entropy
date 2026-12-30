@@ -17,6 +17,7 @@ pub mod agents;
 pub mod approval;
 pub mod attachments;
 pub mod automations;
+pub mod budget;
 pub mod chat;
 pub mod checkpoint;
 pub mod config;
@@ -49,6 +50,7 @@ pub mod tools;
 pub mod update;
 pub mod usage_stats;
 pub mod wire;
+pub mod workflows;
 
 pub use agents::{
     AgentScope, CustomAgent, build_custom_agent_request, default_global_agent_dirs,
@@ -65,6 +67,7 @@ pub use attachments::{
     build_tool_message, build_user_message, encode_tool_image_result, maybe_resize_image_bytes,
 };
 pub use automations::{AutomationConfig, CronSchedule, ScheduleSpec};
+pub use budget::{BudgetLevel, SpendSnapshot, SpendTracker};
 pub use chat::{
     Chat, ChatSearchHit, ChatStore, ChatSummary, Compaction, DanglingToolCall, ExportFormat,
     ExternalSessionMeta, ReconcileReport, SubagentMeta, TaskItem, TaskStatus, format_task_list,
@@ -75,17 +78,23 @@ pub use checkpoint::{
     diff_git_trees, diff_turn_at, diff_turn_at_in, restore_git_tree_snapshot,
 };
 pub use config::{
-    CompactionConfig, CustomModelPricing, CustomToolConfig, DEFAULT_MAX_CONVERSATION_WIDTH,
-    EntropyConfig, LoadedConfig, McpOAuthConfig,
+    BudgetConfig, CompactionConfig, CustomLongContextPricing, CustomModelPricing, CustomToolConfig, DEFAULT_MAX_CONVERSATION_WIDTH,
+    EntropyConfig, KeybindingSpec, LoadedConfig, McpOAuthConfig,
     ApprovalsReviewer, ClassifierConfig, McpServerConfig, ModesConfig, OracleConfig,
     ProfileConfig, ProjectConfigSplit,
-    ResolvedEndpointConfig, SubagentConfig, TrustedWorkspaceEntry, WORKSPACE_GENERAL_TRUST_DIGEST,
+    ResolvedEndpointConfig, SubagentConfig, TerminalConfig, TerminalNotifications,
+    TrustedWorkspaceEntry, WORKSPACE_GENERAL_TRUST_DIGEST,
     WebSearchConfig, WebSearchProviderKind, WorkspaceTrustStatus, WorkspaceTrustStore,
     config_sha256_hex, format_headers_spec, parse_header_entry, parse_headers_spec,
     validate_profile_name,
 };
+pub use config::settings::{
+    ConfigTable, ResolvedSetting, SETTINGS, SettingApply, SettingDescriptor, SettingKind,
+    SettingLayers, SettingSource, SettingValue, filter_settings, find_setting, read_config_table,
+    resolve_setting, write_user_setting,
+};
 pub use context::{
-    ANTHROPIC_1M_SOFT_COMPACT_TOKENS, COMPACT_TARGET_FRACTION, CompactionPlan, ContextBudget,
+    ANTHROPIC_1M_SOFT_COMPACT_TOKENS, price_tier_compaction_cap, COMPACT_TARGET_FRACTION, CompactionPlan, ContextBudget,
     PruneReport, PruneState, TokenCalibrator, parse_compaction_buffer, plan_compaction_for_budget,
 };
 pub use doctor::{AuditFinding, AuditSeverity, AuditSourceSummary, DoctorReport, audit_workspace};
@@ -99,8 +108,9 @@ pub use engine::{
     ApprovalPolicy, DoomLoopGuard, EventSink, GOAL_MAX_STEPS, HandoffResult, HarnessEvent,
     MAX_STEPS, ModelEndpoint, PendingUserQuestion, SessionManager, StopReason, StreamReply,
     SubagentHandler, TokenUsage, ToolCall, TurnConfig, TurnMetrics, UserQuestionAnswer,
-    UserQuestionItem, ask_user_tool_definition, compact_chat, compact_chat_with_config,
-    compact_chat_with_focus, contains_unparsed_tool_call, handoff_chat,
+    UserQuestionItem, ask_user_tool_definition, compact_chat, compact_chat_before,
+    compact_chat_with_config, compact_chat_with_focus, contains_unparsed_tool_call,
+    estimate_compaction_usage, handoff_chat,
     is_short_intent_without_action, normalize_inline_thinking, normalize_side_chat_history,
     run_turn, side_chat_reply, side_chat_reply_with_masker,
 };
@@ -113,9 +123,9 @@ pub use git::{
     list_git_worktrees, parse_git_worktree_porcelain, run_worktree_setup_command,
 };
 pub use hooks::{
-    HookConfig, HookEvent, HookRunner, PreToolHookOutcome, StopHookOutcome, UserPromptHookOutcome,
-    detect_post_edit_check, is_lsp_post_edit_mode, resolve_post_edit_check,
-    resolve_post_edit_check_with_trust,
+    HookConfig, HookEvent, HookFailurePolicy, HookRunner, PostToolHookResult, PreToolHookOutcome,
+    StopHookOutcome, UserPromptHookOutcome, detect_post_edit_check, is_lsp_post_edit_mode,
+    resolve_post_edit_check, resolve_post_edit_check_with_trust,
 };
 pub use import::{
     ImportApplyResult, ImportReport, ImportSource, ImportedMcpServer, ImportedSkill,
@@ -147,12 +157,14 @@ pub use mentions::{
 };
 pub use models::{
     BUILTIN_HARNESS_PRESETS, BUILTIN_PROVIDERS, CacheWarmingMode, ExternalHarnessKind,
-    ExternalHarnessPreset, ExternalHarnessSpec, ModelInfo, ModelLoadStatus, ModelPricing,
-    ProviderPreset, ReasoningEffort, ReasoningSummary, RequestOverrides, TextVerbosity,
+    ExternalHarnessPreset, ExternalHarnessSpec, ModelInfo, ModelLoadStatus, LongContextPricing, ModelPricing, UsageTokens,
+    ProviderPreset, ReasoningEffort, ReasoningSummary, RequestOverrides, SamplingOverrides,
+    TextVerbosity,
     WireProtocol, completions_url, default_stream_idle_timeout, endpoint_url, estimate_cost_usd,
     estimate_model_pricing, fetch_models, find_binary_on_path, find_harness_preset,
     find_provider_by_url, find_provider_preset, format_usd, infer_context_window, is_local_url,
-    normalize_base_url, suggest_profile_name_from_url, validate_and_normalize_endpoint_url,
+    normalize_base_url, request_router_model_load, router_load_url, suggest_profile_name_from_url,
+    validate_and_normalize_endpoint_url,
 };
 pub use path_rules::{
     PathBoundaryRules, SUGGESTED_HIDDEN_PATHS, SUGGESTED_WRITE_PROTECTED_PATHS, glob_match_ci,

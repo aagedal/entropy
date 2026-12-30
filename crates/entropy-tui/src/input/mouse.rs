@@ -287,6 +287,9 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
                 *selected = (*selected + 1).min(len - 1);
             }
         }
+        Overlay::Settings(st) => {
+            st.move_selection(if up { -1 } else { 1 });
+        }
         Overlay::Models { items, filter, selected, .. } => {
             let len = filtered_models(items, filter).len();
             if up {
@@ -312,6 +315,14 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
                 } else if len > 0 {
                     *selected = (*selected + 1).min(len - 1);
                 }
+            }
+        }
+        Overlay::Palette(palette) => {
+            let len = palette.filtered_indices().len();
+            if up {
+                palette.selected = palette.selected.min(len.saturating_sub(1)).saturating_sub(1);
+            } else if len > 0 {
+                palette.selected = (palette.selected + 1).min(len - 1);
             }
         }
         Overlay::Search { hits, selected, .. } => {
@@ -716,6 +727,9 @@ pub(crate) fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent) -> Mou
                             }
                             crate::state::TranscriptRowAction::ToggleToolExpand(call_id) => {
                                 state.toggle_tool_call_expanded(&call_id);
+                            }
+                            crate::state::TranscriptRowAction::ToggleActivityGroup(start) => {
+                                state.toggle_activity_group(start);
                             }
                         }
                     }

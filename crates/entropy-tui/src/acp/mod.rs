@@ -57,8 +57,8 @@ use crate::stdio_writer::{
 };
 
 use commands::{
-    emit_available_commands, expand_acp_skill_prompt, parse_acp_prompt_blocks_with_max_dim,
-    try_handle_acp_slash_command,
+    emit_available_commands, expand_acp_init_prompt, expand_acp_skill_prompt,
+    parse_acp_prompt_blocks_with_max_dim, try_handle_acp_slash_command,
 };
 #[cfg(test)]
 use commands::parse_acp_prompt_blocks;
@@ -145,6 +145,8 @@ pub(super) struct AcpSession {
     pub(super) active_prompt: Option<ActivePrompt>,
     pub(super) workspace_trusted: bool,
     pub(super) last_used: std::time::Instant,
+    /// Per-ACP-session spending tracker (`[budget]` / `--max-cost`) shared with its sub-agents.
+    pub(super) spend: Arc<entropy::SpendTracker>,
 }
 
 /// Cap on concurrently cached idle ACP sessions to bound LSP/MCP/shell child processes and RAM
@@ -1306,8 +1308,12 @@ async fn handle_client_message(
             // titles reflect what the user asked rather than `<skill name=...>`.
             let raw_prompt_for_title = prompt_text.clone();
 
-            // Expand `/skill_name [args]` if matching a discovered SKILL.md.
-            if let Some(expanded) = expand_acp_skill_prompt(prompt_text.trim(), &sess.skills) {
+            // Expand built-in `/init [focus]` into its AGENTS.md generation prompt (takes precedence
+            // over a same-named skill, matching the TUI), else `/skill_name [args]` from SKILL.md.
+            if let Some(expanded) = expand_acp_init_prompt(prompt_text.trim(), &sess.cwd) {
+                prompt_text = expanded;
+            } else if let Some(expanded) = expand_acp_skill_prompt(prompt_text.trim(), &sess.skills)
+            {
                 prompt_text = expanded;
             }
 
@@ -1529,6 +1535,7 @@ pub(super) async fn spawn_acp_turn(
             sess.mode == "plan",
         )),
         chat_id: Some(sess.chat.id.clone()),
+        spend: Some(sess.spend.clone()),
     };
     let mut turn_cfg = match crate::build_turn_config_with_host(
         &sess.project_name,
@@ -1594,6 +1601,9 @@ pub(super) async fn spawn_acp_turn(
     let project_id = sess.project_id.clone();
     let sessions_for_task = sessions_mgr.clone();
     let internal_tx = internal_tx.clone();
+    let spend_for_task = sess.spend.clone();
+    let halts_before = spend_for_task.halts();
+    let budget_writer = writer.clone();
 
     tokio::spawn(async move {
         struct PanicCleanupGuard {
@@ -1640,6 +1650,11 @@ pub(super) async fn spawn_acp_turn(
         // updates (`tool_call_update`, trailing chunks, `plan`) to flush in FIFO order before
         // returning `session/prompt`.
         let _ = sink_flusher.await;
+        if spend_for_task.halts() > halts_before {
+            // ACP hosts do not render engine notices; surface the spending-cap stop as text.
+            let text = format!("\n\n{}", spend_for_task.halt_message());
+            emit_text_chunk(&budget_writer, &sid, "agent_message_chunk", &text).await;
+        }
         sessions_for_task.end_turn(&sid);
         let finished_ckpt = tokio::task::spawn_blocking(move || checkpoint.take_finish())
             .await
@@ -2006,7 +2021,9 @@ fn build_acp_session(
         )
     };
 
+    let spend = Arc::new(entropy::SpendTracker::from_config(&session_config));
     AcpSession {
+        spend,
         chat,
         cwd,
         project_id,

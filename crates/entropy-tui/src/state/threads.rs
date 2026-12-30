@@ -18,8 +18,8 @@ use super::events::{
 use super::{
     ActiveSubagent, AppState, BashCommandStatus, MAX_NOTICES, MAX_PERSISTED_CHECKPOINTS,
     MAX_SUBAGENT_STEP_OUTPUT_BYTES, NoticeEntry, Overlay, PendingApproval, PendingQuestionState,
-    QueuedPrompt, SubagentStep, TrackedBashCommand, compute_approval_diff_preview_with_rules,
-    truncate_inline,
+    QueuedPrompt, QueuedTurnItem, SubagentStep, TrackedBashCommand,
+    compute_approval_diff_preview_with_rules, truncate_inline,
 };
 
 /// Live execution status of an open thread.
@@ -79,7 +79,8 @@ pub struct BackgroundThread {
     pub pending_question: Option<PendingQuestionState>,
     pub queued_prompt: Option<QueuedPrompt>,
     pub queued_compact: Option<Option<String>>,
-    pub queued_turn_items: Vec<(bool, String)>,
+    pub send_now_armed: bool,
+    pub queued_turn_items: Vec<QueuedTurnItem>,
     pub notices: Vec<NoticeEntry>,
     pub active_subagents: HashMap<String, ActiveSubagent>,
     pub subagent_order: Vec<String>,
@@ -101,6 +102,7 @@ pub struct BackgroundThread {
     pub persistent_mode: bool,
     pub folded_turns: HashSet<usize>,
     pub expanded_tool_calls: HashSet<String>,
+    pub expanded_activity_groups: HashSet<usize>,
     pub pending_images: Vec<ImageAttachment>,
     pub composer_draft: String,
     pub last_error: Option<String>,
@@ -486,6 +488,7 @@ impl AppState {
             pending_question: self.pending_question.take(),
             queued_prompt: self.queued_prompt.take(),
             queued_compact: self.queued_compact.take(),
+            send_now_armed: std::mem::take(&mut self.send_now_armed),
             queued_turn_items: std::mem::take(&mut self.queued_turn_items),
             notices: std::mem::take(&mut self.notices),
             active_subagents: std::mem::take(&mut self.active_subagents),
@@ -508,6 +511,7 @@ impl AppState {
             persistent_mode: std::mem::replace(&mut self.persistent_mode, self.cli_overrides.persistent),
             folded_turns: std::mem::take(&mut self.folded_turns),
             expanded_tool_calls: std::mem::take(&mut self.expanded_tool_calls),
+            expanded_activity_groups: std::mem::take(&mut self.expanded_activity_groups),
             pending_images: std::mem::take(&mut self.pending_images),
             composer_draft,
             last_error: None,
@@ -548,6 +552,7 @@ impl AppState {
         self.pending_question = bg.pending_question;
         self.queued_prompt = bg.queued_prompt;
         self.queued_compact = bg.queued_compact;
+        self.send_now_armed = bg.send_now_armed;
         self.queued_turn_items = bg.queued_turn_items;
         self.notices = bg.notices;
         self.notices_gen = self.notices_gen.wrapping_add(1);
@@ -571,6 +576,7 @@ impl AppState {
         self.persistent_mode = bg.persistent_mode;
         self.folded_turns = bg.folded_turns;
         self.expanded_tool_calls = bg.expanded_tool_calls;
+        self.expanded_activity_groups = bg.expanded_activity_groups;
         self.fold_state_gen = self.fold_state_gen.wrapping_add(1);
         self.pending_images = bg.pending_images;
         self.composer.reset_for_context_switch(&bg.composer_draft);
@@ -1080,7 +1086,7 @@ impl AppState {
                         }
                     }
                 } else if role == "user" && !bg.queued_turn_items.is_empty() {
-                    bg.queued_turn_items.remove(0);
+                    super::pop_consumed_queued_item(&mut bg.queued_turn_items, &message);
                 }
                 bg.chat.messages.push(message);
             }
@@ -1285,6 +1291,12 @@ impl AppState {
                 if cmd.exit_summary.is_none() {
                     cmd.exit_summary = Some("stopped".into());
                 }
+            }
+        }
+        if std::mem::take(&mut bg.send_now_armed) {
+            let items = std::mem::take(&mut bg.queued_turn_items);
+            if let Some(restored) = absorb_withdrawn_follow_ups(&mut bg.queued_prompt, items) {
+                restore_queued_prompt_to_bg_draft(bg, restored);
             }
         }
         bg.queued_turn_items.clear();
@@ -1525,6 +1537,7 @@ impl AppState {
                 bg.subagent_cost_usd = None;
                 bg.folded_turns.clear();
                 bg.expanded_tool_calls.clear();
+                bg.expanded_activity_groups.clear();
                 bg.last_error = None;
                 if !handoff.next_goal.is_empty() && bg.composer_draft.trim().is_empty() {
                     bg.composer_draft = handoff.next_goal;
@@ -1815,6 +1828,55 @@ impl AppState {
     pub fn ensure_chat_title_from_prompt(&mut self, prompt: &str) {
         ensure_title_from_prompt(&mut self.chat, prompt);
     }
+
+    /// Drafts an AI-suggested `/rename <title>` into the target thread's composer (or reports it
+    /// in a notice when the composer already holds a draft) so the user confirms before renaming.
+    pub fn apply_chat_title_suggestion(&mut self, chat_id: &str, result: Result<String, String>) {
+        let title = match result {
+            Ok(t) => t,
+            Err(e) => {
+                let msg = format!("Couldn't suggest a title: {e}. Use `/rename <title>` instead.");
+                if chat_id == self.chat.id {
+                    self.push_notice(msg, true);
+                } else if let Some(bg) = self.background_threads.get_mut(chat_id) {
+                    bg.push_notice(msg, true);
+                }
+                return;
+            }
+        };
+        let draft = format!("/rename {title}");
+        if chat_id == self.chat.id {
+            if self.composer.text.trim().is_empty() {
+                self.composer.clear();
+                self.composer.insert_str(&draft);
+                self.on_composer_edited();
+                self.slash_dismissed = true;
+                self.push_notice(
+                    "Suggested a title — edit it in the composer if needed, then press Enter to rename.",
+                    false,
+                );
+            } else {
+                self.push_notice(
+                    format!("Suggested title (kept your composer draft): `{draft}`"),
+                    false,
+                );
+            }
+        } else if let Some(bg) = self.background_threads.get_mut(chat_id) {
+            if bg.composer_draft.trim().is_empty() {
+                bg.composer_draft = draft;
+                bg.push_notice(
+                    "Suggested a title — press Enter in the composer to rename.".into(),
+                    false,
+                );
+            } else {
+                bg.push_notice(
+                    format!("Suggested title (kept your composer draft): `{draft}`"),
+                    false,
+                );
+            }
+            bg.unread = true;
+        }
+    }
 }
 
 /// Derives a concise chat title from the first prompt when `chat` still has the default title.
@@ -1828,6 +1890,31 @@ pub(crate) fn ensure_title_from_prompt(chat: &mut Chat, prompt: &str) {
                 chat.title = derived;
             }
         }
+    }
+}
+
+/// Folds follow-ups that "send now" withdrew from the engine back into the pending send-now
+/// message (queued follow-ups first, in order). When that message was cancelled meanwhile,
+/// returns the withdrawn follow-ups so the caller can restore them to the composer instead.
+pub(crate) fn absorb_withdrawn_follow_ups(
+    queued_prompt: &mut Option<QueuedPrompt>,
+    items: Vec<QueuedTurnItem>,
+) -> Option<QueuedPrompt> {
+    let withdrawn: Vec<QueuedPrompt> = items
+        .into_iter()
+        .filter_map(|item| item.follow_up)
+        .collect();
+    if withdrawn.is_empty() {
+        return None;
+    }
+    match queued_prompt.take() {
+        Some(pending) => {
+            *queued_prompt = Some(super::merge_queued_prompts(
+                withdrawn.into_iter().chain(std::iter::once(pending)),
+            ));
+            None
+        }
+        None => Some(super::merge_queued_prompts(withdrawn)),
     }
 }
 

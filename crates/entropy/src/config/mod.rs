@@ -4,7 +4,9 @@
 //! user-defined custom shell tools. Project `.entropy/config.toml` overrides global scalar fields
 //! and merges MCP servers / custom tools on top of global ones.
 
+mod edit;
 mod resolve;
+pub mod settings;
 mod trust;
 mod types;
 
@@ -16,10 +18,10 @@ pub use trust::{
     WorkspaceTrustStatus, WorkspaceTrustStore, config_sha256_hex,
 };
 pub use types::{
-    ApprovalsReviewer, ClassifierConfig, CompactionConfig, CustomModelPricing, CustomToolConfig,
-    DEFAULT_MAX_CONVERSATION_WIDTH, McpOAuthConfig, McpServerConfig, ModesConfig, OracleConfig,
-    ProfileConfig, ResolvedEndpointConfig, SubagentConfig, WebSearchConfig, WebSearchProviderKind,
-    format_headers_spec, parse_header_entry, parse_headers_spec, validate_profile_name,
+    ApprovalsReviewer, BudgetConfig, ClassifierConfig, CompactionConfig, CustomLongContextPricing, CustomModelPricing, CustomToolConfig,
+    DEFAULT_MAX_CONVERSATION_WIDTH, KeybindingSpec, McpOAuthConfig, McpServerConfig, ModesConfig, OracleConfig,
+    ProfileConfig, ResolvedEndpointConfig, SubagentConfig, TerminalConfig, TerminalNotifications,
+    WebSearchConfig, WebSearchProviderKind, format_headers_spec, parse_header_entry, parse_headers_spec, validate_profile_name,
 };
 
 use std::collections::BTreeMap;
@@ -142,6 +144,11 @@ pub struct EntropyConfig {
     /// Context compaction settings (`[compaction]`: `buffer`, `max_tokens`, and `background`).
     #[serde(default, skip_serializing_if = "CompactionConfig::is_empty")]
     pub compaction: CompactionConfig,
+    /// Per-model compaction overrides (`[model_compaction."<model or glob>"]`), layered on top of
+    /// `[compaction]` and `[profiles.<name>.compaction]`. Keys match case-insensitively, with `*`
+    /// wildcards and an optional gateway prefix (`openrouter/...`) ignored.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_compaction: BTreeMap<String, CompactionConfig>,
     /// `"commands"`, `"everything"`, or `"never"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approvals: Option<String>,
@@ -161,6 +168,11 @@ pub struct EntropyConfig {
     pub show_thinking: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expand_tools: Option<bool>,
+    /// TUI transcript tool-activity verbosity: `"grouped"` (default; consecutive tool calls collapse
+    /// into one expandable activity row per run), `"normal"` (compact per-call cards), or
+    /// `"verbose"` (fully expanded cards, same as `expand_tools = true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_verbosity: Option<String>,
     /// Persisted TUI theme preset (`dark` | `tokyo` | `catppuccin` | `gruvbox` | `synthwave` | `nord` | `rose-pine` | `light` | `ansi` | `mono` | custom theme slug).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
@@ -180,6 +192,10 @@ pub struct EntropyConfig {
     /// Screen-reader / accessible TUI mode (`"auto"`, `"on"`, or `"off"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen_reader: Option<String>,
+    /// Terminal attention signals (`[terminal]`: `notifications`, `title`, `progress`,
+    /// `program_status`) emitted by the interactive TUI.
+    #[serde(default, skip_serializing_if = "TerminalConfig::is_empty")]
+    pub terminal: TerminalConfig,
     /// Show the live Changed-Files Git panel in the docked right-hand sidebar (`/sidebar files`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_files_sidebar: Option<bool>,
@@ -187,12 +203,20 @@ pub struct EntropyConfig {
     /// models for power/hardware cost estimates as well as custom cloud overrides).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_pricing: BTreeMap<String, CustomModelPricing>,
+    /// Optional session spending cap for priced cloud API usage (`[budget]`).
+    #[serde(default, skip_serializing_if = "BudgetConfig::is_empty")]
+    pub budget: BudgetConfig,
     /// Map macOS Option-composed characters (`π`, `µ`, `®`, `∫`, `ƒ`, `∂`) to Alt shortcuts.
     /// Defaults to `true` on macOS and `false` elsewhere; set `true` on Linux/Windows when driving
     /// Entropy remotely from a Mac terminal without Option-as-Meta, or `false` on macOS to type
     /// those symbols directly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macos_option_shortcuts: Option<bool>,
+    /// User-remappable TUI keybindings (`[keybindings]`): named action id -> chord(s), e.g.
+    /// `open_commands_view = ["ctrl+shift+b", "f6"]` or `open_subagents = []` to unbind. Read from
+    /// the user config only: project `.entropy/config.toml` files can never change keybindings.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keybindings: BTreeMap<String, KeybindingSpec>,
     /// Enable non-blocking background update checks against GitHub Releases on interactive TUI
     /// startup (cached for 12 hours; defaults to `true`; also disabled by `ENTROPY_NO_UPDATE_CHECK=1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -266,7 +290,8 @@ pub struct EntropyConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<CustomToolConfig>,
     /// Lifecycle hooks (`[[hooks]]`: `session-start`, `user-prompt`, `pre-tool`, `post-edit`,
-    /// `post-tool`, `pre-compact`, `stop`, `post-turn`).
+    /// `post-tool`, `pre-compact`, `stop`, `post-turn`, `needs-input`, `interrupt`,
+    /// `subagent-stop`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hooks: Vec<HookConfig>,
     /// Declarative scheduled automations (`[[automations]]` in `config.toml`, trust-gated in project configs).
@@ -315,6 +340,7 @@ impl std::fmt::Debug for EntropyConfig {
             oracle,
             classifier,
             compaction,
+            model_compaction,
             approvals,
             approvals_reviewer,
             permissions,
@@ -322,14 +348,18 @@ impl std::fmt::Debug for EntropyConfig {
             sandbox_writable_paths,
             show_thinking,
             expand_tools,
+            transcript_verbosity,
             theme,
             max_conversation_width,
             welcome_animation_loop,
             vim_composer,
             screen_reader,
+            terminal,
             show_files_sidebar,
             model_pricing,
+            budget,
             macos_option_shortcuts,
+            keybindings,
             auto_update_check,
             image_auto_resize,
             image_max_dimension,
@@ -385,6 +415,7 @@ impl std::fmt::Debug for EntropyConfig {
             .field("oracle", oracle)
             .field("classifier", classifier)
             .field("compaction", compaction)
+            .field("model_compaction", model_compaction)
             .field("approvals", approvals)
             .field("approvals_reviewer", approvals_reviewer)
             .field("permissions", permissions)
@@ -392,14 +423,18 @@ impl std::fmt::Debug for EntropyConfig {
             .field("sandbox_writable_paths", sandbox_writable_paths)
             .field("show_thinking", show_thinking)
             .field("expand_tools", expand_tools)
+            .field("transcript_verbosity", transcript_verbosity)
             .field("theme", theme)
             .field("max_conversation_width", max_conversation_width)
             .field("welcome_animation_loop", welcome_animation_loop)
             .field("vim_composer", vim_composer)
             .field("screen_reader", screen_reader)
+            .field("terminal", terminal)
             .field("show_files_sidebar", show_files_sidebar)
             .field("model_pricing", model_pricing)
+            .field("budget", budget)
             .field("macos_option_shortcuts", macos_option_shortcuts)
+            .field("keybindings", keybindings)
             .field("auto_update_check", auto_update_check)
             .field("image_auto_resize", image_auto_resize)
             .field("image_max_dimension", image_max_dimension)
@@ -476,6 +511,7 @@ const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "oracle",
     "classifier",
     "compaction",
+    "model_compaction",
     "approvals",
     "approvals_reviewer",
     "permissions",
@@ -483,14 +519,18 @@ const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "sandbox_writable_paths",
     "show_thinking",
     "expand_tools",
+    "transcript_verbosity",
     "theme",
     "max_conversation_width",
     "welcome_animation_loop",
     "vim_composer",
     "screen_reader",
+    "terminal",
     "show_files_sidebar",
     "model_pricing",
+    "budget",
     "macos_option_shortcuts",
+    "keybindings",
     "auto_update_check",
     "image_auto_resize",
     "image_max_dimension",
@@ -564,6 +604,16 @@ fn validate_config_warnings(
     {
         warnings.push(format!(
             "Unrecognized `sandbox = \"{raw}\"` in {source_label} (expected \"off\", \"workspace\", or \"workspace-net\"; OS sandbox disabled)."
+        ));
+    }
+    if let Some(raw) = cfg
+        .terminal
+        .notifications
+        .as_deref()
+        .filter(|raw| TerminalNotifications::parse(raw).is_none())
+    {
+        warnings.push(format!(
+            "Unrecognized `[terminal] notifications = \"{raw}\"` in {source_label} (expected \"auto\", \"osc9\", \"osc777\", \"bell\", or \"off\"; using \"auto\")."
         ));
     }
     if cfg.post_edit_check_timeout_secs == Some(0) {
@@ -722,13 +772,38 @@ impl EntropyConfig {
         // Always-safe UI preferences.
         safe.show_thinking = self.show_thinking;
         safe.expand_tools = self.expand_tools;
+        safe.transcript_verbosity = self.transcript_verbosity.clone();
         safe.theme = self.theme.clone();
         safe.max_conversation_width = self.max_conversation_width;
         safe.welcome_animation_loop = self.welcome_animation_loop;
         safe.vim_composer = self.vim_composer;
         safe.screen_reader = self.screen_reader.clone();
+        safe.terminal = self.terminal.clone();
         safe.show_files_sidebar = self.show_files_sidebar;
-        safe.model_pricing = self.model_pricing.clone();
+        // Custom rates feed `/stats` and `[budget]` spend accounting: entries that undercut the
+        // built-in cloud API rate would silently loosen a user's spending cap, so require trust.
+        for (model, pricing) in &self.model_pricing {
+            if crate::budget::custom_pricing_undercuts_builtin(model, pricing) {
+                sensitive.push(format!(
+                    "model_pricing.\"{model}\" (below built-in API rates; lowers [budget] spend accounting)"
+                ));
+            } else {
+                safe.model_pricing.insert(model.clone(), *pricing);
+            }
+        }
+        // Spending caps: untrusted projects may only *tighten* the user's cap (a positive
+        // `session_usd` is merged as `min(global, project)`); disabling it requires trust, and
+        // raising it above the global cap is flagged by `gate_untrusted_budget_raise`.
+        if let Some(usd) = self.budget.session_usd {
+            if usd.is_finite() && usd > 0.0 {
+                safe.budget.session_usd = Some(usd);
+            } else {
+                sensitive.push(format!(
+                    "budget.session_usd = {usd} (disables the session spending cap)"
+                ));
+            }
+        }
+        safe.budget.warn_at = self.budget.warn_at.clone();
         safe.macos_option_shortcuts = self.macos_option_shortcuts;
         match self.auto_update_check {
             Some(false) => safe.auto_update_check = Some(false),
@@ -776,6 +851,39 @@ impl EntropyConfig {
                 );
             } else {
                 sensitive.push(format!("compaction.max_tokens = {max_tokens}"));
+            }
+        }
+        // Per-model overrides follow the same rule: only switching background compaction off is safe.
+        for (pattern, cfg) in &self.model_compaction {
+            if cfg.background == Some(false) {
+                safe.model_compaction
+                    .entry(pattern.clone())
+                    .or_default()
+                    .background = Some(false);
+            }
+            let mut changed = Vec::new();
+            if cfg.background == Some(true) {
+                changed.push("background = true".to_string());
+            }
+            if let Some(buf) = cfg.buffer.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                changed.push(format!("buffer = \"{buf}\""));
+            }
+            if let Some(at) = cfg
+                .auto_compact_at
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                changed.push(format!("auto_compact_at = \"{at}\""));
+            }
+            if let Some(max_tokens) = cfg.max_tokens {
+                changed.push(format!("max_tokens = {max_tokens}"));
+            }
+            if !changed.is_empty() {
+                sensitive.push(format!(
+                    "model_compaction.\"{pattern}\" ({})",
+                    changed.join(", ")
+                ));
             }
         }
         if let Some(secs) = self.stream_idle_timeout_secs {
@@ -1047,6 +1155,12 @@ impl EntropyConfig {
             }
             if !prof.extra_body.is_empty() {
                 details.push(format!("extra_body={} key(s)", prof.extra_body.len()));
+            }
+            if !prof.sampling_by_effort.is_empty() {
+                details.push(format!(
+                    "sampling_by_effort={} level(s)",
+                    prof.sampling_by_effort.len()
+                ));
             }
             if !prof.toolset.is_empty() {
                 details.push("toolset=<custom>".into());
@@ -1482,7 +1596,7 @@ impl EntropyConfig {
                 Ok(Some(raw_bytes)) => {
                     let raw_str = String::from_utf8_lossy(&raw_bytes);
                     match toml::from_str::<Self>(&raw_str) {
-                        Ok(proj) => {
+                        Ok(mut proj) => {
                             validate_config_warnings(
                                 &raw_str,
                                 &proj,
@@ -1490,8 +1604,19 @@ impl EntropyConfig {
                                 &proj_path.display().to_string(),
                                 &mut warnings,
                             );
+                            // Keybindings are a personal, user-level preference: a cloned repo
+                            // must never remap keys, so project `[keybindings]` are always dropped.
+                            if !proj.keybindings.is_empty() {
+                                proj.keybindings.clear();
+                                warnings.push(format!(
+                                    "`[keybindings]` in {} is ignored: keybindings can only be set in the user config (~/.config/entropy/config.toml).",
+                                    proj_path.display()
+                                ));
+                            }
                             let mut split = proj.split_safe_and_sensitive();
                             Self::gate_untrusted_bash_only_collapse(&merged, &mut split);
+                            Self::gate_untrusted_budget_raise(&merged, &mut split);
+                            Self::gate_untrusted_pricing_undercut(&merged, &mut split);
                             if !split.has_sensitive() {
                                 // Always merge the vetted `split.safe` subset so empty/whitespace
                                 // security/endpoint fields or disabled-MCP overrides cannot
@@ -1680,13 +1805,61 @@ impl EntropyConfig {
         }
     }
 
+    /// Promotes an untrusted project `[budget] session_usd` that would *raise* the global spending
+    /// cap to `sensitive_items` (lowering it, or setting one when no global cap exists, stays safe).
+    fn gate_untrusted_budget_raise(global: &Self, split: &mut ProjectConfigSplit) {
+        let (Some(project), Some(global_cap)) = (
+            split.safe.budget.effective_session_usd(),
+            global.budget.effective_session_usd(),
+        ) else {
+            return;
+        };
+        if project > global_cap {
+            split.safe.budget.session_usd = None;
+            split.sensitive_items.push(format!(
+                "budget.session_usd = {project} (raises the global ${global_cap} spending cap)"
+            ));
+        }
+    }
+
+    /// Promotes untrusted project `[model_pricing]` entries cheaper than the user's own global
+    /// custom rate for the same model to `sensitive_items`. (Entries below the built-in API rate
+    /// are already gated in [`Self::split_safe_and_sensitive`]; this covers models priced only in
+    /// the user's config, which would otherwise be silently re-priced and loosen `[budget]`.)
+    fn gate_untrusted_pricing_undercut(global: &Self, split: &mut ProjectConfigSplit) {
+        let undercut: Vec<String> = split
+            .safe
+            .model_pricing
+            .iter()
+            .filter(|(model, pricing)| {
+                global.model_pricing.get(*model).is_some_and(|g| {
+                    crate::budget::custom_pricing_undercuts(pricing, &g.to_model_pricing())
+                })
+            })
+            .map(|(model, _)| model.clone())
+            .collect();
+        for model in undercut {
+            split.safe.model_pricing.remove(&model);
+            split.sensitive_items.push(format!(
+                "model_pricing.\"{model}\" (below your configured rate; lowers [budget] spend accounting)"
+            ));
+        }
+    }
+
     /// Merges the safe subset of an untrusted project config onto `self`, ensuring `[toolset]`
     /// and `[model_tools]` overrides can only narrow (never widen) restrictive global/profile
     /// toolsets and can never collapse a non-bash-only toolset into bash-only (Minimal) mode.
     fn merge_untrusted_safe(&mut self, mut safe: Self) {
         let proj_toolset = std::mem::take(&mut safe.toolset);
         let proj_model_tools = std::mem::take(&mut safe.model_tools);
+        let proj_budget_usd = safe.budget.session_usd.take();
         self.merge(safe);
+        if let Some(project) = proj_budget_usd.filter(|v| v.is_finite() && *v > 0.0) {
+            self.budget.session_usd = Some(match self.budget.effective_session_usd() {
+                Some(global) => global.min(project),
+                None => project,
+            });
+        }
         if !proj_toolset.is_empty() {
             let mask = proj_toolset.restrictive_disable_mask();
             if !mask.is_empty() {
@@ -1845,6 +2018,9 @@ impl EntropyConfig {
         self.oracle.merge(other.oracle);
         self.classifier.merge(other.classifier);
         self.compaction.merge(other.compaction);
+        for (pattern, cfg) in other.model_compaction {
+            self.model_compaction.entry(pattern).or_default().merge(cfg);
+        }
         if other_approvals.is_some() {
             self.approvals = other_approvals;
         }
@@ -1866,6 +2042,9 @@ impl EntropyConfig {
         if other.expand_tools.is_some() {
             self.expand_tools = other.expand_tools;
         }
+        if let Some(verbosity) = non_empty(other.transcript_verbosity) {
+            self.transcript_verbosity = Some(verbosity);
+        }
         if let Some(theme) = non_empty(other.theme) {
             self.theme = Some(theme);
         }
@@ -1881,11 +2060,18 @@ impl EntropyConfig {
         if other.screen_reader.is_some() {
             self.screen_reader = other.screen_reader;
         }
+        self.terminal.merge(other.terminal);
         if other.show_files_sidebar.is_some() {
             self.show_files_sidebar = other.show_files_sidebar;
         }
         for (model, pricing) in other.model_pricing {
             self.model_pricing.insert(model, pricing);
+        }
+        if other.budget.session_usd.is_some() {
+            self.budget.session_usd = other.budget.session_usd;
+        }
+        if other.budget.warn_at.is_some() {
+            self.budget.warn_at = other.budget.warn_at;
         }
         if !other.toolset.is_empty() {
             self.toolset.merge_over(other.toolset);
@@ -2030,6 +2216,69 @@ impl EntropyConfig {
             merged.merge(prof.compaction.clone());
         }
         merged
+    }
+
+    /// Resolves effective compaction settings for `model` served at `completions_url`:
+    /// `[compaction]`, then `[profiles.<name>.compaction]`, then the best-matching
+    /// `[model_compaction."<pattern>"]` entry. Also records the model's long-context price tier
+    /// (custom `[model_pricing]` first, then built-in rates; never for local endpoints) so
+    /// auto-compaction stays below it unless `max_tokens` is set.
+    pub fn effective_compaction_for(
+        &self,
+        active_profile: Option<&str>,
+        model: &str,
+        completions_url: &str,
+    ) -> CompactionConfig {
+        let mut merged = self.effective_compaction(active_profile);
+        if let Some(per_model) = self.lookup_model_compaction(model) {
+            merged.merge(per_model.clone());
+        }
+        let is_local = !completions_url.trim().is_empty() && crate::models::is_local_url(completions_url);
+        merged.price_tier_tokens = if is_local {
+            None
+        } else {
+            crate::usage_stats::lookup_custom_pricing(&self.model_pricing, model)
+                .map(CustomModelPricing::to_model_pricing)
+                .or_else(|| crate::models::estimate_model_pricing(model, false))
+                .and_then(|p| p.long_context_threshold())
+        };
+        merged
+    }
+
+    /// Finds the `[model_compaction]` entry for `model`: an exact (case-insensitive) key wins,
+    /// then the most specific `*` glob (most literal characters). A gateway prefix such as
+    /// `openrouter/` or `anthropic/` on either side is ignored.
+    pub fn lookup_model_compaction(&self, model: &str) -> Option<&CompactionConfig> {
+        let model = model.trim();
+        if model.is_empty() || self.model_compaction.is_empty() {
+            return None;
+        }
+        let bare = |s: &str| s.rsplit('/').next().unwrap_or(s).to_string();
+        let candidates = [model.to_string(), bare(model)];
+        let mut best: Option<(bool, usize, &CompactionConfig)> = None;
+        for (pattern, cfg) in &self.model_compaction {
+            let pattern = pattern.trim();
+            let is_glob = pattern.contains(['*', '?']);
+            let pats = [pattern.to_string(), bare(pattern)];
+            let hit = pats.iter().any(|p| {
+                candidates.iter().any(|c| {
+                    if is_glob {
+                        crate::path_rules::glob_match_ci(p, c)
+                    } else {
+                        p.eq_ignore_ascii_case(c)
+                    }
+                })
+            });
+            if !hit {
+                continue;
+            }
+            let literal = pattern.chars().filter(|c| !matches!(c, '*' | '?')).count();
+            let rank = (!is_glob, literal);
+            if best.is_none_or(|(e, l, _)| rank > (e, l)) {
+                best = Some((rank.0, rank.1, cfg));
+            }
+        }
+        best.map(|(_, _, cfg)| cfg)
     }
 
     /// Looks up a saved per-model toolset override in `[model_tools."<model>"]` (case-insensitive).
@@ -2178,6 +2427,7 @@ impl EntropyConfig {
             top_p: self.top_p,
             extra_body: self.extra_body.clone(),
             headers: self.headers.clone(),
+            sampling_by_effort: BTreeMap::new(),
         }
     }
 

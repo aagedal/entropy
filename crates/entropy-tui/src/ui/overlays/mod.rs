@@ -2,6 +2,8 @@
 
 mod agents_commands;
 mod mcp;
+mod palette;
+mod settings;
 mod stats_copy_diff;
 mod status_context;
 mod threads;
@@ -35,6 +37,8 @@ use agents_commands::{
     draw_commands_list_overlay,
 };
 use mcp::draw_mcp_overlay;
+use palette::draw_command_palette;
+use settings::draw_settings_overlay;
 use stats_copy_diff::{
     draw_copy_overlay, draw_diff_overlay, draw_entropy_overlay, draw_provider_api_key_prompt,
     draw_shortcuts_overlay, draw_skill_detail_overlay, draw_stats_overlay,
@@ -106,9 +110,11 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
         | Overlay::Shortcuts { .. }
         | Overlay::Search { .. }
         | Overlay::HistorySearch { .. }
+        | Overlay::Settings(_)
         | Overlay::Copy { .. } => {
             centered_rect(84, 78, area)
         }
+        Overlay::Palette(_) => centered_rect(76, 72, area),
         Overlay::Entropy { fullscreen: true, .. } => area,
         Overlay::Entropy {
             fullscreen: false, ..
@@ -179,7 +185,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             };
             let block = Block::default()
                 .title(Span::styled(title_pos, Style::default().fg(c_accent()).add_modifier(Modifier::BOLD)))
-                .title_bottom(Span::styled(" Enter fork+edit · r rewind+restore · f fork · Esc close ", Style::default().fg(c_muted())))
+                .title_bottom(Span::styled(" Enter fork+edit · r rewind+restore · f fork · c compact before · Esc close ", Style::default().fg(c_muted())))
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(c_border_focus()))
@@ -189,7 +195,8 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 .iter()
                 .map(|t| {
                     let turn_tag = format!("Turn #{:<2}", t.turn_number);
-                    let ckpt_w = if t.has_checkpoint { 7 } else { 0 };
+                    let ckpt_w =
+                        if t.has_checkpoint { 7 } else { 0 } + if t.compacted { 12 } else { 0 };
                     let preview = truncate_inline(
                         &t.prompt,
                         inner_w.saturating_sub(turn_tag.len() + ckpt_w + 4),
@@ -200,6 +207,9 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                     )];
                     if t.has_checkpoint {
                         spans.push(Span::styled(" [ckpt]", Style::default().fg(c_ok())));
+                    }
+                    if t.compacted {
+                        spans.push(Span::styled(" [compacted]", Style::default().fg(c_muted())));
                     }
                     spans.push(Span::raw("  "));
                     spans.push(Span::styled(preview, Style::default().fg(c_surface_fg())));
@@ -589,6 +599,9 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             list_state.select(Some((*selected).min(hits.len().saturating_sub(1))));
             frame.render_stateful_widget(list, chunks[1], &mut list_state);
         }
+        Overlay::Palette(palette) => {
+            draw_command_palette(frame, popup, state, palette);
+        }
         Overlay::HistorySearch { query, selected } => {
             let match_indices = state.cached_history_search_indices(query);
             let block = Block::default()
@@ -752,8 +765,11 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                     if let Some(status) = m.load_status {
                         let badge_col = match status {
                             entropy::ModelLoadStatus::Loaded => c_ok(),
-                            entropy::ModelLoadStatus::Loading => c_warn(),
-                            entropy::ModelLoadStatus::Unloaded => c_muted(),
+                            entropy::ModelLoadStatus::Loading
+                            | entropy::ModelLoadStatus::Downloading => c_warn(),
+                            entropy::ModelLoadStatus::Unloaded
+                            | entropy::ModelLoadStatus::Sleeping => c_muted(),
+                            entropy::ModelLoadStatus::Failed => c_err(),
                         };
                         spans.push(Span::styled(
                             format!(" [{}]", status.label()),
@@ -1151,6 +1167,9 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
         } => {
             draw_copy_overlay(frame, popup, state, items, *tab, filter, *selected);
         }
+        Overlay::Settings(st) => {
+            draw_settings_overlay(frame, popup, state, st);
+        }
         Overlay::Mcp(mcp) => {
             draw_mcp_overlay(frame, popup, state, mcp);
         }
@@ -1369,6 +1388,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 help_row("/sandbox [mode]", "OS shell sandbox: workspace | workspace-net | off"),
                 help_row("/approvals <mode>", "Approval policy: commands | everything | never"),
                 help_row("/trust [status|revoke]", "Review or manage trusted .entropy/config.toml settings"),
+                help_row("/settings [search]", "Search & edit common settings inline (saved, applied live)"),
                 help_row("/config [save|edit|project]", "Save defaults, edit TOML (auto-reloads), or pin workspace"),
                 help_row("/theme [preset]", "Open live-preview theme picker (dark, tokyo, catppuccin, gruvbox, synthwave, nord, rose-pine, light, ansi, mono)"),
                 Line::default(),
@@ -1379,7 +1399,9 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 help_row("/continue · /handoff", "Resume interrupted turn · distill into fresh linked chat"),
                 help_row("/tasks [clear]", "Show or clear the active session task checklist"),
                 help_row("/memory [add|review|edit]", "Manage or review .entropy/MEMORY.md · /learn [focus]"),
+                help_row("/init [focus]", "Generate or improve AGENTS.md for this workspace"),
                 help_row("/new · /clear · /fork", "Fresh session · reset context in-thread · branch chat"),
+                help_row("/rename [title]", "Rename current session (AI-suggested title when omitted)"),
                 help_row("/undo · /redo · /rewind", "Revert/re-apply turn edits · rewind/fork any turn"),
                 help_row("/context · /compact", "Inspect token budget · compact earlier turns (queues if busy)"),
                 help_row("/export [md|json] [path]", "Export full session transcript to Markdown or JSON"),
@@ -1389,6 +1411,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 help_row("/diff [args] · /git", "Colored working-tree diff · status & open PR"),
                 help_row("/review [ref] [note]", "Isolated read-only code review (uncommitted/staged/ref)"),
                 help_row("/commit [--all|--staged]", "Commit staged/all changes (previews AI draft)"),
+                help_row("/commit split", "Agent splits uncommitted changes into logical commits (verified)"),
                 help_row("/push · /pr [--draft]", "Push branch · open/view GitHub PR"),
                 help_row("/check [cmd|off]", "Run post-edit checker (e.g. cargo check or lsp)"),
                 help_row("/web-search [on|off]", "Enable, disable, or inspect opt-in web search"),
@@ -1402,6 +1425,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 help_row("/import [skills] [src]", "Migrate MCP servers or skills (--apply / --adapt)"),
                 help_row("/cd [path] · /update", "Switch workspace directory · check/install Entropy updates"),
                 help_row("/entropy [full|loop|stop]", "Replay 3D animation, `full` hi-res loop, or toggle `loop`"),
+                help_row("/palette (Ctrl+P)", "Fuzzy command palette: every command, skill, agent & keybinding action"),
                 help_row("/keys · /quit", "Open keyboard shortcuts viewer · exit Entropy"),
             ];
             let block = Block::default()

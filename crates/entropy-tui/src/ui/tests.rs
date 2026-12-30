@@ -570,6 +570,8 @@ fn transcript_cache_caches_finalized_messages_invalidates_on_layout_and_merges_n
         },
         chat,
     );
+    // Exercises per-call tool cards, so opt out of the grouped activity-row default.
+    state.group_tool_activity = false;
     // Push notices out of chronological `after_message` order to verify merge-walk handles unsorted entries.
     state.notices.push(crate::state::NoticeEntry {
         after_message: 2,
@@ -1189,6 +1191,8 @@ fn transcript_renders_entropy_display_in_raw_mode_and_multimodal_image_tools() {
         WorkspaceCapabilities { edits: true, bash: true, subagents: true },
         chat,
     );
+    // Exercises per-call tool cards, so opt out of the grouped activity-row default.
+    state.group_tool_activity = false;
 
     let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
     term.draw(|f| draw(f, &state)).unwrap();
@@ -1614,8 +1618,8 @@ fn welcome_crest_fractional_context_gauge_live_flair_and_steer_order() {
         .unwrap();
     assert!(state.queue_follow_up("later task"));
     assert!(state.steer_running_turn_with_images("urgent pivot", &[]));
-    assert!(state.queued_turn_items[0].0, "steer should precede follow-up");
-    assert!(!state.queued_turn_items[1].0, "follow-up should stay behind steer");
+    assert!(state.queued_turn_items[0].is_steer, "steer should precede follow-up");
+    assert!(!state.queued_turn_items[1].is_steer, "follow-up should stay behind steer");
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -1856,6 +1860,8 @@ fn reasoning_and_tool_runs_have_distinct_stylistic_separation() {
         },
         chat,
     );
+    // Exercises per-call tool cards, so opt out of the grouped activity-row default.
+    state.group_tool_activity = false;
 
     // Theme separates reasoning vs tool color tokens on truecolor dark theme.
     let dark = theme::Theme::dark_truecolor();
@@ -3988,6 +3994,8 @@ fn doctor_clear_tools_visibility_stash_sidebar_esc_to_edit_and_approval_explain(
         },
         chat,
     );
+    // Exercises per-call tool cards, so opt out of the grouped activity-row default.
+    state.group_tool_activity = false;
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
 
     // 1. `/doctor` reports unprotected `.env` file.
@@ -4973,6 +4981,7 @@ fn stats_overlay_renders_overview_model_list_detail_and_cost_prompt() {
             completion_tokens: 45_000,
             cached_tokens: 0,
             cache_write_tokens: 0,
+            long_context: Default::default(),
             llm_ms: 9_000,
         })
         .unwrap();
@@ -4988,6 +4997,7 @@ fn stats_overlay_renders_overview_model_list_detail_and_cost_prompt() {
             completion_tokens: 15_000,
             cached_tokens: 50_000,
             cache_write_tokens: 10_000,
+            long_context: Default::default(),
             llm_ms: 3_000,
         })
         .unwrap();
@@ -6467,7 +6477,7 @@ fn multi_thread_archive_preserves_disk_state_close_clears_draft_and_tools_overla
     state.apply_event(crate::state::TuiEvent::Connected {
         seq: state.connect_seq,
         chat_id: None,
-        connection: codex_conn,
+        connection: Box::new(codex_conn),
     });
     if let Some(Overlay::Tools {
         selected,
@@ -6511,5 +6521,346 @@ fn multi_thread_archive_preserves_disk_state_close_clears_draft_and_tools_overla
         "/clear on foreground must preserve parked background thread's file_tracker fingerprints"
     );
 
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn command_palette_renders_keys_right_aligned_scrollbar_footer_and_accessible_mode() {
+    let root = std::env::temp_dir().join(format!("entropy-tui-ui-palette-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::create_dir_all(&root);
+    let store = ChatStore::at(root.join("chats"));
+    let conn = Connection {
+        base_url: "http://127.0.0.1:8787/v1".into(),
+        api_key: String::new(),
+        model: "qwen3-coder".into(),
+        context_window: 65_536,
+        available_models: vec![ModelInfo::new("qwen3-coder", Some(65_536))],
+        source_label: "local".into(),
+        profile: None,
+        provider: None,
+        wire: entropy::WireProtocol::OpenAiCompletions,
+        reasoning_effort: entropy::ReasoningEffort::Auto,
+        reasoning_summary: entropy::ReasoningSummary::Auto,
+        cache_warming: entropy::CacheWarmingMode::Off,
+        stream_idle_timeout_secs: None,
+        request_overrides: entropy::RequestOverrides::default(),
+        cli_headers: Default::default(),
+        first_step_effort: None,
+        api_key_env: None,
+        reachable: true,
+        connecting: false,
+        auto_detected: false,
+        startup_warning: None,
+        external_harness: None,
+    };
+    let mut state = AppState::new(
+        root.clone(),
+        store,
+        conn,
+        entropy::EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        Chat::new("p1"),
+    );
+    let render = |st: &AppState, w: u16, h: u16| -> (String, ratatui::buffer::Buffer) {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| draw(f, st)).unwrap();
+        let buf = t.backend().buffer().clone();
+        (render_buf_text(&buf), buf)
+    };
+
+    // Unfiltered: title with position, rows with kind tags, right-aligned key chips, scrollbar.
+    state.open_command_palette();
+    let (screen, buf) = render(&state, 120, 32);
+    assert!(screen.contains("Command Palette (1/"), "palette title missing:\n{screen}");
+    assert!(screen.contains("Toggle Plan / Build mode"), "action row missing:\n{screen}");
+    let plan_line = screen
+        .lines()
+        .find(|l| l.contains("Toggle Plan / Build mode"))
+        .unwrap();
+    assert!(plan_line.contains("action"), "kind tag missing: {plan_line}");
+    assert!(plan_line.contains("/plan"), "slash alias missing: {plan_line}");
+    let keys_at = plan_line.find(" Shift+Tab ").expect("keybinding chip missing");
+    let label_at = plan_line.find("Toggle Plan").unwrap();
+    assert!(
+        keys_at > label_at + 40,
+        "keybinding should be right-aligned: {plan_line}"
+    );
+    assert!(screen.contains("Enter runs `toggle_plan_mode`"), "footer missing:\n{screen}");
+    assert!(screen.contains("╭ Command Palette"), "rounded border expected in normal mode");
+    // Unified scrollbar thumb (accent) on the overflowing list's right edge.
+    let thumb = (0..buf.area.height).any(|y| {
+        (0..buf.area.width).any(|x| {
+            let cell = &buf[(x, y)];
+            cell.symbol() == "█" && cell.fg == c_accent()
+        })
+    });
+    assert!(thumb, "palette list should render the unified scrollbar:\n{screen}");
+
+    // Filtered to a command needing an argument: footer explains insertion.
+    if let Some(Overlay::Palette(p)) = &mut state.overlay {
+        p.filter = "/goal".into();
+        p.selected = 0;
+    }
+    let (screen, _) = render(&state, 120, 32);
+    assert!(screen.contains("/goal"), "filtered row missing:\n{screen}");
+    assert!(
+        screen.contains("Enter inserts `/goal` into the composer"),
+        "insert footer missing:\n{screen}"
+    );
+
+    // No matches.
+    if let Some(Overlay::Palette(p)) = &mut state.overlay {
+        p.filter = "zzqqxx".into();
+    }
+    let (screen, _) = render(&state, 120, 32);
+    assert!(screen.contains("No commands or actions match"), "empty state missing:\n{screen}");
+
+    // Accessible mode: plain borders and an ASCII selection marker; narrow terminals don't panic.
+    state.accessible_mode = true;
+    if let Some(Overlay::Palette(p)) = &mut state.overlay {
+        p.filter = "model".into();
+    }
+    let (screen, _) = render(&state, 90, 24);
+    assert!(
+        screen.contains("┌ Command Palette"),
+        "accessible mode must use plain borders:\n{screen}"
+    );
+    assert!(screen.contains("> action Switch model"), "accessible marker missing:\n{screen}");
+    let _ = render(&state, 40, 12);
+
+    // `/keys` viewer lists the palette shortcut.
+    state.overlay = Some(Overlay::Shortcuts { scroll: 0 });
+    let (screen, _) = render(&state, 120, 40);
+    assert!(screen.contains("Ctrl+P") && screen.contains("Command palette"), "shortcut missing:\n{screen}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+fn click_transcript_row(state: &mut AppState, row: u16) {
+    for kind in [
+        crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
+    ] {
+        let _ = crate::input::handle_mouse_event(
+            state,
+            crossterm::event::MouseEvent {
+                kind,
+                column: 6,
+                row,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            },
+        );
+    }
+}
+
+fn activity_row(state: &AppState, start: usize) -> Option<u16> {
+    state
+        .transcript_hit_rows
+        .borrow()
+        .iter()
+        .find_map(|(row, act)| {
+            (*act == crate::state::TranscriptRowAction::ToggleActivityGroup(start)).then_some(*row)
+        })
+}
+
+#[test]
+fn grouped_tool_activity_collapses_runs_keeps_failures_and_expands_on_click() {
+    let (mut state, root) = selection_test_state("grouped-activity");
+    assert_eq!(
+        state.transcript_verbosity(),
+        crate::state::TranscriptVerbosity::Grouped,
+        "grouped activity rows are the default transcript verbosity"
+    );
+    state.chat.messages = vec![
+        json!({ "role": "user", "content": "Fix the alpha bug" }),
+        json!({ "role": "assistant", "content": "", "reasoning": "Inspect the sources first.", "tool_calls": [
+            {"id": "r1", "type": "function", "function": {"name": "read", "arguments": r#"{"paths":["alpha.rs","beta.rs"]}"#}},
+            {"id": "g1", "type": "function", "function": {"name": "grep", "arguments": r#"{"pattern":"alpha"}"#}},
+        ]}),
+        json!({ "role": "tool", "tool_call_id": "r1", "content": "   1 | fn alpha_unique_marker() {}" }),
+        json!({ "role": "tool", "tool_call_id": "g1", "content": "alpha.rs:1: grep_hit_marker" }),
+        json!({ "role": "assistant", "content": "", "tool_calls": [
+            {"id": "b1", "type": "function", "function": {"name": "bash", "arguments": r#"{"command":"cargo test"}"#}},
+            {"id": "e1", "type": "function", "function": {"name": "edit", "arguments": r#"{"path":"alpha.rs"}"#}},
+        ]}),
+        json!({ "role": "tool", "tool_call_id": "b1", "content": "boom_failure_marker\n(exit code 101)" }),
+        json!({ "role": "tool", "tool_call_id": "e1", "content": "--- a/alpha.rs\n+++ b/alpha.rs\n@@ -1 +1,2 @@\n-old_line_marker\n+new\n+more" }),
+        json!({ "role": "assistant", "content": "All done here." }),
+    ];
+    state.tool_durations_ms.insert("b1".into(), 2_500);
+    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    term.draw(|f| draw(f, &state)).unwrap();
+    let screen = render_buf_text(term.backend().buffer());
+    assert!(
+        screen.contains(
+            "▸ Read 2 files, searched 1 pattern, edited 1 file (+2 −1), ran 1 command (1 failed) · 2.5s"
+        ),
+        "expected one collapsed activity row:\n{screen}"
+    );
+    assert!(screen.contains("Fix the alpha bug") && screen.contains("All done here."));
+    assert!(
+        screen.contains("boom_failure_marker"),
+        "failed tool results must stay individually visible:\n{screen}"
+    );
+    assert!(
+        !screen.contains("alpha_unique_marker")
+            && !screen.contains("old_line_marker")
+            && !screen.contains("✦ Thought"),
+        "successful tool cards and interleaved reasoning should be folded into the row:\n{screen}"
+    );
+
+    // Clicking the row expands the group in place (cards + reasoning), clicking again collapses.
+    let row = activity_row(&state, 1).expect("activity row should be clickable");
+    click_transcript_row(&mut state, row);
+    assert!(state.expanded_activity_groups.contains(&1));
+    term.draw(|f| draw(f, &state)).unwrap();
+    let expanded = render_buf_text(term.backend().buffer());
+    assert!(
+        expanded.contains("▾ Read 2 files")
+            && expanded.contains("┃ ✓ read")
+            && expanded.contains("old_line_marker"),
+        "expected expanded group to show its tool cards:\n{expanded}"
+    );
+    // (A second click here would register as a double-click selection, so toggle directly.)
+    assert!(
+        activity_row(&state, 1).is_some(),
+        "expanded header stays clickable"
+    );
+    assert!(!state.toggle_activity_group(1));
+    term.draw(|f| draw(f, &state)).unwrap();
+    assert!(render_buf_text(term.backend().buffer()).contains("▸ Read 2 files"));
+
+    // `Ctrl+E` (expand_tools) reveals every card; grouping steps aside.
+    state.expand_tools = true;
+    term.draw(|f| draw(f, &state)).unwrap();
+    let verbose = render_buf_text(term.backend().buffer());
+    assert!(!verbose.contains("▸ Read 2 files") && verbose.contains("old_line_marker"));
+    state.expand_tools = false;
+
+    // A non-empty `Ctrl+F` query ungroups so matches inside tool output are found and visible.
+    state.open_transcript_search();
+    assert!(state.activity_grouping_active());
+    state.transcript_search.as_mut().unwrap().query = "grep_hit_marker".into();
+    assert!(!state.activity_grouping_active());
+    term.draw(|f| draw(f, &state)).unwrap();
+    assert!(render_buf_text(term.backend().buffer()).contains("grep_hit_marker"));
+    state.close_transcript_search();
+
+    // `/tools normal` restores one card per call; `/tools grouped` brings the rows back.
+    let _ = state.handle_slash_command("/tools normal");
+    term.draw(|f| draw(f, &state)).unwrap();
+    let normal = render_buf_text(term.backend().buffer());
+    assert!(!normal.contains("▸ Read 2 files") && normal.contains("┃ ✓ read"));
+    let _ = state.handle_slash_command("/tools grouped");
+    term.draw(|f| draw(f, &state)).unwrap();
+    assert!(render_buf_text(term.backend().buffer()).contains("▸ Read 2 files"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn grouped_tool_activity_shows_live_action_and_refreshes_rows_as_runs_grow() {
+    let (mut state, root) = selection_test_state("grouped-live");
+    state.chat.messages = vec![
+        json!({ "role": "user", "content": "Build it" }),
+        json!({ "role": "assistant", "content": "", "tool_calls": [
+            {"id": "r1", "type": "function", "function": {"name": "read", "arguments": r#"{"path":"alpha.rs"}"#}},
+        ]}),
+        json!({ "role": "tool", "tool_call_id": "r1", "content": "   1 | fn alpha() {}" }),
+        json!({ "role": "assistant", "content": "", "tool_calls": [
+            {"id": "b1", "type": "function", "function": {"name": "bash", "arguments": r#"{"command":"cargo build"}"#}},
+        ]}),
+    ];
+    state.busy = true;
+    state
+        .live_tool_outputs
+        .insert("b1".into(), "live_body_marker compiling\n".into());
+    state.live_tool_output_gen = 1;
+    let mut term = Terminal::new(TestBackend::new(110, 30)).unwrap();
+    term.draw(|f| draw(f, &state)).unwrap();
+    let live = render_buf_text(term.backend().buffer());
+    assert!(
+        live.contains("▸ Read alpha.rs"),
+        "single-call rows use a specific label:\n{live}"
+    );
+    assert!(
+        live.contains("cargo build") && !live.contains("live_body_marker"),
+        "running call shows one live header line without its output body:\n{live}"
+    );
+
+    // The call finishes while still busy: the open row is rebuilt every frame.
+    state.live_tool_outputs.remove("b1");
+    state
+        .chat
+        .messages
+        .push(json!({ "role": "tool", "tool_call_id": "b1", "content": "ok\n(exit code 0)" }));
+    term.draw(|f| draw(f, &state)).unwrap();
+    assert!(render_buf_text(term.backend().buffer()).contains("▸ Read 1 file, ran 1 command"));
+
+    // Idle with the group at the very end: it is committed to the cached prefix. If the run then
+    // grows without a busy flip, the guard rebuilds the prefix so the row is never stale.
+    state.busy = false;
+    term.draw(|f| draw(f, &state)).unwrap();
+    assert!(
+        state
+            .transcript_cache
+            .borrow()
+            .prefix_activity_guard
+            .is_some()
+    );
+    state.chat.messages.push(json!({ "role": "assistant", "content": "", "tool_calls": [
+        {"id": "g1", "type": "function", "function": {"name": "grep", "arguments": r#"{"pattern":"fn"}"#}},
+    ]}));
+    state
+        .chat
+        .messages
+        .push(json!({ "role": "tool", "tool_call_id": "g1", "content": "alpha.rs:1: fn alpha" }));
+    term.draw(|f| draw(f, &state)).unwrap();
+    let grown = render_buf_text(term.backend().buffer());
+    assert!(
+        grown.contains("▸ Read 1 file, searched 1 pattern, ran 1 command")
+            && !grown.contains("▸ Read 1 file, ran 1 command"),
+        "expected refreshed row after the run grew:\n{grown}"
+    );
+
+    state
+        .chat
+        .messages
+        .push(json!({ "role": "assistant", "content": "Build is green." }));
+    term.draw(|f| draw(f, &state)).unwrap();
+    let done = render_buf_text(term.backend().buffer());
+    assert!(done.contains("Build is green.") && done.contains("▸ Read 1 file, searched 1 pattern"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn rewind_picker_shows_compact_before_hint_and_compacted_turns() {
+    let (mut state, root) = selection_test_state("rewind-compact-hint");
+    state.chat.messages = vec![
+        json!({ "role": "user", "content": "first prompt" }),
+        json!({ "role": "assistant", "content": "one" }),
+        json!({ "role": "user", "content": "second prompt" }),
+        json!({ "role": "assistant", "content": "two" }),
+    ];
+    state.chat.set_compaction(2, "- summary".into());
+    state.open_rewind_overlay();
+    let mut term = Terminal::new(TestBackend::new(140, 40)).unwrap();
+    term.draw(|f| draw(f, &state)).unwrap();
+    let screen = render_buf_text(term.backend().buffer());
+    assert!(
+        screen.contains("c compact before"),
+        "rewind footer should advertise summarize-up-to-here:\n{screen}"
+    );
+    assert!(
+        screen.contains("[compacted]") && screen.contains("first prompt"),
+        "turns behind the summary checkpoint are tagged:\n{screen}"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }

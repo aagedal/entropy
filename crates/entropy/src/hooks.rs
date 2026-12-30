@@ -11,10 +11,24 @@
 //!   run through `engine::run_turn`); ideal for auto-formatters (`rustfmt {{path}}`) or fast
 //!   checkers. Non-zero exit appends a concise diagnostic tail to the tool result.
 //! - `post-tool`: runs after any matching tool finishes; non-zero exit appends a concise diagnostic tail.
+//!   With `rewrite = true` the hook instead receives the tool result on **stdin** and its output
+//!   (exit 0) **replaces** the result the model sees (redaction / summarisation). On failure the
+//!   original result is kept and the diagnostic tail appended (`on_failure = "keep"`, default), or
+//!   the result is replaced with a `[withheld: …]` notice (`on_failure = "block"`, fail-closed).
 //! - `stop`: runs before an agent turn finishes with no tool calls; a non-zero exit **blocks**
 //!   completion (up to a bounded retry cap) and feeds the diagnostic tail back into the loop so
 //!   the agent can fix failing checks before handing off.
 //! - `post-turn`: runs once when an agent turn completes (e.g. desktop notifications or final sweeps).
+//! - `needs-input`: fires (detached, never delaying the prompt) when the agent blocks waiting on
+//!   the user — a tool approval or an `ask_user` question. `ENTROPY_HOOK_REASON` / `{{reason}}`
+//!   is `approval` or `question`, `ENTROPY_TOOL_NAME` the tool, `ENTROPY_TOOL_ARGS` JSON context.
+//! - `interrupt`: fires (detached) when the user stops a running turn.
+//! - `subagent-stop`: fires (detached) when a sub-agent finishes; `{{reason}}` is the outcome
+//!   (`completed` | `error` | `cancelled`), `ENTROPY_TOOL_ARGS` JSON `{id, role, mode, ...}`.
+//!   A `tools` filter matches the sub-agent role.
+//!
+//! The detached events (`needs-input`, `interrupt`, `subagent-stop`) are fire-and-forget: their
+//! exit status is ignored and they are bounded only by `timeout_secs`.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -30,6 +44,13 @@ const MAX_HOOK_TIMEOUT_SECS: u64 = 120;
 const POST_EDIT_BATCH_TIMEOUT_SECS: u64 = MAX_HOOK_TIMEOUT_SECS;
 const HOOK_DIAG_LINES: usize = 30;
 const HOOK_DIAG_CHARS: usize = 2_000;
+/// Max bytes of tool output fed to a `rewrite` hook on stdin (the rest is dropped, fail-safe for
+/// redaction: the model only ever sees the hook's output).
+const MAX_REWRITE_INPUT_BYTES: usize = 256 * 1024;
+/// Max bytes of rewrite hook output kept as the new tool result.
+const MAX_REWRITE_OUTPUT_BYTES: usize = 128 * 1024;
+/// Max bytes of a sub-agent summary forwarded to `subagent-stop` hooks.
+const MAX_NOTIFY_SUMMARY_BYTES: usize = 2 * 1024;
 
 /// Lifecycle event that triggers a [`HookConfig`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +64,9 @@ pub enum HookEvent {
     PreCompact,
     Stop,
     PostTurn,
+    NeedsInput,
+    Interrupt,
+    SubagentStop,
 }
 
 impl HookEvent {
@@ -56,6 +80,9 @@ impl HookEvent {
             Self::PreCompact => "pre-compact",
             Self::Stop => "stop",
             Self::PostTurn => "post-turn",
+            Self::NeedsInput => "needs-input",
+            Self::Interrupt => "interrupt",
+            Self::SubagentStop => "subagent-stop",
         }
     }
 }
@@ -76,10 +103,58 @@ pub struct HookConfig {
     pub timeout_secs: Option<u64>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// `post-tool` only: feed the tool result to the hook on stdin and replace it with the hook's
+    /// output (stdout and stderr, exit 0) before the model sees it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub rewrite: bool,
+    /// What a `rewrite` hook failure (non-zero exit, error or timeout) does to the tool result.
+    #[serde(default, skip_serializing_if = "HookFailurePolicy::is_keep")]
+    pub on_failure: HookFailurePolicy,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Failure handling for `post-tool` `rewrite` hooks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HookFailurePolicy {
+    /// Keep the original tool result and append the hook's diagnostic tail (fail-open).
+    #[default]
+    Keep,
+    /// Replace the tool result with a `[withheld: …]` notice (fail-closed, for redaction hooks).
+    Block,
+}
+
+impl HookFailurePolicy {
+    fn is_keep(&self) -> bool {
+        *self == Self::Keep
+    }
+}
+
+/// Result of running `post-tool` hooks with access to the tool output.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PostToolHookResult {
+    /// Replacement tool result produced by `rewrite = true` hooks (or a withheld notice).
+    pub rewritten: Option<String>,
+    /// Concatenated diagnostic notes to append to the (possibly rewritten) result.
+    pub notes: Option<String>,
+}
+
+/// Extra per-invocation hook context beyond tool/path/args.
+#[derive(Debug, Clone, Copy, Default)]
+struct HookExtra<'a> {
+    /// Exposed as `ENTROPY_HOOK_REASON` / `{{reason}}`.
+    reason: Option<&'a str>,
+    /// Fed to the hook's stdin (rewrite hooks only).
+    stdin: Option<&'a str>,
+    /// Sets `ENTROPY_TOOL_OUTPUT_TRUNCATED=1` when the stdin payload was clipped.
+    stdin_truncated: bool,
 }
 
 impl HookConfig {
@@ -94,6 +169,35 @@ impl HookConfig {
             return false;
         };
         self.tools.iter().any(|t| t == name || t == "*")
+    }
+
+    /// Like [`Self::matches`] for `post-tool` rewrite hooks, but a hook scoped to any read-only
+    /// operation that the `batch` tool can chain (`read`, `grep`, `glob`, `outline`, `git_read`)
+    /// also covers `batch`, so redaction can't be sidestepped by reading through `batch`.
+    pub fn matches_rewrite(&self, tool_name: &str) -> bool {
+        if !self.rewrite {
+            return false;
+        }
+        if self.matches(HookEvent::PostTool, Some(tool_name)) {
+            return true;
+        }
+        tool_name == "batch"
+            && ["read", "grep", "glob", "outline", "git_read"]
+                .iter()
+                .any(|op| self.matches(HookEvent::PostTool, Some(op)))
+    }
+
+    /// Convenience constructor for an enabled hook with default options.
+    pub fn new(event: HookEvent, command: impl Into<String>) -> Self {
+        Self {
+            event,
+            command: command.into(),
+            tools: Vec::new(),
+            timeout_secs: None,
+            enabled: true,
+            rewrite: false,
+            on_failure: HookFailurePolicy::Keep,
+        }
     }
 
     pub fn timeout(&self) -> Duration {
@@ -348,7 +452,8 @@ impl HookRunner {
     }
 
     /// Like [`Self::run_post_tool`], also exposing raw tool JSON arguments via `ENTROPY_TOOL_ARGS`
-    /// and `{{args}}`.
+    /// and `{{args}}`. `rewrite = true` hooks are skipped (they need the tool output; see
+    /// [`Self::run_post_tool_with_output`]).
     pub async fn run_post_tool_with_args(
         &self,
         tool_name: &str,
@@ -361,7 +466,7 @@ impl HookRunner {
             if *cancel.borrow() {
                 break;
             }
-            if !hook.matches(HookEvent::PostTool, Some(tool_name)) {
+            if hook.rewrite || !hook.matches(HookEvent::PostTool, Some(tool_name)) {
                 continue;
             }
             if let Some(diag) = self
@@ -376,6 +481,177 @@ impl HookRunner {
         } else {
             Some(notes.join("\n"))
         }
+    }
+
+    /// Runs all matching `post-tool` hooks (in config order) with access to the tool `output`.
+    ///
+    /// Diagnostic hooks behave like [`Self::run_post_tool_with_args`]. `rewrite = true` hooks
+    /// receive the current result on stdin (clipped to 256 KiB, flagged via
+    /// `ENTROPY_TOOL_OUTPUT_TRUNCATED=1`) and, on exit 0, their output (clipped to 128 KiB) becomes
+    /// the new result; chained rewrite hooks each see the previous hook's output. On failure the
+    /// result is kept with a diagnostic note (`on_failure = "keep"`) or replaced with a withheld
+    /// notice and no output tail (`on_failure = "block"`), so a broken redaction hook can never
+    /// leak the unredacted text.
+    pub async fn run_post_tool_with_output(
+        &self,
+        tool_name: &str,
+        path: Option<&str>,
+        raw_args: Option<&str>,
+        output: &str,
+        cancel: watch::Receiver<bool>,
+    ) -> PostToolHookResult {
+        let mut notes = Vec::new();
+        let mut rewritten: Option<String> = None;
+        for (idx, hook) in self.hooks.iter().enumerate() {
+            if *cancel.borrow() {
+                // Fail closed: if a not-yet-run redaction hook would have blocked on failure,
+                // never hand the unredacted output back just because the turn was stopped.
+                if self.hooks[idx..].iter().any(|h| {
+                    h.on_failure == HookFailurePolicy::Block && h.matches_rewrite(tool_name)
+                }) {
+                    rewritten = Some(withheld_notice("turn stopped"));
+                }
+                break;
+            }
+            if !hook.matches(HookEvent::PostTool, Some(tool_name)) && !hook.matches_rewrite(tool_name)
+            {
+                continue;
+            }
+            if !hook.rewrite {
+                if let Some(diag) = self
+                    .exec_diagnostic_hook(hook, Some(tool_name), path, raw_args, cancel.clone())
+                    .await
+                {
+                    notes.push(diag);
+                }
+                continue;
+            }
+            let current = rewritten.as_deref().unwrap_or(output);
+            let (input, truncated) = clip_bytes(current, MAX_REWRITE_INPUT_BYTES);
+            let extra = HookExtra {
+                reason: None,
+                stdin: Some(input),
+                stdin_truncated: truncated,
+            };
+            let result = self
+                .run_hook_ext(
+                    hook,
+                    Some(tool_name),
+                    path,
+                    raw_args,
+                    extra,
+                    hook.timeout(),
+                    cancel.clone(),
+                )
+                .await;
+            if *cancel.borrow() {
+                // Fail closed on cancellation for blocking policies; otherwise keep as-is.
+                if hook.on_failure == HookFailurePolicy::Block {
+                    rewritten = Some(withheld_notice("turn stopped"));
+                }
+                break;
+            }
+            let failure = match result {
+                Ok(out) if out.exit_summary == "exit code 0" => {
+                    rewritten = Some(normalize_rewrite_output(&out.output));
+                    continue;
+                }
+                Ok(out) => (out.exit_summary, hook_tail(&out.output)),
+                Err(err) => ("error".to_string(), hook_tail(&err)),
+            };
+            let (summary, tail) = failure;
+            match hook.on_failure {
+                HookFailurePolicy::Block => {
+                    rewritten = Some(withheld_notice(&summary));
+                    // Later rewrite hooks must not see (or resurrect) the original output.
+                    break;
+                }
+                HookFailurePolicy::Keep => notes.push(if tail.is_empty() {
+                    format!("\n\n[Hook `post-tool` rewrite failed ({summary}); original output kept]")
+                } else {
+                    format!(
+                        "\n\n[Hook `post-tool` rewrite failed ({summary}); original output kept]:\n{tail}"
+                    )
+                }),
+            }
+        }
+        PostToolHookResult {
+            rewritten,
+            notes: (!notes.is_empty()).then(|| notes.join("\n")),
+        }
+    }
+
+    /// Returns `true` when an enabled `rewrite = true` `post-tool` hook matches `tool_name`.
+    pub fn has_rewrite_for_tool(&self, tool_name: &str) -> bool {
+        self.hooks.iter().any(|h| h.matches_rewrite(tool_name))
+    }
+
+    /// Fires matching hooks for a notification-style `event` (`needs-input`, `interrupt`,
+    /// `subagent-stop`) on a detached Tokio task so the caller (e.g. an approval prompt) is
+    /// never blocked or delayed. Exit codes are ignored; each hook is bounded by its timeout.
+    ///
+    /// `filter` is matched against the hooks' `tools` list (tool name for `needs-input`, role for
+    /// `subagent-stop`). `context_json` is exposed as `ENTROPY_TOOL_ARGS` / `{{args}}` and `reason`
+    /// as `ENTROPY_HOOK_REASON` / `{{reason}}`. Returns the task handle (for tests), or `None`
+    /// when nothing matched or no Tokio runtime is available.
+    pub fn spawn_notify(
+        &self,
+        event: HookEvent,
+        filter: Option<&str>,
+        reason: &str,
+        context_json: String,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let matched: Vec<HookConfig> = self
+            .hooks
+            .iter()
+            .filter(|h| h.matches(event, filter))
+            .cloned()
+            .collect();
+        if matched.is_empty() {
+            return None;
+        }
+        let handle = tokio::runtime::Handle::try_current().ok()?;
+        let runner = HookRunner {
+            hooks: matched,
+            runner: self.runner.clone(),
+        };
+        let tool = filter.map(str::to_string);
+        let reason = reason.to_string();
+        Some(handle.spawn(async move {
+            // A private, never-signalled cancel channel: detached hooks outlive turn cancellation
+            // (an `interrupt` hook must run *because* the turn was stopped).
+            let (_keep_tx, cancel) = watch::channel(false);
+            for hook in &runner.hooks {
+                let extra = HookExtra {
+                    reason: Some(&reason),
+                    ..HookExtra::default()
+                };
+                let res = runner
+                    .run_hook_ext(
+                        hook,
+                        tool.as_deref(),
+                        None,
+                        Some(&context_json),
+                        extra,
+                        hook.timeout(),
+                        cancel.clone(),
+                    )
+                    .await;
+                match res {
+                    Ok(out) if out.exit_summary == "exit code 0" => {}
+                    Ok(out) => tracing::debug!(
+                        event = hook.event.label(),
+                        status = %out.exit_summary,
+                        "notification hook failed"
+                    ),
+                    Err(err) => tracing::debug!(
+                        event = hook.event.label(),
+                        error = %err,
+                        "notification hook error"
+                    ),
+                }
+            }
+        }))
     }
 
     /// Runs all matching `stop` hooks right before an agent turn finishes.
@@ -614,23 +890,66 @@ impl HookRunner {
         timeout: Duration,
         cancel: watch::Receiver<bool>,
     ) -> Result<crate::tools::CommandOutput, String> {
+        self.run_hook_ext(
+            hook,
+            tool_name,
+            path,
+            raw_args,
+            HookExtra::default(),
+            timeout,
+            cancel,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_hook_ext(
+        &self,
+        hook: &HookConfig,
+        tool_name: Option<&str>,
+        path: Option<&str>,
+        raw_args: Option<&str>,
+        extra: HookExtra<'_>,
+        timeout: Duration,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<crate::tools::CommandOutput, String> {
         // Prefer passing `ENTROPY_*` via child environment variables (`Command::env`) so tool
         // args, prompts, and edits never appear in OS process listings (`ps` / `/proc/<pid>/cmdline`).
         // Fall back to `render_hook_command` only for custom `CommandRunner`s without `build_command`.
         let tool = strip_nul(tool_name.unwrap_or(""));
         let path_str = strip_nul(path.unwrap_or(""));
         let args_owned = truncate_hook_args(raw_args);
-        let body = interpolate_hook_template(&hook.command, &tool, &path_str, &args_owned);
+        let reason = strip_nul(extra.reason.unwrap_or(""));
+        let body = interpolate_hook_template(&hook.command, &tool, &path_str, &args_owned, &reason);
         match crate::tools::build_command_blocking(self.runner.as_ref(), &body) {
             Ok(mut cmd) => {
                 cmd.env("ENTROPY_HOOK_EVENT", hook.event.label());
                 cmd.env("ENTROPY_TOOL_NAME", tool.as_ref());
                 cmd.env("ENTROPY_TOOL_PATH", path_str.as_ref());
                 cmd.env("ENTROPY_TOOL_ARGS", &args_owned);
-                crate::tools::run_process(cmd, timeout, cancel).await
+                cmd.env("ENTROPY_HOOK_REASON", reason.as_ref());
+                if let Some(stdin) = extra.stdin {
+                    cmd.env(
+                        "ENTROPY_TOOL_OUTPUT_TRUNCATED",
+                        if extra.stdin_truncated { "1" } else { "0" },
+                    );
+                    crate::tools::run_process_with_stdin(
+                        cmd,
+                        timeout,
+                        cancel,
+                        stdin.as_bytes().to_vec(),
+                    )
+                    .await
+                } else {
+                    crate::tools::run_process(cmd, timeout, cancel).await
+                }
             }
+            Err(_) if extra.stdin.is_some() => Err(
+                "rewrite hooks need a local or sandboxed command runner (stdin unsupported)"
+                    .to_string(),
+            ),
             Err(_) => {
-                let rendered = render_hook_command(hook, tool_name, path, raw_args);
+                let rendered = render_hook_command(hook, tool_name, path, raw_args, &reason);
                 self.runner.run(&rendered, timeout, cancel).await
             }
         }
@@ -800,19 +1119,21 @@ fn render_hook_command(
     tool_name: Option<&str>,
     path: Option<&str>,
     raw_args: Option<&str>,
+    reason: &str,
 ) -> String {
     let tool = strip_nul(tool_name.unwrap_or(""));
     let path_str = strip_nul(path.unwrap_or(""));
     let args_owned = truncate_hook_args(raw_args);
-    let body = interpolate_hook_template(&hook.command, &tool, &path_str, &args_owned);
+    let body = interpolate_hook_template(&hook.command, &tool, &path_str, &args_owned, reason);
     #[cfg(unix)]
     {
         format!(
-            "export ENTROPY_HOOK_EVENT={} ENTROPY_TOOL_NAME={} ENTROPY_TOOL_PATH={} ENTROPY_TOOL_ARGS={}; {}",
+            "export ENTROPY_HOOK_EVENT={} ENTROPY_TOOL_NAME={} ENTROPY_TOOL_PATH={} ENTROPY_TOOL_ARGS={} ENTROPY_HOOK_REASON={}; {}",
             crate::tools::shell_single_quote(hook.event.label()),
             crate::tools::shell_single_quote(&tool),
             crate::tools::shell_single_quote(&path_str),
             crate::tools::shell_single_quote(&args_owned),
+            crate::tools::shell_single_quote(reason),
             body
         )
     }
@@ -828,24 +1149,97 @@ fn render_hook_command(
                 .collect()
         };
         format!(
-            "set \"ENTROPY_HOOK_EVENT={}\" & set \"ENTROPY_TOOL_NAME={}\" & set \"ENTROPY_TOOL_PATH={}\" & set \"ENTROPY_TOOL_ARGS={}\" & ({})",
+            "set \"ENTROPY_HOOK_EVENT={}\" & set \"ENTROPY_TOOL_NAME={}\" & set \"ENTROPY_TOOL_PATH={}\" & set \"ENTROPY_TOOL_ARGS={}\" & set \"ENTROPY_HOOK_REASON={}\" & ({})",
             sanitize_cmd_env(hook.event.label()),
             sanitize_cmd_env(&tool),
             sanitize_cmd_env(&path_str),
             sanitize_cmd_env(&args_owned),
+            sanitize_cmd_env(reason),
             body
         )
     }
 }
 
-/// Single-pass shell-quote-aware `{{tool}}` / `{{path}}` / `{{args}}` / `{{prompt}}` substitution.
-fn interpolate_hook_template(template: &str, tool: &str, path: &str, args: &str) -> String {
+/// Single-pass shell-quote-aware `{{tool}}` / `{{path}}` / `{{args}}` / `{{prompt}}` /
+/// `{{reason}}` substitution.
+fn interpolate_hook_template(
+    template: &str,
+    tool: &str,
+    path: &str,
+    args: &str,
+    reason: &str,
+) -> String {
     crate::tools::interpolate_shell_template(template, |key| match key {
         "tool" => Some(tool.to_string()),
         "path" => Some(path.to_string()),
         "args" | "prompt" => Some(args.to_string()),
+        "reason" => Some(reason.to_string()),
         _ => None,
     })
+}
+
+/// Clips `s` to at most `max` bytes on a char boundary; returns `(slice, was_truncated)`.
+fn clip_bytes(s: &str, max: usize) -> (&str, bool) {
+    if s.len() <= max {
+        return (s, false);
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&s[..end], true)
+}
+
+/// Normalises a successful rewrite hook's output into a tool result: trailing newlines are
+/// trimmed, oversized output is clipped, and empty output becomes `(no output)`.
+fn normalize_rewrite_output(raw: &str) -> String {
+    let trimmed = raw.trim_end_matches(['\n', '\r']);
+    if trimmed.trim().is_empty() {
+        return "(no output)".to_string();
+    }
+    let (clipped, truncated) = clip_bytes(trimmed, MAX_REWRITE_OUTPUT_BYTES);
+    if truncated {
+        format!("{clipped}\n[rewrite hook output truncated]")
+    } else {
+        clipped.to_string()
+    }
+}
+
+fn withheld_notice(summary: &str) -> String {
+    format!("[withheld: post-tool rewrite hook failed ({summary})]")
+}
+
+/// Builds the bounded JSON context passed to `subagent-stop` hooks.
+pub fn subagent_stop_context(
+    id: &str,
+    role: &str,
+    mode: &str,
+    outcome: &str,
+    background: bool,
+    summary: &str,
+) -> String {
+    let (clipped, _) = clip_bytes(summary.trim(), MAX_NOTIFY_SUMMARY_BYTES);
+    serde_json::json!({
+        "id": id,
+        "role": role,
+        "mode": mode,
+        "outcome": outcome,
+        "background": background,
+        "summary": clipped,
+    })
+    .to_string()
+}
+
+/// Classifies a finished sub-agent's summary into a `subagent-stop` outcome label.
+pub fn subagent_outcome(summary: &str, cancelled: bool) -> &'static str {
+    let trimmed = summary.trim_start();
+    if cancelled || trimmed == crate::engine::NOT_RUN || trimmed.starts_with("Stopped by user") {
+        "cancelled"
+    } else if trimmed.starts_with("Error") || trimmed.starts_with("Sub-agent terminated") {
+        "error"
+    } else {
+        "completed"
+    }
 }
 
 fn hook_tail(output: &str) -> String {
@@ -923,6 +1317,8 @@ mod tests {
                 tools: vec!["bash".into()],
                 timeout_secs: Some(5),
                 enabled: true,
+                rewrite: false,
+                on_failure: HookFailurePolicy::Keep,
             },
             HookConfig {
                 event: HookEvent::PostEdit,
@@ -930,6 +1326,8 @@ mod tests {
                 tools: Vec::new(),
                 timeout_secs: Some(5),
                 enabled: true,
+                rewrite: false,
+                on_failure: HookFailurePolicy::Keep,
             },
         ];
         let hr = HookRunner::new(hooks, runner);
@@ -994,24 +1392,24 @@ mod tests {
         #[cfg(not(windows))]
         {
             assert_eq!(
-                interpolate_hook_template("eslint \"{{path}}\"", "edit", evil, ""),
+                interpolate_hook_template("eslint \"{{path}}\"", "edit", evil, "", ""),
                 "eslint 'a'\\''$(id)`id`\"b'"
             );
             assert_eq!(
-                interpolate_hook_template("echo \"Edited {{path}}\"", "edit", evil, ""),
+                interpolate_hook_template("echo \"Edited {{path}}\"", "edit", evil, "", ""),
                 "echo \"Edited \"'a'\\''$(id)`id`\"b'\"\""
             );
             assert_eq!(
-                interpolate_hook_template("notify-send 'Changed {{path}}'", "edit", evil, ""),
+                interpolate_hook_template("notify-send 'Changed {{path}}'", "edit", evil, "", ""),
                 "notify-send 'Changed a'\\''$(id)`id`\"b'"
             );
             assert_eq!(
-                interpolate_hook_template("tool \"--file={{path}}\"", "edit", evil, ""),
+                interpolate_hook_template("tool \"--file={{path}}\"", "edit", evil, "", ""),
                 "tool \"--file=\"'a'\\''$(id)`id`\"b'\"\""
             );
             // Second-order substitution must not re-scan substituted values for `{{tool}}`.
             assert_eq!(
-                interpolate_hook_template("echo {{path}}", "edit", "{{tool}}", ""),
+                interpolate_hook_template("echo {{path}}", "edit", "{{tool}}", "", ""),
                 "echo '{{tool}}'"
             );
         }
@@ -1025,7 +1423,7 @@ mod tests {
                 ("printf '%s' 'Changed {{path}}'", format!("Changed {evil}")),
                 ("printf '%s' \"--file={{path}}\"", format!("--file={evil}")),
             ] {
-                let cmd = interpolate_hook_template(tmpl, "edit", evil, "");
+                let cmd = interpolate_hook_template(tmpl, "edit", evil, "", "");
                 let out = std::process::Command::new("/bin/sh")
                     .args(["-c", &cmd])
                     .output()
@@ -1094,6 +1492,8 @@ mod tests {
             tools: vec!["bash".into()],
             timeout_secs: Some(5),
             enabled: true,
+            rewrite: false,
+            on_failure: HookFailurePolicy::Keep,
         }];
         let hr = HookRunner::new(hooks, Arc::clone(&runner) as Arc<dyn CommandRunner>);
 
@@ -1113,6 +1513,8 @@ mod tests {
             tools: vec!["bash".into()],
             timeout_secs: Some(10),
             enabled: true,
+            rewrite: false,
+            on_failure: HookFailurePolicy::Keep,
         }];
         let slow_hr = HookRunner::new(slow_hooks, runner);
         let (tx, rx) = watch::channel(false);
@@ -1152,12 +1554,15 @@ mod tests {
             tools: Vec::new(),
             timeout_secs: Some(5),
             enabled: true,
+            rewrite: false,
+            on_failure: HookFailurePolicy::Keep,
         };
         let rendered = render_hook_command(
             &hook,
             Some("ed\0it"),
             Some("src/a\0b.rs"),
             Some("{\"content\":\"hello\0world\"}"),
+            "",
         );
         assert!(!rendered.contains('\0'), "NUL leaked into command: {rendered:?}");
 
@@ -1200,6 +1605,8 @@ mod tests {
             tools: Vec::new(),
             timeout_secs: Some(5),
             enabled: true,
+            rewrite: false,
+            on_failure: HookFailurePolicy::Keep,
         }];
         let hr = HookRunner::new(hooks, runner);
         let paths: Vec<String> = (1..=6).map(|i| format!("file{i}.rs")).collect();
@@ -1274,6 +1681,8 @@ mod tests {
                 tools: Vec::new(),
                 timeout_secs: Some(5),
                 enabled: true,
+                rewrite: false,
+                on_failure: HookFailurePolicy::Keep,
             }],
             runner.clone(),
         );
@@ -1292,6 +1701,8 @@ mod tests {
                 tools: Vec::new(),
                 timeout_secs: Some(5),
                 enabled: true,
+                rewrite: false,
+                on_failure: HookFailurePolicy::Keep,
             }],
             runner.clone(),
         );
@@ -1310,6 +1721,8 @@ mod tests {
                 tools: Vec::new(),
                 timeout_secs: Some(5),
                 enabled: true,
+                rewrite: false,
+                on_failure: HookFailurePolicy::Keep,
             }],
             runner.clone(),
         );
@@ -1326,6 +1739,8 @@ mod tests {
                 tools: Vec::new(),
                 timeout_secs: Some(5),
                 enabled: true,
+                rewrite: false,
+                on_failure: HookFailurePolicy::Keep,
             }],
             runner,
         );
@@ -1355,6 +1770,8 @@ mod tests {
                 tools: vec!["*".into()],
                 timeout_secs: Some(5),
                 enabled: true,
+                rewrite: false,
+                on_failure: HookFailurePolicy::Keep,
             }],
             runner,
         );
@@ -1390,6 +1807,8 @@ mod tests {
                 tools: vec!["mcp__docs__search".into()],
                 timeout_secs: Some(5),
                 enabled: true,
+                rewrite: false,
+                on_failure: HookFailurePolicy::Keep,
             }],
             Arc::new(LocalShellRunner::new(&dir)),
         );
@@ -1401,5 +1820,294 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn unique_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-hooks-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn rewrite_hook(command: &str, on_failure: HookFailurePolicy) -> HookConfig {
+        let mut h = HookConfig::new(HookEvent::PostTool, command);
+        h.rewrite = true;
+        h.on_failure = on_failure;
+        h.timeout_secs = Some(5);
+        h
+    }
+
+    #[test]
+    fn parses_new_events_and_rewrite_options() {
+        #[derive(Deserialize)]
+        struct Wrap {
+            hooks: Vec<HookConfig>,
+        }
+        let parsed: Wrap = toml::from_str(
+            r#"
+            [[hooks]]
+            event = "post-tool"
+            command = "redact"
+            rewrite = true
+            on_failure = "block"
+
+            [[hooks]]
+            event = "needs-input"
+            command = "notify-send hi"
+
+            [[hooks]]
+            event = "interrupt"
+            command = "true"
+
+            [[hooks]]
+            event = "subagent-stop"
+            command = "true"
+            tools = ["Explore"]
+            "#,
+        )
+        .unwrap();
+        assert!(parsed.hooks[0].rewrite);
+        assert_eq!(parsed.hooks[0].on_failure, HookFailurePolicy::Block);
+        assert_eq!(parsed.hooks[1].event, HookEvent::NeedsInput);
+        assert!(!parsed.hooks[1].rewrite);
+        assert_eq!(parsed.hooks[1].on_failure, HookFailurePolicy::Keep);
+        assert_eq!(parsed.hooks[2].event.label(), "interrupt");
+        assert_eq!(parsed.hooks[3].event.label(), "subagent-stop");
+        assert!(parsed.hooks[3].matches(HookEvent::SubagentStop, Some("Explore")));
+        assert!(!parsed.hooks[3].matches(HookEvent::SubagentStop, Some("Verify")));
+        // Defaults stay out of serialized configs.
+        let ser = toml::to_string(&parsed.hooks[1]).unwrap();
+        assert!(
+            !ser.contains("rewrite") && !ser.contains("on_failure"),
+            "{ser}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rewrite_hook_fails_closed_when_already_cancelled() {
+        let dir = unique_dir("rewrite-cancelled");
+        let runner: Arc<dyn CommandRunner> = Arc::new(LocalShellRunner::new(&dir));
+        let (tx, rx) = watch::channel(false);
+        tx.send(true).unwrap();
+
+        // A blocking redaction hook that never got to run must not hand back the raw output.
+        let hr = HookRunner::new(
+            vec![rewrite_hook("cat", HookFailurePolicy::Block)],
+            runner.clone(),
+        );
+        let out = hr
+            .run_post_tool_with_output("read", None, None, "SECRET", rx.clone())
+            .await;
+        let withheld = out.rewritten.unwrap();
+        assert!(
+            withheld.starts_with("[withheld:") && !withheld.contains("SECRET"),
+            "{withheld}"
+        );
+
+        // A `read`-scoped redaction hook also covers `batch` (which can chain reads).
+        let mut scoped = rewrite_hook("cat", HookFailurePolicy::Block);
+        scoped.tools = vec!["read".into()];
+        assert!(scoped.matches_rewrite("batch") && scoped.matches_rewrite("read"));
+        assert!(!scoped.matches_rewrite("bash"));
+        let hr = HookRunner::new(vec![scoped], runner.clone());
+        assert!(hr.has_rewrite_for_tool("batch"));
+
+        // `keep` hooks keep their documented best-effort behaviour.
+        let hr = HookRunner::new(
+            vec![rewrite_hook("cat", HookFailurePolicy::Keep)],
+            runner.clone(),
+        );
+        let out = hr
+            .run_post_tool_with_output("read", None, None, "SECRET", rx.clone())
+            .await;
+        assert_eq!(out.rewritten, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rewrite_hook_replaces_output_chains_and_handles_failures() {
+        let dir = unique_dir("rewrite");
+        let runner: Arc<dyn CommandRunner> = Arc::new(LocalShellRunner::new(&dir));
+        let (_tx, rx) = watch::channel(false);
+
+        // Chained rewrites: each hook sees the previous output; diagnostic hooks still append.
+        let hr = HookRunner::new(
+            vec![
+                rewrite_hook("tr a-z A-Z", HookFailurePolicy::Keep),
+                rewrite_hook("sed 's/SECRET/[REDACTED]/'", HookFailurePolicy::Keep),
+                {
+                    let mut h = HookConfig::new(HookEvent::PostTool, "echo lint-failed; exit 3");
+                    h.tools = vec!["bash".into()];
+                    h
+                },
+            ],
+            runner.clone(),
+        );
+        assert!(hr.has_rewrite_for_tool("bash"));
+        let out = hr
+            .run_post_tool_with_output("bash", None, Some("{}"), "my secret value\n", rx.clone())
+            .await;
+        assert_eq!(out.rewritten.as_deref(), Some("MY [REDACTED] VALUE"));
+        assert!(
+            out.notes
+                .as_deref()
+                .is_some_and(|n| n.contains("lint-failed"))
+        );
+        // Legacy entry point skips rewrite hooks entirely.
+        let legacy = hr
+            .run_post_tool_with_args("bash", None, Some("{}"), rx.clone())
+            .await
+            .unwrap();
+        assert!(legacy.contains("lint-failed") && !legacy.contains("REDACTED"));
+
+        // `keep`: original output survives, diagnostic tail appended.
+        let hr = HookRunner::new(
+            vec![rewrite_hook(
+                "echo boom >&2; exit 1",
+                HookFailurePolicy::Keep,
+            )],
+            runner.clone(),
+        );
+        let out = hr
+            .run_post_tool_with_output("read", None, None, "original", rx.clone())
+            .await;
+        assert_eq!(out.rewritten, None);
+        let notes = out.notes.unwrap();
+        assert!(
+            notes.contains("original output kept") && notes.contains("boom"),
+            "{notes}"
+        );
+
+        // `block`: output withheld, no tail (it could echo unredacted text), later hooks skipped.
+        let hr = HookRunner::new(
+            vec![
+                rewrite_hook("cat; exit 2", HookFailurePolicy::Block),
+                rewrite_hook("cat", HookFailurePolicy::Keep),
+            ],
+            runner.clone(),
+        );
+        let out = hr
+            .run_post_tool_with_output("read", None, None, "SECRET", rx.clone())
+            .await;
+        let withheld = out.rewritten.unwrap();
+        assert!(
+            withheld.starts_with("[withheld:") && !withheld.contains("SECRET"),
+            "{withheld}"
+        );
+        assert_eq!(out.notes, None);
+
+        // Timeout under `block` also fails closed.
+        let mut slow = rewrite_hook("sleep 5", HookFailurePolicy::Block);
+        slow.timeout_secs = Some(1);
+        let hr = HookRunner::new(vec![slow], runner.clone());
+        let out = hr
+            .run_post_tool_with_output("read", None, None, "SECRET", rx.clone())
+            .await;
+        assert!(out.rewritten.unwrap().starts_with("[withheld:"));
+
+        // Empty output becomes a placeholder; oversized input is clipped and flagged.
+        let hr = HookRunner::new(
+            vec![rewrite_hook(
+                "wc -c | tr -d ' '; echo \"t=$ENTROPY_TOOL_OUTPUT_TRUNCATED\"",
+                HookFailurePolicy::Keep,
+            )],
+            runner.clone(),
+        );
+        let big = "x".repeat(MAX_REWRITE_INPUT_BYTES + 10);
+        let out = hr
+            .run_post_tool_with_output("read", None, None, &big, rx.clone())
+            .await;
+        assert_eq!(
+            out.rewritten.as_deref(),
+            Some(format!("{MAX_REWRITE_INPUT_BYTES}\nt=1").as_str())
+        );
+        let hr = HookRunner::new(
+            vec![rewrite_hook("cat >/dev/null", HookFailurePolicy::Keep)],
+            runner,
+        );
+        let out = hr
+            .run_post_tool_with_output("read", None, None, "data", rx)
+            .await;
+        assert_eq!(out.rewritten.as_deref(), Some("(no output)"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_notify_runs_detached_with_reason_and_context() {
+        let dir = unique_dir("notify");
+        let log = dir.join("notify.log");
+        let runner: Arc<dyn CommandRunner> = Arc::new(LocalShellRunner::new(&dir));
+        let mut needs = HookConfig::new(
+            HookEvent::NeedsInput,
+            format!(
+                "printf '%s|%s|%s|%s\\n' \"$ENTROPY_HOOK_EVENT\" \"$ENTROPY_HOOK_REASON\" \"$ENTROPY_TOOL_NAME\" \"$ENTROPY_TOOL_ARGS\" >> '{}'",
+                log.display()
+            ),
+        );
+        needs.tools = vec!["bash".into()];
+        let interrupt = HookConfig::new(
+            HookEvent::Interrupt,
+            format!("echo interrupted {{{{reason}}}} >> '{}'", log.display()),
+        );
+        let hr = HookRunner::new(vec![needs, interrupt], runner);
+
+        // Tool filter mismatch: nothing spawned.
+        assert!(
+            hr.spawn_notify(HookEvent::NeedsInput, Some("edit"), "approval", "{}".into())
+                .is_none()
+        );
+        hr.spawn_notify(
+            HookEvent::NeedsInput,
+            Some("bash"),
+            "approval",
+            r#"{"tool":"bash"}"#.into(),
+        )
+        .unwrap()
+        .await
+        .unwrap();
+        hr.spawn_notify(HookEvent::Interrupt, None, "user", "{}".into())
+            .unwrap()
+            .await
+            .unwrap();
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            logged,
+            "needs-input|approval|bash|{\"tool\":\"bash\"}\ninterrupted user\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subagent_stop_context_and_outcome_are_bounded() {
+        assert_eq!(subagent_outcome("All good", false), "completed");
+        assert_eq!(subagent_outcome("All good", true), "cancelled");
+        assert_eq!(subagent_outcome("Error: model failed", false), "error");
+        assert_eq!(subagent_outcome(crate::engine::NOT_RUN, false), "cancelled");
+        let ctx = subagent_stop_context(
+            "s1",
+            "Explore",
+            "read_only",
+            "completed",
+            true,
+            &"y".repeat(10_000),
+        );
+        let v: serde_json::Value = serde_json::from_str(&ctx).unwrap();
+        assert_eq!(v["role"], "Explore");
+        assert_eq!(v["background"], true);
+        assert_eq!(
+            v["summary"].as_str().unwrap().len(),
+            MAX_NOTIFY_SUMMARY_BYTES
+        );
     }
 }

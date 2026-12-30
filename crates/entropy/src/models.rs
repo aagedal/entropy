@@ -31,6 +31,42 @@ pub struct RequestOverrides {
     /// `HTTP-Referer`, `X-Title`). Reserved hop-by-hop transport headers are ignored.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
+    /// Per-reasoning-effort sampling overrides (`[profiles.<name>.sampling_by_effort.<level>]`),
+    /// layered over `temperature` / `top_p` / `extra_body` whenever the effective effort of a
+    /// request (including `first_step_effort`) equals that level.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sampling_by_effort: BTreeMap<ReasoningEffort, SamplingOverrides>,
+}
+
+/// Sampling parameters applied for one reasoning effort level (see
+/// [`RequestOverrides::sampling_by_effort`]).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SamplingOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    /// Extra top-level request fields (e.g. `top_k`, `min_p`) merged over the base `extra_body`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_body: BTreeMap<String, Value>,
+}
+
+impl SamplingOverrides {
+    pub fn is_empty(&self) -> bool {
+        self.temperature.is_none() && self.top_p.is_none() && self.extra_body.is_empty()
+    }
+
+    fn merge_from(&mut self, other: &Self) {
+        if let Some(t) = other.temperature.filter(|v| v.is_finite()) {
+            self.temperature = Some(t);
+        }
+        if let Some(p) = other.top_p.filter(|v| v.is_finite()) {
+            self.top_p = Some(p);
+        }
+        for (k, v) in &other.extra_body {
+            self.extra_body.insert(k.clone(), v.clone());
+        }
+    }
 }
 
 impl std::fmt::Debug for RequestOverrides {
@@ -41,6 +77,7 @@ impl std::fmt::Debug for RequestOverrides {
             .field("top_p", &self.top_p)
             .field("extra_body", &self.extra_body)
             .field("header_keys", &header_keys)
+            .field("sampling_by_effort", &self.sampling_by_effort)
             .finish()
     }
 }
@@ -51,6 +88,36 @@ impl RequestOverrides {
             && self.top_p.is_none()
             && self.extra_body.is_empty()
             && self.headers.is_empty()
+            && self.sampling_by_effort.values().all(SamplingOverrides::is_empty)
+    }
+
+    /// Effective `(temperature, top_p, extra_body)` for a request at `effort`: the matching
+    /// `sampling_by_effort` level (if any) layered over the base overrides.
+    pub fn sampling_for_effort(
+        &self,
+        effort: ReasoningEffort,
+    ) -> (Option<f64>, Option<f64>, std::borrow::Cow<'_, BTreeMap<String, Value>>) {
+        let Some(level) = self.sampling_by_effort.get(&effort) else {
+            return (
+                self.temperature,
+                self.top_p,
+                std::borrow::Cow::Borrowed(&self.extra_body),
+            );
+        };
+        let extra_body = if level.extra_body.is_empty() {
+            std::borrow::Cow::Borrowed(&self.extra_body)
+        } else {
+            let mut merged = self.extra_body.clone();
+            for (k, v) in &level.extra_body {
+                merged.insert(k.clone(), v.clone());
+            }
+            std::borrow::Cow::Owned(merged)
+        };
+        (
+            level.temperature.filter(|t| t.is_finite()).or(self.temperature),
+            level.top_p.filter(|p| p.is_finite()).or(self.top_p),
+            extra_body,
+        )
     }
 
     /// Returns `true` if any configured custom HTTP header carries a non-empty authentication
@@ -74,6 +141,12 @@ impl RequestOverrides {
         for (k, v) in &other.headers {
             self.headers.insert(k.clone(), v.clone());
         }
+        for (effort, level) in &other.sampling_by_effort {
+            self.sampling_by_effort
+                .entry(*effort)
+                .or_default()
+                .merge_from(level);
+        }
     }
 }
 
@@ -85,7 +158,9 @@ impl RequestOverrides {
 /// - [`ReasoningEffort::Low`] / [`ReasoningEffort::Medium`] / [`ReasoningEffort::High`] /
 ///   [`ReasoningEffort::XHigh`] configure native thinking budgets across OpenAI Completions,
 ///   Anthropic Messages, Google GenAI, and OpenAI Responses (including `llama.cpp` chat templates).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReasoningEffort {
     #[default]
@@ -234,6 +309,12 @@ pub enum ModelLoadStatus {
     Loaded,
     Loading,
     Unloaded,
+    /// Loaded instance put to sleep by the router (woken transparently by the next request).
+    Sleeping,
+    /// Model files are still being downloaded by the router.
+    Downloading,
+    /// The last load attempt failed (`status.failed: true`).
+    Failed,
 }
 
 impl ModelLoadStatus {
@@ -242,8 +323,23 @@ impl ModelLoadStatus {
             "loaded" | "ready" => Some(Self::Loaded),
             "loading" => Some(Self::Loading),
             "unloaded" | "not_loaded" | "available" => Some(Self::Unloaded),
+            "sleeping" => Some(Self::Sleeping),
+            "downloading" => Some(Self::Downloading),
+            "failed" => Some(Self::Failed),
             _ => None,
         }
+    }
+
+    /// Parses a router `status` field: either a bare string or llama-server's
+    /// `{"value": "...", "failed": bool}` object (a failed flag overrides the value).
+    pub fn from_status_value(status: &Value) -> Option<Self> {
+        if status["failed"].as_bool() == Some(true) {
+            return Some(Self::Failed);
+        }
+        status["value"]
+            .as_str()
+            .or_else(|| status.as_str())
+            .and_then(Self::parse)
     }
 
     pub fn label(self) -> &'static str {
@@ -251,16 +347,26 @@ impl ModelLoadStatus {
             Self::Loaded => "loaded",
             Self::Loading => "loading",
             Self::Unloaded => "unloaded",
+            Self::Sleeping => "sleeping",
+            Self::Downloading => "downloading",
+            Self::Failed => "failed",
         }
     }
 
-    /// Sort priority: loaded first, then loading, then unloaded.
+    /// Sort priority: loaded/sleeping first, then loading, then unloaded, then unusable states.
     pub fn sort_rank(self) -> u8 {
         match self {
-            Self::Loaded => 0,
+            Self::Loaded | Self::Sleeping => 0,
             Self::Loading => 1,
             Self::Unloaded => 2,
+            Self::Downloading | Self::Failed => 3,
         }
+    }
+
+    /// Whether selecting this model should ask a router to load it ahead of the first request
+    /// (needed when `llama-server` runs with `--no-models-autoload`).
+    pub fn wants_router_load(self) -> bool {
+        matches!(self, Self::Unloaded | Self::Failed)
     }
 }
 
@@ -1165,9 +1271,8 @@ impl ModelInfo {
             return (load_tier, explicit);
         }
         let load_tier = match self.load_status {
-            Some(ModelLoadStatus::Loaded) => 0,
-            Some(ModelLoadStatus::Loading) => 1,
-            Some(ModelLoadStatus::Unloaded) | None => 2,
+            Some(status) => status.sort_rank(),
+            None => 2,
         };
         let label_lower = self
             .label
@@ -1490,6 +1595,50 @@ pub async fn fetch_models_for_wire_with_headers_and_timeout(
     Ok(parsed.into_iter().map(|(m, _)| m).collect())
 }
 
+/// Returns the `llama-server` router `POST /models/load` URL for an OpenAI-compatible base URL
+/// (router management endpoints live beside `/v1`, not under it).
+pub fn router_load_url(base_url: &str) -> String {
+    let root = strip_explicit_endpoint_root(base_url);
+    let root = root.trim_end_matches('/');
+    let server_root = root.strip_suffix("/v1").unwrap_or(root);
+    format!("{server_root}/models/load")
+}
+
+/// Asks a `llama-server` router to load `model` (`POST /models/load`), so selecting an unloaded
+/// model works even when the router runs with `--no-models-autoload`. Best-effort: callers
+/// should ignore errors (single-model servers return 404).
+pub async fn request_router_model_load(
+    base_url: &str,
+    api_key: &str,
+    custom_headers: &BTreeMap<String, String>,
+    model: &str,
+) -> anyhow::Result<()> {
+    let url = router_load_url(base_url);
+    let client = crate::wire::http_client();
+    let req = client
+        .post(&url)
+        .timeout(Duration::from_secs(10))
+        .json(&serde_json::json!({ "model": model }));
+    let req = crate::wire::apply_request_auth_and_headers(
+        req,
+        &url,
+        api_key,
+        Some(WireProtocol::OpenAiCompletions),
+        custom_headers,
+    );
+    let safe_url = crate::wire::redact_url_for_dump(&url);
+    let resp = req
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .with_context(|| format!("couldn't reach {safe_url}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        bail!("POST {safe_url} returned {status}");
+    }
+    Ok(())
+}
+
 /// Parses Ollama's `GET /api/ps` payload (`{"models": [{"model": "...", "context_length": N}]}`)
 /// into a map of model ID -> active loaded context length.
 pub fn parse_ollama_ps_contexts(body: &Value) -> std::collections::HashMap<String, u64> {
@@ -1715,10 +1864,14 @@ fn parse_models_response_with_flags(body: &Value) -> Vec<(ModelInfo, bool)> {
             continue;
         };
         let id = raw_id.strip_prefix("models/").unwrap_or(raw_id);
-        let load_status = item["status"]["value"]
+        // Router entries for paused/interrupted downloads (`incomplete`) can't serve requests.
+        let raw_status = item["status"]["value"]
             .as_str()
-            .or_else(|| item["status"].as_str())
-            .and_then(ModelLoadStatus::parse);
+            .or_else(|| item["status"].as_str());
+        if raw_status.is_some_and(|s| s.trim().eq_ignore_ascii_case("incomplete")) {
+            continue;
+        }
+        let load_status = ModelLoadStatus::from_status_value(&item["status"]);
         // Filter out non-chat auxiliary GGUFs/models (multimodal projectors, embeddings,
         // rerankers, Whisper/TTS audio models) unless the user explicitly has one loaded.
         if load_status != Some(ModelLoadStatus::Loaded) && is_non_chat_model_id(id) {
@@ -1839,15 +1992,148 @@ pub struct ModelPricing {
     pub output_per_mtok: f64,
     pub cache_read_per_mtok: f64,
     pub cache_write_per_mtok: f64,
+    /// Optional higher rate applied to a whole request once its prompt grows past a size
+    /// threshold (e.g. Gemini Pro above 200k input tokens).
+    pub long_context: Option<LongContextPricing>,
+}
+
+/// Long-context price tier: every token of a request whose prompt (total input, cached reads and
+/// cache writes included) exceeds `above_tokens` is billed at these rates instead of the base ones.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LongContextPricing {
+    pub above_tokens: u64,
+    pub input_per_mtok: f64,
+    pub output_per_mtok: f64,
+    pub cache_read_per_mtok: f64,
+    pub cache_write_per_mtok: f64,
+}
+
+/// Token counts of one or more requests, used for split (base vs long-context) cost estimates.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsageTokens {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cached_tokens: u64,
+    pub cache_write_tokens: u64,
+}
+
+impl From<crate::TokenUsage> for UsageTokens {
+    fn from(u: crate::TokenUsage) -> Self {
+        Self {
+            prompt_tokens: u.prompt_tokens,
+            completion_tokens: u.completion_tokens,
+            cached_tokens: u.cached_tokens,
+            cache_write_tokens: u.cache_write_tokens,
+        }
+    }
+}
+
+impl UsageTokens {
+    pub fn saturating_sub(self, other: Self) -> Self {
+        Self {
+            prompt_tokens: self.prompt_tokens.saturating_sub(other.prompt_tokens),
+            completion_tokens: self.completion_tokens.saturating_sub(other.completion_tokens),
+            cached_tokens: self.cached_tokens.saturating_sub(other.cached_tokens),
+            cache_write_tokens: self.cache_write_tokens.saturating_sub(other.cache_write_tokens),
+        }
+    }
+
+    pub fn saturating_add(self, other: Self) -> Self {
+        Self {
+            prompt_tokens: self.prompt_tokens.saturating_add(other.prompt_tokens),
+            completion_tokens: self.completion_tokens.saturating_add(other.completion_tokens),
+            cached_tokens: self.cached_tokens.saturating_add(other.cached_tokens),
+            cache_write_tokens: self.cache_write_tokens.saturating_add(other.cache_write_tokens),
+        }
+    }
+
+    pub fn is_zero(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl ModelPricing {
-    /// Computes estimated USD cost from token counts.
+    /// Flat pricing with no long-context tier.
+    pub const fn flat(input: f64, output: f64, cache_read: f64, cache_write: f64) -> Self {
+        Self {
+            input_per_mtok: input,
+            output_per_mtok: output,
+            cache_read_per_mtok: cache_read,
+            cache_write_per_mtok: cache_write,
+            long_context: None,
+        }
+    }
+
+    /// Adds a long-context tier above `above_tokens` prompt tokens. Cache rates scale with the
+    /// input rate (a model whose cached reads cost 10% of input keeps that ratio in the tier).
+    pub fn with_long_context(mut self, above_tokens: u64, input: f64, output: f64) -> Self {
+        let scale = |base: f64| {
+            if self.input_per_mtok > 0.0 {
+                base * input / self.input_per_mtok
+            } else {
+                input
+            }
+        };
+        self.long_context = Some(LongContextPricing {
+            above_tokens,
+            input_per_mtok: input,
+            output_per_mtok: output,
+            cache_read_per_mtok: scale(self.cache_read_per_mtok),
+            cache_write_per_mtok: scale(self.cache_write_per_mtok),
+        });
+        self
+    }
+
+    /// Prompt size above which requests are billed at the long-context tier, if any.
+    pub fn long_context_threshold(&self) -> Option<u64> {
+        self.long_context.map(|t| t.above_tokens)
+    }
+
+    /// `true` when a request with `prompt_tokens` of input is billed at the long-context tier.
+    pub fn is_long_context_request(&self, prompt_tokens: u64) -> bool {
+        self.long_context_threshold()
+            .is_some_and(|above| prompt_tokens > above)
+    }
+
+    /// The flat rates that apply to a request with `prompt_tokens` of input.
+    pub fn rates_for_prompt(self, prompt_tokens: u64) -> Self {
+        match self.long_context {
+            Some(t) if prompt_tokens > t.above_tokens => Self::flat(
+                t.input_per_mtok,
+                t.output_per_mtok,
+                t.cache_read_per_mtok,
+                t.cache_write_per_mtok,
+            ),
+            _ => Self {
+                long_context: None,
+                ..self
+            },
+        }
+    }
+
+    fn flat_cost(self, u: UsageTokens) -> f64 {
+        let uncached_input = u
+            .prompt_tokens
+            .saturating_sub(u.cached_tokens)
+            .saturating_sub(u.cache_write_tokens);
+        (uncached_input as f64 * self.input_per_mtok
+            + u.cached_tokens as f64 * self.cache_read_per_mtok
+            + u.cache_write_tokens as f64 * self.cache_write_per_mtok
+            + u.completion_tokens as f64 * self.output_per_mtok)
+            / 1_000_000.0
+    }
+
+    /// Computes the estimated USD cost of **one request**.
     ///
     /// `prompt_tokens` is treated as total input tokens (including `cached_tokens` and
     /// `cache_write_tokens` when reported). Uncached input tokens are billed at
     /// `input_per_mtok`, cached reads at `cache_read_per_mtok`, cache writes at
-    /// `cache_write_per_mtok`, and `completion_tokens` at `output_per_mtok`.
+    /// `cache_write_per_mtok`, and `completion_tokens` at `output_per_mtok`. When the prompt
+    /// exceeds the long-context threshold, the whole request uses the tier's rates.
+    ///
+    /// Summed usage from several requests must go through [`Self::cost_usd_split`] instead, so
+    /// many small requests never add up to a false long-context charge.
     pub fn cost_usd(
         self,
         prompt_tokens: u64,
@@ -1855,14 +2141,35 @@ impl ModelPricing {
         cached_tokens: u64,
         cache_write_tokens: u64,
     ) -> f64 {
-        let uncached_input = prompt_tokens
-            .saturating_sub(cached_tokens)
-            .saturating_sub(cache_write_tokens);
-        (uncached_input as f64 * self.input_per_mtok
-            + cached_tokens as f64 * self.cache_read_per_mtok
-            + cache_write_tokens as f64 * self.cache_write_per_mtok
-            + completion_tokens as f64 * self.output_per_mtok)
-            / 1_000_000.0
+        self.rates_for_prompt(prompt_tokens).flat_cost(UsageTokens {
+            prompt_tokens,
+            completion_tokens,
+            cached_tokens,
+            cache_write_tokens,
+        })
+    }
+
+    /// Computes the estimated USD cost of summed usage, where `long_context` is the part of
+    /// `total` that came from requests billed at the long-context tier.
+    pub fn cost_usd_split(self, total: UsageTokens, long_context: UsageTokens) -> f64 {
+        let base = Self {
+            long_context: None,
+            ..self
+        };
+        let normal = total.saturating_sub(long_context);
+        match self.long_context {
+            Some(t) => {
+                base.flat_cost(normal)
+                    + Self::flat(
+                        t.input_per_mtok,
+                        t.output_per_mtok,
+                        t.cache_read_per_mtok,
+                        t.cache_write_per_mtok,
+                    )
+                    .flat_cost(long_context)
+            }
+            None => base.flat_cost(total),
+        }
     }
 }
 
@@ -2189,103 +2496,173 @@ pub fn estimate_model_pricing(model: &str, is_local: bool) -> Option<ModelPricin
     // Strip optional gateway prefix (e.g. `anthropic/claude-sonnet-4.5` -> `claude-sonnet-4.5`).
     let m = normalized.rsplit('/').next().unwrap_or(&normalized);
 
+    if let Some(tiered) = long_context_tiered_pricing(m) {
+        return Some(tiered);
+    }
+
     let pricing = if m.contains("claude") {
         if m.contains("opus-4-5") || m.contains("opus-4.5") || m.contains("opus-4-6") || m.contains("opus-4.6") {
-            ModelPricing { input_per_mtok: 5.0, output_per_mtok: 25.0, cache_read_per_mtok: 0.50, cache_write_per_mtok: 6.25 }
+            ModelPricing::flat(5.0, 25.0, 0.50, 6.25)
         } else if m.contains("opus") {
-            ModelPricing { input_per_mtok: 15.0, output_per_mtok: 75.0, cache_read_per_mtok: 1.50, cache_write_per_mtok: 18.75 }
+            ModelPricing::flat(15.0, 75.0, 1.50, 18.75)
         } else if m.contains("haiku-4") || m.contains("haiku-4.5") || m.contains("haiku-4-5") {
-            ModelPricing { input_per_mtok: 1.0, output_per_mtok: 5.0, cache_read_per_mtok: 0.10, cache_write_per_mtok: 1.25 }
+            ModelPricing::flat(1.0, 5.0, 0.10, 1.25)
         } else if m.contains("haiku") {
-            ModelPricing { input_per_mtok: 0.80, output_per_mtok: 4.0, cache_read_per_mtok: 0.08, cache_write_per_mtok: 1.0 }
+            ModelPricing::flat(0.80, 4.0, 0.08, 1.0)
         } else {
             // Sonnet 3.5 / 3.7 / 4 / 4.5 / 4.6
-            ModelPricing { input_per_mtok: 3.0, output_per_mtok: 15.0, cache_read_per_mtok: 0.30, cache_write_per_mtok: 3.75 }
+            ModelPricing::flat(3.0, 15.0, 0.30, 3.75)
         }
     } else if m.starts_with("gpt-6") || m.contains("gpt-6") {
         if m.contains("nano") {
-            ModelPricing { input_per_mtok: 0.10, output_per_mtok: 0.60, cache_read_per_mtok: 0.01, cache_write_per_mtok: 0.10 }
+            ModelPricing::flat(0.10, 0.60, 0.01, 0.10)
         } else if m.contains("mini") || m.contains("luna") {
-            ModelPricing { input_per_mtok: 0.30, output_per_mtok: 2.40, cache_read_per_mtok: 0.03, cache_write_per_mtok: 0.30 }
+            ModelPricing::flat(0.30, 2.40, 0.03, 0.30)
         } else {
-            ModelPricing { input_per_mtok: 1.50, output_per_mtok: 12.0, cache_read_per_mtok: 0.15, cache_write_per_mtok: 1.50 }
+            ModelPricing::flat(1.50, 12.0, 0.15, 1.50)
         }
     } else if m.starts_with("gpt-5") || m.contains("gpt-5") {
         if m.contains("nano") {
-            ModelPricing { input_per_mtok: 0.05, output_per_mtok: 0.40, cache_read_per_mtok: 0.005, cache_write_per_mtok: 0.05 }
+            ModelPricing::flat(0.05, 0.40, 0.005, 0.05)
         } else if m.contains("mini") {
-            ModelPricing { input_per_mtok: 0.25, output_per_mtok: 2.0, cache_read_per_mtok: 0.025, cache_write_per_mtok: 0.25 }
+            ModelPricing::flat(0.25, 2.0, 0.025, 0.25)
         } else {
-            ModelPricing { input_per_mtok: 1.25, output_per_mtok: 10.0, cache_read_per_mtok: 0.125, cache_write_per_mtok: 1.25 }
+            ModelPricing::flat(1.25, 10.0, 0.125, 1.25)
         }
     } else if m.contains("gpt-4.1") {
         if m.contains("nano") {
-            ModelPricing { input_per_mtok: 0.10, output_per_mtok: 0.40, cache_read_per_mtok: 0.025, cache_write_per_mtok: 0.10 }
+            ModelPricing::flat(0.10, 0.40, 0.025, 0.10)
         } else if m.contains("mini") {
-            ModelPricing { input_per_mtok: 0.40, output_per_mtok: 1.60, cache_read_per_mtok: 0.10, cache_write_per_mtok: 0.40 }
+            ModelPricing::flat(0.40, 1.60, 0.10, 0.40)
         } else {
-            ModelPricing { input_per_mtok: 2.0, output_per_mtok: 8.0, cache_read_per_mtok: 0.50, cache_write_per_mtok: 2.0 }
+            ModelPricing::flat(2.0, 8.0, 0.50, 2.0)
         }
     } else if m.contains("gpt-4o") {
         if m.contains("mini") {
-            ModelPricing { input_per_mtok: 0.15, output_per_mtok: 0.60, cache_read_per_mtok: 0.075, cache_write_per_mtok: 0.15 }
+            ModelPricing::flat(0.15, 0.60, 0.075, 0.15)
         } else {
-            ModelPricing { input_per_mtok: 2.50, output_per_mtok: 10.0, cache_read_per_mtok: 1.25, cache_write_per_mtok: 2.50 }
+            ModelPricing::flat(2.50, 10.0, 1.25, 2.50)
         }
     } else if m.starts_with("o4-mini") {
-        ModelPricing { input_per_mtok: 1.10, output_per_mtok: 4.40, cache_read_per_mtok: 0.275, cache_write_per_mtok: 1.10 }
+        ModelPricing::flat(1.10, 4.40, 0.275, 1.10)
     } else if m.starts_with("o3") {
-        ModelPricing { input_per_mtok: 2.0, output_per_mtok: 8.0, cache_read_per_mtok: 0.50, cache_write_per_mtok: 2.0 }
+        ModelPricing::flat(2.0, 8.0, 0.50, 2.0)
     } else if m.contains("gemini-3") || m.contains("gemini-4") {
         if m.contains("flash") {
-            ModelPricing { input_per_mtok: 0.30, output_per_mtok: 2.50, cache_read_per_mtok: 0.075, cache_write_per_mtok: 0.30 }
+            ModelPricing::flat(0.30, 2.50, 0.075, 0.30)
         } else {
-            ModelPricing { input_per_mtok: 1.25, output_per_mtok: 10.0, cache_read_per_mtok: 0.3125, cache_write_per_mtok: 1.25 }
+            ModelPricing::flat(1.25, 10.0, 0.3125, 1.25)
         }
     } else if m.contains("gemini-2.5-pro") {
-        ModelPricing { input_per_mtok: 1.25, output_per_mtok: 10.0, cache_read_per_mtok: 0.3125, cache_write_per_mtok: 1.25 }
+        ModelPricing::flat(1.25, 10.0, 0.3125, 1.25)
     } else if m.contains("gemini-2.5-flash") {
-        ModelPricing { input_per_mtok: 0.30, output_per_mtok: 2.50, cache_read_per_mtok: 0.075, cache_write_per_mtok: 0.30 }
+        ModelPricing::flat(0.30, 2.50, 0.075, 0.30)
     } else if m.contains("gemini-2.0-flash") {
-        ModelPricing { input_per_mtok: 0.10, output_per_mtok: 0.40, cache_read_per_mtok: 0.025, cache_write_per_mtok: 0.10 }
+        ModelPricing::flat(0.10, 0.40, 0.025, 0.10)
     } else if m.contains("deepseek-v4-pro") {
-        ModelPricing { input_per_mtok: 0.55, output_per_mtok: 2.19, cache_read_per_mtok: 0.055, cache_write_per_mtok: 0.55 }
+        ModelPricing::flat(0.55, 2.19, 0.055, 0.55)
     } else if m.contains("deepseek-v4-flash") || m.contains("deepseek-v4") {
-        ModelPricing { input_per_mtok: 0.27, output_per_mtok: 1.10, cache_read_per_mtok: 0.027, cache_write_per_mtok: 0.27 }
+        ModelPricing::flat(0.27, 1.10, 0.027, 0.27)
     } else if m.contains("deepseek-reasoner") || m.contains("deepseek-r1") {
-        ModelPricing { input_per_mtok: 0.55, output_per_mtok: 2.19, cache_read_per_mtok: 0.14, cache_write_per_mtok: 0.55 }
+        ModelPricing::flat(0.55, 2.19, 0.14, 0.55)
     } else if m.contains("deepseek") {
-        ModelPricing { input_per_mtok: 0.27, output_per_mtok: 1.10, cache_read_per_mtok: 0.07, cache_write_per_mtok: 0.27 }
+        ModelPricing::flat(0.27, 1.10, 0.07, 0.27)
     } else if m.contains("grok-4") {
         if m.contains("fast") || m.contains("mini") {
-            ModelPricing { input_per_mtok: 0.20, output_per_mtok: 0.50, cache_read_per_mtok: 0.05, cache_write_per_mtok: 0.20 }
+            ModelPricing::flat(0.20, 0.50, 0.05, 0.20)
         } else {
-            ModelPricing { input_per_mtok: 3.0, output_per_mtok: 15.0, cache_read_per_mtok: 0.75, cache_write_per_mtok: 3.0 }
+            ModelPricing::flat(3.0, 15.0, 0.75, 3.0)
         }
     } else if m.contains("grok-3") {
         if m.contains("mini") {
-            ModelPricing { input_per_mtok: 0.30, output_per_mtok: 0.50, cache_read_per_mtok: 0.075, cache_write_per_mtok: 0.30 }
+            ModelPricing::flat(0.30, 0.50, 0.075, 0.30)
         } else {
-            ModelPricing { input_per_mtok: 3.0, output_per_mtok: 15.0, cache_read_per_mtok: 0.75, cache_write_per_mtok: 3.0 }
+            ModelPricing::flat(3.0, 15.0, 0.75, 3.0)
         }
     } else if m.contains("grok-code") {
-        ModelPricing { input_per_mtok: 0.20, output_per_mtok: 1.50, cache_read_per_mtok: 0.02, cache_write_per_mtok: 0.20 }
+        ModelPricing::flat(0.20, 1.50, 0.02, 0.20)
     } else if m.contains("codestral") {
-        ModelPricing { input_per_mtok: 0.30, output_per_mtok: 0.90, cache_read_per_mtok: 0.30, cache_write_per_mtok: 0.30 }
+        ModelPricing::flat(0.30, 0.90, 0.30, 0.30)
     } else if m.contains("devstral") {
-        ModelPricing { input_per_mtok: 0.10, output_per_mtok: 0.30, cache_read_per_mtok: 0.10, cache_write_per_mtok: 0.10 }
+        ModelPricing::flat(0.10, 0.30, 0.10, 0.10)
     } else if m.contains("mistral-large") {
-        ModelPricing { input_per_mtok: 2.0, output_per_mtok: 6.0, cache_read_per_mtok: 2.0, cache_write_per_mtok: 2.0 }
+        ModelPricing::flat(2.0, 6.0, 2.0, 2.0)
     } else if m.contains("kimi-k2.5") || m.contains("kimi-k2") {
-        ModelPricing { input_per_mtok: 0.60, output_per_mtok: 2.50, cache_read_per_mtok: 0.15, cache_write_per_mtok: 0.60 }
+        ModelPricing::flat(0.60, 2.50, 0.15, 0.60)
     } else if m.contains("glm-5") {
-        ModelPricing { input_per_mtok: 1.0, output_per_mtok: 3.20, cache_read_per_mtok: 0.20, cache_write_per_mtok: 1.0 }
+        ModelPricing::flat(1.0, 3.20, 0.20, 1.0)
     } else if m.contains("glm-4.7") || m.contains("glm-4.6") || m.contains("glm-4.5") {
-        ModelPricing { input_per_mtok: 0.60, output_per_mtok: 2.20, cache_read_per_mtok: 0.11, cache_write_per_mtok: 0.60 }
+        ModelPricing::flat(0.60, 2.20, 0.11, 0.60)
     } else if m.contains("minimax-m2") {
-        ModelPricing { input_per_mtok: 0.30, output_per_mtok: 1.20, cache_read_per_mtok: 0.03, cache_write_per_mtok: 0.30 }
+        ModelPricing::flat(0.30, 1.20, 0.03, 0.30)
     } else if m.contains("qwen3-coder") {
-        ModelPricing { input_per_mtok: 1.0, output_per_mtok: 5.0, cache_read_per_mtok: 0.20, cache_write_per_mtok: 1.0 }
+        ModelPricing::flat(1.0, 5.0, 0.20, 1.0)
+    } else {
+        return None;
+    };
+    Some(pricing)
+}
+
+/// `true` when `m` is `name` itself or a dated snapshot of it (`name-2026-…`, `name-20261201`).
+fn is_model_or_snapshot(m: &str, name: &str) -> bool {
+    m == name
+        || m.strip_prefix(name)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|rest| rest.starts_with("20"))
+}
+
+/// Built-in rates for models whose providers bill a whole request at a higher rate once its
+/// prompt passes a size threshold (provider pricing pages, checked 2026-12-30).
+///
+/// - OpenAI: above 272k input tokens (cached input included), input and cached input cost 2x and
+///   output 1.5x.
+/// - Gemini 3.1 Pro: above 200k prompt tokens.
+/// - Claude Haiku 5.5: above 100k prompt tokens (cache reads and writes count toward it).
+/// - Grok 4.3 / 4.5+ / 4.20: above 200k prompt tokens.
+fn long_context_tiered_pricing(m: &str) -> Option<ModelPricing> {
+    const OPENAI_LONG_ABOVE: u64 = 272_000;
+    let openai = |input: f64, cached: f64, output: f64| {
+        ModelPricing::flat(input, output, cached, input).with_long_context(
+            OPENAI_LONG_ABOVE,
+            input * 2.0,
+            output * 1.5,
+        )
+    };
+    let any = |names: &[&str]| names.iter().any(|n| is_model_or_snapshot(m, n));
+    let pricing = if any(&["gpt-6.3-astra", "gpt-6.2-astra"]) {
+        openai(8.0, 0.40, 40.0)
+    } else if any(&["gpt-6-astra"]) {
+        openai(10.0, 1.0, 50.0)
+    } else if any(&["gpt-6.2-sol", "gpt-6.1-sol"]) {
+        openai(2.0, 0.10, 10.0)
+    } else if any(&["gpt-6-sol"]) {
+        openai(2.0, 0.20, 10.0)
+    } else if any(&["gpt-6.1-terra"]) {
+        openai(1.0, 0.05, 5.0)
+    } else if any(&["gpt-6-luna"]) {
+        openai(0.10, 0.01, 0.50)
+    } else if any(&["gpt-5.6-sol", "gpt-5.5"]) {
+        openai(5.0, 0.50, 30.0)
+    } else if any(&["gpt-5.6-terra"]) {
+        openai(2.0, 0.20, 12.0)
+    } else if any(&["gpt-5.6-luna"]) {
+        openai(0.20, 0.02, 1.20)
+    } else if any(&["gpt-5.4"]) {
+        openai(2.50, 0.25, 15.0)
+    } else if any(&["gpt-5.5-pro", "gpt-5.4-pro"]) {
+        // No cached-input discount on the pro models.
+        openai(30.0, 30.0, 180.0)
+    } else if m.starts_with("gemini-3.1-pro") {
+        ModelPricing::flat(2.0, 12.0, 0.20, 2.0).with_long_context(200_000, 4.0, 18.0)
+    } else if any(&["claude-haiku-5-5", "claude-haiku-5.5"]) {
+        ModelPricing::flat(0.10, 0.50, 0.01, 0.125).with_long_context(100_000, 0.50, 2.50)
+    } else if ["grok-4.7", "grok-4.6", "grok-4.5"]
+        .iter()
+        .any(|n| m.starts_with(n))
+    {
+        ModelPricing::flat(2.0, 6.0, 0.50, 2.0).with_long_context(200_000, 4.0, 12.0)
+    } else if ["grok-4.3", "grok-4.20"].iter().any(|n| m.starts_with(n)) {
+        ModelPricing::flat(1.25, 2.50, 0.3125, 1.25).with_long_context(200_000, 2.50, 5.0)
     } else {
         return None;
     };
@@ -2459,6 +2836,50 @@ mod tests {
         assert_eq!(router_models[1].load_status, Some(ModelLoadStatus::Loading));
         assert_eq!(router_models[2].id, "qwen3-32b");
         assert_eq!(router_models[2].load_status, Some(ModelLoadStatus::Unloaded));
+
+        // Newer router states: sleeping ranks with loaded, failed loads (`failed: true` with
+        // `value: unloaded`) and downloads sink to the bottom, incomplete downloads are hidden.
+        let router_payload = json!({
+            "data": [
+                { "id": "broken", "status": { "value": "unloaded", "failed": true, "exit_code": 1 } },
+                { "id": "fetching", "status": { "value": "downloading", "progress": {} } },
+                { "id": "partial", "status": { "value": "incomplete", "args": [] } },
+                { "id": "cold", "status": { "value": "unloaded" }, "context_length": 32768 },
+                { "id": "napping", "status": { "value": "sleeping" } }
+            ]
+        });
+        let router_models = parse_models_response(&router_payload);
+        let summary: Vec<(&str, Option<ModelLoadStatus>)> = router_models
+            .iter()
+            .map(|m| (m.id.as_str(), m.load_status))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("napping", Some(ModelLoadStatus::Sleeping)),
+                ("cold", Some(ModelLoadStatus::Unloaded)),
+                ("broken", Some(ModelLoadStatus::Failed)),
+                ("fetching", Some(ModelLoadStatus::Downloading)),
+            ]
+        );
+        assert_eq!(router_models[1].context_window, Some(32768));
+        assert!(ModelLoadStatus::Unloaded.wants_router_load());
+        assert!(ModelLoadStatus::Failed.wants_router_load());
+        assert!(!ModelLoadStatus::Loaded.wants_router_load());
+        assert!(!ModelLoadStatus::Sleeping.wants_router_load());
+        assert!(!ModelLoadStatus::Downloading.wants_router_load());
+        assert_eq!(
+            router_load_url("http://127.0.0.1:8080/v1"),
+            "http://127.0.0.1:8080/models/load"
+        );
+        assert_eq!(
+            router_load_url("http://127.0.0.1:8080/v1/chat/completions"),
+            "http://127.0.0.1:8080/models/load"
+        );
+        assert_eq!(
+            router_load_url("http://gpu-box:8080/llama/v1/"),
+            "http://gpu-box:8080/llama/models/load"
+        );
 
         // Native Google Gemini `/v1beta/models` format strips `models/`, reads `inputTokenLimit`,
         // and filters out embedding-only models.
@@ -2995,5 +3416,79 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn request_router_model_load_posts_model_to_router() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !String::from_utf8_lossy(&raw).contains("qwen3-32b") {
+                let n = sock.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 16\r\n\r\n{\"success\":true}",
+            )
+            .await
+            .unwrap();
+            String::from_utf8_lossy(&raw).into_owned()
+        });
+        request_router_model_load(
+            &format!("http://{addr}/v1"),
+            "",
+            &BTreeMap::new(),
+            "qwen3-32b",
+        )
+        .await
+        .unwrap();
+        let request = server.await.unwrap();
+        assert!(request.starts_with("POST /models/load HTTP/1.1"), "{request}");
+        assert!(request.contains(r#"{"model":"qwen3-32b"}"#), "{request}");
+    }
+
+    #[test]
+    fn long_context_tier_applies_per_request_and_split() {
+        let p = estimate_model_pricing("gemini-3.1-pro-preview", false).unwrap();
+        assert_eq!(p.long_context_threshold(), Some(200_000));
+        // 100k in / 10k out at base: 100k*2 + 10k*12 = $0.32.
+        assert!((p.cost_usd(100_000, 10_000, 0, 0) - 0.32).abs() < 1e-9);
+        // 250k in crosses the tier: the whole request is billed at 4 / 18.
+        assert!((p.cost_usd(250_000, 10_000, 0, 0) - (1.0 + 0.18)).abs() < 1e-9);
+        // Exactly at the threshold stays on base rates.
+        assert!(!p.is_long_context_request(200_000));
+        assert!(p.is_long_context_request(200_001));
+        // Summed usage of three 100k requests must not look like a long-context request.
+        let total = UsageTokens { prompt_tokens: 300_000, completion_tokens: 30_000, ..Default::default() };
+        assert!((p.cost_usd_split(total, UsageTokens::default()) - 0.96).abs() < 1e-9);
+        // ...while the long-context share of a mixed total is billed at the tier.
+        let long = UsageTokens { prompt_tokens: 250_000, completion_tokens: 10_000, ..Default::default() };
+        let mixed = total.saturating_add(long);
+        assert!((p.cost_usd_split(mixed, long) - (0.96 + 1.18)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn builtin_long_context_tiers_match_provider_pricing() {
+        let openai = estimate_model_pricing("gpt-5.4", false).unwrap();
+        let tier = openai.long_context.unwrap();
+        assert_eq!(tier.above_tokens, 272_000);
+        assert_eq!((tier.input_per_mtok, tier.output_per_mtok), (5.0, 22.5));
+        assert!((tier.cache_read_per_mtok - 0.50).abs() < 1e-9, "cached input doubles too");
+        // Dated snapshots and gateway prefixes resolve; a different model does not.
+        assert!(estimate_model_pricing("openai/gpt-5.4-2026-03-05", false).unwrap().long_context.is_some());
+        let pro = estimate_model_pricing("gpt-5.5-pro", false).unwrap();
+        assert_eq!(pro.input_per_mtok, 30.0, "gpt-5.5-pro is not gpt-5.5");
+        let haiku = estimate_model_pricing("claude-haiku-5-5", false).unwrap();
+        assert_eq!(haiku.long_context_threshold(), Some(100_000));
+        // Flat-priced current models have no tier; local endpoints are never priced.
+        assert!(estimate_model_pricing("claude-sonnet-4-6", false).unwrap().long_context.is_none());
+        assert!(estimate_model_pricing("gemini-3.1-pro-preview", true).is_none());
     }
 }

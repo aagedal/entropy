@@ -632,6 +632,11 @@ pub async fn run_turn(
     follow_up_rx: mpsc::UnboundedReceiver<Value>,
 ) -> anyhow::Result<()> {
     let bg_flusher = cfg.workspace.bg_git_flusher();
+    let interrupt_hooks = cfg
+        .hooks
+        .clone()
+        .filter(|h| h.has_event(HookEvent::Interrupt));
+    let stopped_probe = stopped.clone();
     let result = Box::pin(run_turn_inner(
         sessions,
         sink,
@@ -643,7 +648,24 @@ pub async fn run_turn(
     ))
     .await;
     bg_flusher.flush_finished().await;
+    if let Some(hooks) = interrupt_hooks
+        && *stopped_probe.borrow()
+        && !sessions.is_deleted(&chat.id)
+    {
+        let ctx = json!({ "chat": chat.id, "reason": "user" });
+        hooks.spawn_notify(HookEvent::Interrupt, None, "user", ctx.to_string());
+    }
     result
+}
+
+/// Emits any newly crossed `[budget]` warning thresholds as transcript notices.
+fn emit_budget_notices(spend: &crate::budget::SpendTracker, sink: &dyn EventSink, chat_id: &str) {
+    for text in spend.take_notices() {
+        sink.emit(HarnessEvent::Notice {
+            chat: chat_id.to_string(),
+            text,
+        });
+    }
 }
 
 /// Executes a synchronous Stage 2 compaction plan (with `PreCompact` hook, cancellation handling,
@@ -719,7 +741,18 @@ async fn execute_stage2_compaction(
         return Ok(Stage2Outcome::Stopped);
     };
     let summary = match compact_res {
-        Ok(s) => s,
+        Ok(s) => {
+            if let Some(spend) = cfg.spend.as_ref() {
+                let usage = super::compact::estimate_pending_compaction_usage(
+                    chat,
+                    plan.split_index,
+                    &s,
+                );
+                spend.record_usage(&cfg.endpoint.model, &cfg.endpoint.completions_url, Some(usage));
+                emit_budget_notices(spend, sink.as_ref(), &chat.id);
+            }
+            s
+        }
         Err(err) => {
             tracing::warn!(
                 chat = %chat.id,
@@ -840,9 +873,38 @@ async fn run_turn_inner(
         completion_tokens: u64,
         cached_tokens: u64,
         cache_write_tokens: u64,
+        /// Part of the token totals from requests billed at the long-context price tier.
+        long_context: crate::models::UsageTokens,
+        /// Prompt size above which a request is billed at the long-context tier, if priced so.
+        long_context_above: Option<u64>,
+        /// Per-request cost estimates summed over the turn (`None` when unpriced).
+        estimated_cost_usd: Option<f64>,
         emitted: bool,
     }
     impl TurnMetricsGuard {
+        fn record_step_usage(&mut self, usage: crate::TokenUsage) {
+            self.prompt_tokens = self.prompt_tokens.saturating_add(usage.prompt_tokens);
+            self.completion_tokens = self.completion_tokens.saturating_add(usage.completion_tokens);
+            self.cached_tokens = self.cached_tokens.saturating_add(usage.cached_tokens);
+            self.cache_write_tokens = self.cache_write_tokens.saturating_add(usage.cache_write_tokens);
+            if self
+                .long_context_above
+                .is_some_and(|above| usage.prompt_tokens > above)
+            {
+                self.long_context = self.long_context.saturating_add(usage.into());
+            }
+            if let Some(cost) = crate::models::estimate_cost_usd(
+                &self.model,
+                &self.completions_url,
+                usage.prompt_tokens,
+                usage.completion_tokens,
+                usage.cached_tokens,
+                usage.cache_write_tokens,
+            ) {
+                self.estimated_cost_usd = Some(self.estimated_cost_usd.unwrap_or(0.0) + cost);
+            }
+        }
+
         fn emit_now(&mut self, log_complete: bool) {
             if self.emitted || self.steps == 0 {
                 self.emitted = true;
@@ -850,14 +912,7 @@ async fn run_turn_inner(
             }
             self.emitted = true;
             let elapsed_ms = self.started.elapsed().as_millis() as u64;
-            let estimated_cost_usd = crate::models::estimate_cost_usd(
-                &self.model,
-                &self.completions_url,
-                self.prompt_tokens,
-                self.completion_tokens,
-                self.cached_tokens,
-                self.cache_write_tokens,
-            );
+            let estimated_cost_usd = self.estimated_cost_usd;
             let metrics = TurnMetrics {
                 steps: self.steps,
                 tool_calls: self.tool_calls,
@@ -894,6 +949,7 @@ async fn run_turn_inner(
                 completion_tokens: self.completion_tokens,
                 cached_tokens: self.cached_tokens,
                 cache_write_tokens: self.cache_write_tokens,
+                long_context: self.long_context,
                 llm_ms: self.llm_ms,
             };
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -920,14 +976,7 @@ async fn run_turn_inner(
             if !enabled {
                 return;
             }
-            let cost = crate::models::estimate_cost_usd(
-                &self.model,
-                &self.completions_url,
-                self.prompt_tokens,
-                self.completion_tokens,
-                self.cached_tokens,
-                self.cache_write_tokens,
-            );
+            let cost = self.estimated_cost_usd;
             if let Some(meter) = format_resource_meter(
                 used_tokens,
                 context_window,
@@ -960,6 +1009,13 @@ async fn run_turn_inner(
         completion_tokens: 0,
         cached_tokens: 0,
         cache_write_tokens: 0,
+        long_context: crate::models::UsageTokens::default(),
+        long_context_above: crate::budget::long_context_threshold(
+            cfg.spend.as_deref(),
+            &cfg.endpoint.model,
+            &cfg.endpoint.completions_url,
+        ),
+        estimated_cost_usd: None,
         emitted: false,
     };
 
@@ -1253,6 +1309,29 @@ async fn run_turn_inner(
             .await;
             return Ok(());
         }
+        // Session spending cap: stop cleanly at this step boundary (same drain path as a user
+        // stop) once spend recorded by this turn, sub-agents, or sibling threads reaches the cap.
+        if let Some(spend) = cfg.spend.as_ref() {
+            if spend.is_exhausted() {
+                let text = spend.note_halt();
+                tracing::info!(chat = %chat.id, step, "spending cap reached; stopping turn");
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat.id.clone(),
+                    text,
+                });
+                drain_and_close_pending(
+                    sessions,
+                    sink.as_ref(),
+                    &cfg.store,
+                    chat,
+                    &mut steer_rx,
+                    &mut follow_up_rx,
+                )
+                .await;
+                return Ok(());
+            }
+            emit_budget_notices(spend, sink.as_ref(), &chat.id);
+        }
 
         // Drain any Pi-style mid-turn steering messages queued before this step.
         if drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx).await? > 0 {
@@ -1311,6 +1390,21 @@ async fn run_turn_inner(
         {
             match handle.await {
                 Ok(Ok(summary)) => {
+                    if let Some(spend) = cfg.spend.as_ref()
+                        && let Some(split) = bg_compact
+                            .as_ref()
+                            .and_then(PendingBackgroundCompaction::plan_split_index)
+                    {
+                        let usage = super::compact::estimate_pending_compaction_usage(
+                            chat, split, &summary,
+                        );
+                        spend.record_usage(
+                            &cfg.endpoint.model,
+                            &cfg.endpoint.completions_url,
+                            Some(usage),
+                        );
+                        emit_budget_notices(spend, sink.as_ref(), &chat.id);
+                    }
                     if let Some(pending) = bg_compact.as_mut() {
                         pending.mark_ready(summary);
                     }
@@ -1811,10 +1905,7 @@ async fn run_turn_inner(
             let carried_completion = usage.completion_tokens.saturating_sub(stripped_reasoning_est);
             recovery.last_reported_prompt_tokens =
                 Some(usage.prompt_tokens.saturating_add(carried_completion));
-            metrics_guard.prompt_tokens = metrics_guard.prompt_tokens.saturating_add(usage.prompt_tokens);
-            metrics_guard.completion_tokens = metrics_guard.completion_tokens.saturating_add(usage.completion_tokens);
-            metrics_guard.cached_tokens = metrics_guard.cached_tokens.saturating_add(usage.cached_tokens);
-            metrics_guard.cache_write_tokens = metrics_guard.cache_write_tokens.saturating_add(usage.cache_write_tokens);
+            metrics_guard.record_step_usage(usage);
             sink.emit(HarnessEvent::Usage {
                 chat: chat.id.clone(),
                 used: usage.total_tokens,
@@ -1827,6 +1918,10 @@ async fn run_turn_inner(
             });
         } else {
             recovery.last_reported_prompt_tokens = None;
+        }
+        if let Some(spend) = cfg.spend.as_ref() {
+            spend.record_usage(&cfg.endpoint.model, &cfg.endpoint.completions_url, reply.usage);
+            emit_budget_notices(spend, sink.as_ref(), &chat.id);
         }
 
         if reply.content.trim().is_empty() && !reply.refusal.trim().is_empty() {
@@ -2223,6 +2318,7 @@ async fn run_turn_inner(
             let can_continue_for_queued = next_step < effective_max_steps
                 || follow_up_extensions < MAX_FOLLOW_UP_STEP_EXTENSIONS;
             if can_continue_for_queued
+                && !sessions.follow_ups_discarded(&chat.id)
                 && drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut follow_up_rx)
                     .await?
                     > 0
@@ -2437,7 +2533,8 @@ async fn run_turn_inner(
             // Atomically check for steer/follow-up messages that arrived during PostTurn or right
             // before exit; if none arrived, close both channels under the session lock so no
             // concurrent `steer()` / `follow_up()` can return `true` and be silently dropped.
-            let late_messages = sessions.try_finish_or_drain(&mut steer_rx, &mut follow_up_rx);
+            let late_messages =
+                sessions.try_finish_or_drain(&chat.id, &mut steer_rx, &mut follow_up_rx);
             if !late_messages.is_empty() {
                 append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, late_messages)
                     .await?;
@@ -2455,7 +2552,8 @@ async fn run_turn_inner(
                 // Follow-up step extensions are exhausted: keep draining until both channels
                 // close atomically under the session lock so no accepted message is lost.
                 loop {
-                    let more = sessions.try_finish_or_drain(&mut steer_rx, &mut follow_up_rx);
+                    let more =
+                        sessions.try_finish_or_drain(&chat.id, &mut steer_rx, &mut follow_up_rx);
                     if more.is_empty() {
                         break;
                     }
@@ -2740,6 +2838,7 @@ async fn run_turn_inner(
                         let sem = sem.clone();
                         let ws_main = cfg.workspace.main().to_path_buf();
                         let masker = secret_masker.clone();
+                        let subagent_hooks = subagent_stop_hooks(&cfg);
                         async move {
                             let mut stopped = stopped;
                             match auth {
@@ -2751,7 +2850,14 @@ async fn run_turn_inner(
                                     if *stopped.borrow() {
                                         (false, NOT_RUN.to_string())
                                     } else {
-                                        let raw = sub.run(chat_id, call.clone(), stopped).await;
+                                        let raw = sub
+                                            .run_with_hooks(
+                                                chat_id,
+                                                call.clone(),
+                                                stopped,
+                                                subagent_hooks,
+                                            )
+                                            .await;
                                         let out = mask_and_offload_tool_output(
                                             raw,
                                             call.id.clone(),
@@ -2891,6 +2997,9 @@ async fn run_turn_inner(
                 executed = true;
                 match super::parse_ask_user_questions(&call.arguments) {
                     Ok(questions) => {
+                        if !*stopped.borrow() {
+                            notify_needs_input_question(&cfg, &chat.id, &questions);
+                        }
                         sessions
                             .wait_user_question(sink.as_ref(), &chat.id, questions, &mut stopped)
                             .await
@@ -2958,7 +3067,14 @@ async fn run_turn_inner(
                 {
                     Ok(_) => {
                         executed = true;
-                        let raw = sub.run(chat.id.clone(), call.clone(), stopped.clone()).await;
+                        let raw = sub
+                            .run_with_hooks(
+                                chat.id.clone(),
+                                call.clone(),
+                                stopped.clone(),
+                                subagent_stop_hooks(&cfg),
+                            )
+                            .await;
                         mask_and_offload_tool_output(
                             raw,
                             call.id.clone(),
@@ -3078,6 +3194,9 @@ async fn run_turn_inner(
                                     name: crate::SANDBOX_RETRY_TOOL_NAME.to_string(),
                                     arguments: call.arguments.clone(),
                                 };
+                                if !*stopped.borrow() {
+                                    notify_needs_input_approval(&cfg, &chat.id, &retry_call);
+                                }
                                 if sessions
                                     .wait_approval(sink.as_ref(), &chat.id, &retry_call, &mut stopped)
                                     .await
@@ -3204,24 +3323,60 @@ async fn run_turn_inner(
             }
 
             let mut pre_post_tool_result: Option<String> = None;
+            // Rewrite (redaction) hooks must run even when the turn was already stopped: the
+            // tool result is still persisted and replayed to the model on the next turn.
+            let needs_rewrite = executed
+                && cfg
+                    .hooks
+                    .as_ref()
+                    .is_some_and(|h| h.has_rewrite_for_tool(&call.name));
             if executed
-                && !*stopped.borrow()
+                && (!*stopped.borrow() || needs_rewrite)
                 && let Some(hooks) = &cfg.hooks
                 && hooks.has_event(HookEvent::PostTool)
-                && let Some(diag) = hooks
-                    .run_post_tool_with_args(
-                        &call.name,
-                        call_path.as_deref(),
-                        Some(&call.arguments),
-                        stopped.clone(),
-                    )
-                    .await
             {
-                // Preserve the raw pre-hook tool output for `DoomLoopGuard` so multi-line
-                // `PostTool` diagnostics never push a failing `bash` exit footer out of the
-                // tail window inspected by `bash_output_has_failure_footer`.
-                pre_post_tool_result = Some(result.clone());
-                crate::attachments::append_tool_result_note(&mut result, &diag);
+                let outcome = if needs_rewrite {
+                    // Once stopped, run with a fresh (never-cancelled) channel so the bounded
+                    // hook timeout, not the stop, decides; mid-hook stops still fail closed.
+                    let hook_cancel = if *stopped.borrow() {
+                        watch::channel(false).1
+                    } else {
+                        stopped.clone()
+                    };
+                    hooks
+                        .run_post_tool_with_output(
+                            &call.name,
+                            call_path.as_deref(),
+                            Some(&call.arguments),
+                            crate::attachments::tool_result_text(&result),
+                            hook_cancel,
+                        )
+                        .await
+                } else {
+                    crate::hooks::PostToolHookResult {
+                        rewritten: None,
+                        notes: hooks
+                            .run_post_tool_with_args(
+                                &call.name,
+                                call_path.as_deref(),
+                                Some(&call.arguments),
+                                stopped.clone(),
+                            )
+                            .await,
+                    }
+                };
+                if outcome.rewritten.is_some() || outcome.notes.is_some() {
+                    // Preserve the raw pre-hook tool output for `DoomLoopGuard` so multi-line
+                    // `PostTool` diagnostics never push a failing `bash` exit footer out of the
+                    // tail window inspected by `bash_output_has_failure_footer`.
+                    pre_post_tool_result = Some(result.clone());
+                }
+                if let Some(rewritten) = &outcome.rewritten {
+                    crate::attachments::replace_tool_result_text(&mut result, rewritten);
+                }
+                if let Some(diag) = &outcome.notes {
+                    crate::attachments::append_tool_result_note(&mut result, diag);
+                }
             }
 
             let is_final = idx + 1 == total_calls && !*stopped.borrow() && pending_steers.is_empty();
@@ -3352,7 +3507,7 @@ async fn run_turn_inner(
     // so any accepted follow-up message is persisted to the chat instead of silently dropped.
     let mut saved_queued = saved_unacted_steers;
     loop {
-        let more = sessions.try_finish_or_drain(&mut steer_rx, &mut follow_up_rx);
+        let more = sessions.try_finish_or_drain(&chat.id, &mut steer_rx, &mut follow_up_rx);
         if more.is_empty() {
             break;
         }
@@ -3737,6 +3892,80 @@ fn relative_persisted_bash_cwd(
     Some(persisted.to_string_lossy().into_owned())
 }
 
+/// Returns the hook runner when `subagent-stop` hooks are configured.
+fn subagent_stop_hooks(cfg: &TurnConfig) -> Option<crate::hooks::HookRunner> {
+    cfg.hooks
+        .clone()
+        .filter(|h| h.has_event(HookEvent::SubagentStop))
+}
+
+/// Max bytes of tool arguments embedded in `needs-input` hook context.
+const NEEDS_INPUT_ARGS_BYTES: usize = 4 * 1024;
+
+/// Fires detached `needs-input` hooks for a pending tool approval (never delays the prompt).
+fn notify_needs_input_approval(cfg: &TurnConfig, chat_id: &str, call: &ToolCall) {
+    let Some(hooks) = cfg
+        .hooks
+        .as_ref()
+        .filter(|h| h.has_event(HookEvent::NeedsInput))
+    else {
+        return;
+    };
+    let mut args = call.arguments.as_str();
+    if args.len() > NEEDS_INPUT_ARGS_BYTES {
+        let mut end = NEEDS_INPUT_ARGS_BYTES;
+        while !args.is_char_boundary(end) {
+            end -= 1;
+        }
+        args = &args[..end];
+    }
+    let ctx = json!({
+        "chat": chat_id,
+        "reason": "approval",
+        "tool": call.name,
+        "call_id": call.id,
+        "arguments": args,
+    });
+    hooks.spawn_notify(
+        HookEvent::NeedsInput,
+        Some(&call.name),
+        "approval",
+        ctx.to_string(),
+    );
+}
+
+/// Fires detached `needs-input` hooks for a pending `ask_user` question.
+fn notify_needs_input_question(
+    cfg: &TurnConfig,
+    chat_id: &str,
+    questions: &[super::UserQuestionItem],
+) {
+    let Some(hooks) = cfg
+        .hooks
+        .as_ref()
+        .filter(|h| h.has_event(HookEvent::NeedsInput))
+    else {
+        return;
+    };
+    let texts: Vec<&str> = questions
+        .iter()
+        .take(8)
+        .map(|q| q.question.as_str())
+        .collect();
+    let ctx = json!({
+        "chat": chat_id,
+        "reason": "question",
+        "tool": "ask_user",
+        "questions": texts,
+    });
+    hooks.spawn_notify(
+        HookEvent::NeedsInput,
+        Some("ask_user"),
+        "question",
+        ctx.to_string(),
+    );
+}
+
 async fn authorize_call(
     sessions: &SessionManager,
     sink: &dyn EventSink,
@@ -3896,6 +4125,9 @@ async fn authorize_call(
                 });
                 return Err(HEADLESS_DECLINED.to_string());
             }
+            if !*stopped.borrow() {
+                notify_needs_input_approval(cfg, chat_id, call);
+            }
             if sessions.wait_approval(sink, chat_id, call, stopped).await {
                 Ok(crate::approval::ApprovalOrigin::ExplicitUser)
             } else if *stopped.borrow() {
@@ -3922,7 +4154,14 @@ async fn execute_readonly_call(
     if call.name == "subagent"
         && let Some(sub) = &cfg.subagents
     {
-        let raw = sub.run(chat_id.to_string(), call.clone(), stopped).await;
+        let raw = sub
+            .run_with_hooks(
+                chat_id.to_string(),
+                call.clone(),
+                stopped,
+                subagent_stop_hooks(cfg),
+            )
+            .await;
         let out = mask_and_offload_tool_output(
             raw,
             call.id.clone(),
@@ -4158,7 +4397,7 @@ async fn drain_and_close_pending(
     follow_up_rx: &mut mpsc::UnboundedReceiver<Value>,
 ) {
     loop {
-        let more = sessions.try_finish_or_drain(steer_rx, follow_up_rx);
+        let more = sessions.try_finish_or_drain(&chat.id, steer_rx, follow_up_rx);
         if more.is_empty() {
             break;
         }

@@ -71,6 +71,37 @@ fn steering_and_follow_up_deliver_messages_into_running_turn() {
 }
 
 #[test]
+fn discard_queued_follow_ups_drops_pending_follow_ups_but_keeps_steers() {
+    let mgr = SessionManager::new();
+    assert!(!mgr.discard_queued_follow_ups("c1"), "no running turn yet");
+    let (_stop, mut steer_rx, mut follow_up_rx) = mgr.begin_turn("c1", "p1").unwrap();
+    assert!(mgr.steer("c1", json!({"role": "user", "content": "steer"})));
+    assert!(mgr.follow_up("c1", json!({"role": "user", "content": "follow-up"})));
+    assert!(!mgr.follow_ups_discarded("c1"));
+    assert!(mgr.discard_queued_follow_ups("c1"));
+    assert!(mgr.follow_ups_discarded("c1"));
+
+    let drained = mgr.try_finish_or_drain("c1", &mut steer_rx, &mut follow_up_rx);
+    assert_eq!(drained.len(), 1, "only the steer survives: {drained:?}");
+    assert_eq!(drained[0]["content"], "steer");
+    // Nothing left: channels close atomically so later follow-ups are rejected, not lost.
+    assert!(
+        mgr.try_finish_or_drain("c1", &mut steer_rx, &mut follow_up_rx)
+            .is_empty()
+    );
+    assert!(!mgr.follow_up("c1", json!({"role": "user", "content": "late"})));
+    mgr.end_turn("c1");
+
+    // A fresh turn starts with follow-ups enabled again.
+    let (_stop, mut steer_rx, mut follow_up_rx) = mgr.begin_turn("c1", "p1").unwrap();
+    assert!(!mgr.follow_ups_discarded("c1"));
+    assert!(mgr.follow_up("c1", json!({"role": "user", "content": "kept"})));
+    let drained = mgr.try_finish_or_drain("c1", &mut steer_rx, &mut follow_up_rx);
+    assert_eq!(drained.len(), 1);
+    mgr.end_turn("c1");
+}
+
+#[test]
 fn doom_loop_guard_nudges_on_third_identical_call() {
     let mut guard = DoomLoopGuard::default();
     assert!(guard.record("edit", r#"{"path": "a.rs"}"#, "Error: miss").is_none());
@@ -218,6 +249,7 @@ async fn readonly_batch_executes_concurrently_in_deterministic_order() {
         guardian_endpoint: None,
         persistent: false,
         max_steps: 10,
+        spend: None,
     };
 
     run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
@@ -332,6 +364,7 @@ async fn mid_batch_steer_skips_remaining_calls_and_followup_waits_for_empty_call
         guardian_endpoint: None,
         persistent: false,
         max_steps: 10,
+        spend: None,
     };
 
     run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
@@ -525,6 +558,7 @@ async fn recovers_from_server_context_overflow_and_persists_prune_state() {
         guardian_endpoint: None,
         persistent: false,
         max_steps: 5,
+        spend: None,
     };
 
     run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
@@ -599,6 +633,7 @@ async fn headless_mode_auto_allows_safe_commands_declines_prompted_and_blocks_da
         guardian_endpoint: None,
         persistent: false,
         max_steps: 5,
+        spend: None,
     };
 
     run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
@@ -675,6 +710,8 @@ async fn batches_post_edit_check_across_contiguous_edits_and_runs_lifecycle_hook
                 tools: vec!["bash".into()],
                 timeout_secs: Some(5),
                 enabled: true,
+                rewrite: false,
+                on_failure: crate::hooks::HookFailurePolicy::Keep,
             },
             // Auto-formatter simulation: appends `formatted` to edited file.
             crate::hooks::HookConfig {
@@ -683,6 +720,8 @@ async fn batches_post_edit_check_across_contiguous_edits_and_runs_lifecycle_hook
                 tools: Vec::new(),
                 timeout_secs: Some(5),
                 enabled: true,
+                rewrite: false,
+                on_failure: crate::hooks::HookFailurePolicy::Keep,
             },
             crate::hooks::HookConfig {
                 event: HookEvent::PostTurn,
@@ -690,6 +729,8 @@ async fn batches_post_edit_check_across_contiguous_edits_and_runs_lifecycle_hook
                 tools: Vec::new(),
                 timeout_secs: Some(5),
                 enabled: true,
+                rewrite: false,
+                on_failure: crate::hooks::HookFailurePolicy::Keep,
             },
         ],
         runner,
@@ -714,6 +755,7 @@ async fn batches_post_edit_check_across_contiguous_edits_and_runs_lifecycle_hook
         guardian_endpoint: None,
         persistent: false,
         max_steps: 5,
+        spend: None,
     };
 
     run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
@@ -885,6 +927,7 @@ async fn auto_compaction_resets_stale_reported_tokens_and_tracks_files() {
         guardian_endpoint: None,
         persistent: false,
         max_steps: 5,
+        spend: None,
     };
 
     run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
@@ -1105,6 +1148,7 @@ async fn recovers_from_truncated_tool_call_across_all_three_wire_formats() {
         guardian_endpoint: None,
         persistent: false,
             max_steps: 6,
+            spend: None,
         };
 
         run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
@@ -1239,6 +1283,7 @@ async fn recovers_from_truncated_mid_text_once_across_wire_formats_and_prunes_ne
         guardian_endpoint: None,
         persistent: false,
             max_steps: 6,
+            spend: None,
         };
 
         run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
@@ -1313,6 +1358,7 @@ async fn recovers_from_truncated_mid_text_once_across_wire_formats_and_prunes_ne
         guardian_endpoint: None,
         persistent: false,
         max_steps: 5,
+        spend: None,
     };
 
     run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
@@ -1404,6 +1450,7 @@ async fn run_turn_replays_safe_tail_calls_and_marks_unsafe_calls_interrupted() {
         guardian_endpoint: None,
         persistent: false,
         max_steps: 4,
+        spend: None,
     };
 
     run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
@@ -1487,6 +1534,7 @@ async fn run_turn_reconciles_historical_dangling_calls_before_new_user_prompt() 
         guardian_endpoint: None,
         persistent: false,
         max_steps: 4,
+        spend: None,
     };
 
     run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
@@ -1627,6 +1675,7 @@ async fn parallel_worktree_subagents_execute_concurrently_and_preserve_order() {
         guardian_endpoint: None,
         persistent: false,
         max_steps: 4,
+        spend: None,
     };
 
     run_turn(
@@ -1746,6 +1795,7 @@ async fn queued_follow_up_on_final_step_completes_without_max_steps_bail() {
         guardian_endpoint: None,
         persistent: false,
         max_steps: 1,
+        spend: None,
     };
 
     run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
@@ -2655,6 +2705,8 @@ async fn stop_hook_blocks_completion_feeds_diagnostic_and_caps_retries() {
             tools: Vec::new(),
             timeout_secs: Some(5),
             enabled: true,
+            rewrite: false,
+            on_failure: crate::hooks::HookFailurePolicy::Keep,
         }],
         runner.clone(),
     );
@@ -2711,6 +2763,8 @@ async fn stop_hook_blocks_completion_feeds_diagnostic_and_caps_retries() {
             tools: Vec::new(),
             timeout_secs: Some(5),
             enabled: true,
+            rewrite: false,
+            on_failure: crate::hooks::HookFailurePolicy::Keep,
         }],
         runner,
     );
@@ -2804,6 +2858,8 @@ async fn stop_hook_fires_for_custom_and_mcp_tools_without_regressing_done_check(
                 ],
                 timeout_secs: Some(5),
                 enabled: true,
+                rewrite: false,
+                on_failure: crate::hooks::HookFailurePolicy::Keep,
             },
             // User stop hook specifically targeting `mcp__demo__deploy`.
             crate::hooks::HookConfig {
@@ -2812,6 +2868,8 @@ async fn stop_hook_fires_for_custom_and_mcp_tools_without_regressing_done_check(
                 tools: vec!["mcp__demo__deploy".into()],
                 timeout_secs: Some(5),
                 enabled: true,
+                rewrite: false,
+                on_failure: crate::hooks::HookFailurePolicy::Keep,
             },
         ],
         runner.clone(),
@@ -2908,6 +2966,8 @@ async fn stop_hook_fires_for_custom_and_mcp_tools_without_regressing_done_check(
                 tools: vec!["*".into()],
                 timeout_secs: Some(5),
                 enabled: true,
+                rewrite: false,
+                on_failure: crate::hooks::HookFailurePolicy::Keep,
             },
             crate::hooks::HookConfig {
                 event: HookEvent::Stop,
@@ -2921,6 +2981,8 @@ async fn stop_hook_fires_for_custom_and_mcp_tools_without_regressing_done_check(
                 ],
                 timeout_secs: Some(5),
                 enabled: true,
+                rewrite: false,
+                on_failure: crate::hooks::HookFailurePolicy::Keep,
             },
         ],
         runner,
@@ -3092,6 +3154,7 @@ async fn main_turn_injects_soft_and_final_step_budget_nudges_and_finishes_cleanl
         guardian_endpoint: None,
         persistent: false,
         max_steps: 6,
+        spend: None,
     };
 
     run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
@@ -3946,6 +4009,8 @@ async fn session_start_hook_does_not_refire_after_compaction_but_fires_after_cle
             tools: Vec::new(),
             timeout_secs: Some(5),
             enabled: true,
+            rewrite: false,
+            on_failure: crate::hooks::HookFailurePolicy::Keep,
         }],
         runner.clone(),
     );
@@ -4976,4 +5041,429 @@ fn seen_call_ids_incrementally_deduplicates_and_resets_on_truncation() {
     }];
     seen.ensure_unique(&msgs, &mut calls2);
     assert_eq!(calls2[0].id, "call_1");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn post_tool_rewrite_redacts_result_and_needs_input_fires_for_ask_user() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-rewrite-hooks-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("secret.txt"), "token=SECRET-TOKEN-123\n").unwrap();
+    let notify_log = dir.join("needs_input.log");
+
+    let step1 = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"r1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"secret.txt\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n".to_string();
+    let step2 = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"q1\",\"function\":{\"name\":\"ask_user\",\"arguments\":\"{\\\"questions\\\":[{\\\"question\\\":\\\"Ship it?\\\",\\\"options\\\":[\\\"Yes\\\",\\\"No\\\"]}]}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n".to_string();
+    let step3 =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Done.\"}}]}\n\ndata: [DONE]\n\n".to_string();
+    let url = spawn_engine_mock_sse(vec![step1, step2, step3]).await;
+
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p1");
+    chat.messages
+        .push(json!({"role": "user", "content": "read the secret"}));
+    store.save(&mut chat).unwrap();
+
+    let sessions = Arc::new(SessionManager::new());
+    struct AnswerSink(Arc<SessionManager>);
+    impl EventSink for AnswerSink {
+        fn emit(&self, event: HarnessEvent) {
+            if let HarnessEvent::UserQuestion { request_id, .. } = event {
+                let sessions = self.0.clone();
+                tokio::spawn(async move {
+                    // Answer immediately: the detached needs-input hook must never delay this.
+                    sessions.answer_user_question(&request_id, r#"{"answers":[]}"#.to_string());
+                });
+            }
+        }
+    }
+    let runner: Arc<dyn crate::tools::CommandRunner> =
+        Arc::new(crate::tools::LocalShellRunner::new(&dir));
+    let ws = Workspace::new(
+        &[crate::tools::WorkspaceFolder {
+            path: dir.clone(),
+            writable: true,
+        }],
+        Some(runner.clone()),
+        true,
+    )
+    .unwrap()
+    .with_read_tracker(sessions.file_tracker());
+    let mut rewrite = crate::hooks::HookConfig::new(
+        HookEvent::PostTool,
+        "sed -E 's/SECRET-TOKEN-[0-9]+/[REDACTED]/g'",
+    );
+    rewrite.tools = vec!["read".into()];
+    rewrite.rewrite = true;
+    rewrite.on_failure = crate::hooks::HookFailurePolicy::Block;
+    let notify = crate::hooks::HookConfig::new(
+        HookEvent::NeedsInput,
+        format!(
+            "printf '%s %s %s\\n' \"$ENTROPY_HOOK_REASON\" \"$ENTROPY_TOOL_NAME\" {{{{reason}}}} >> \"{}\"",
+            notify_log.display()
+        ),
+    );
+    let hooks = HookRunner::new(vec![rewrite, notify], runner);
+    let cfg = TurnConfig::new(
+        store,
+        ModelEndpoint::new(url, "", "mock", 32_768),
+        "sys",
+        ws,
+    )
+    .with_hooks(hooks)
+    .with_ask_user(true);
+
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    run_turn(
+        &sessions,
+        Arc::new(AnswerSink(sessions.clone())),
+        cfg,
+        &mut chat,
+        stopped,
+        steer_rx,
+        follow_up_rx,
+    )
+    .await
+    .unwrap();
+    sessions.end_turn(&chat.id);
+
+    let r1 = chat
+        .messages
+        .iter()
+        .find(|m| m["tool_call_id"] == "r1")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        r1.contains("[REDACTED]"),
+        "expected redacted read result, got: {r1}"
+    );
+    assert!(
+        !r1.contains("SECRET-TOKEN"),
+        "secret leaked to the model: {r1}"
+    );
+
+    let mut logged = String::new();
+    for _ in 0..100 {
+        logged = std::fs::read_to_string(&notify_log).unwrap_or_default();
+        if !logged.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(logged.trim(), "question ask_user question");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn subagent_run_with_hooks_fires_subagent_stop() {
+    struct EchoSub;
+    impl SubagentHandler for EchoSub {
+        fn run(
+            &self,
+            _chat_id: String,
+            _call: ToolCall,
+            _cancel: watch::Receiver<bool>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + '_>> {
+            Box::pin(async { "Found the bug in main.rs".to_string() })
+        }
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-subagent-stop-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("stop.log");
+    let runner: Arc<dyn crate::tools::CommandRunner> =
+        Arc::new(crate::tools::LocalShellRunner::new(&dir));
+    let mut hook = crate::hooks::HookConfig::new(
+        HookEvent::SubagentStop,
+        format!(
+            "printf '%s %s\\n' \"$ENTROPY_HOOK_REASON\" \"$ENTROPY_TOOL_ARGS\" > '{}'",
+            log.display()
+        ),
+    );
+    hook.tools = vec!["Debug".into()];
+    let hooks = HookRunner::new(vec![hook], runner);
+    let call = ToolCall {
+        id: "s1".into(),
+        name: "subagent".into(),
+        arguments: r#"{"role":"debug","prompt":"find it"}"#.into(),
+    };
+    let (_tx, rx) = watch::channel(false);
+    let out = EchoSub
+        .run_with_hooks("chat".into(), call, rx, Some(hooks))
+        .await;
+    assert_eq!(out, "Found the bug in main.rs");
+    let mut logged = String::new();
+    for _ in 0..100 {
+        logged = std::fs::read_to_string(&log).unwrap_or_default();
+        if logged.ends_with('\n') {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (reason, ctx) = logged.trim().split_once(' ').unwrap();
+    assert_eq!(reason, "completed");
+    let v: Value = serde_json::from_str(ctx).unwrap();
+    assert_eq!(v["id"], "s1");
+    assert_eq!(v["role"], "Debug");
+    assert_eq!(v["summary"], "Found the bug in main.rs");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn budget_test_cfg(
+    dir: &std::path::Path,
+    url: String,
+    extra_tools: Vec<Arc<dyn ToolProvider>>,
+    spend: Arc<crate::budget::SpendTracker>,
+) -> TurnConfig {
+    let ws = Workspace::new(
+        &[crate::tools::WorkspaceFolder { path: dir.to_path_buf(), writable: true }],
+        None,
+        true,
+    )
+    .unwrap();
+    let mut cfg = TurnConfig::new(
+        ChatStore::at(dir.join("chats")),
+        ModelEndpoint::new(url, "", "test", 32_768),
+        "sys",
+        ws,
+    );
+    cfg.approvals = ApprovalPolicy::Never;
+    cfg.resource_meter = false;
+    cfg.extra_tools = extra_tools;
+    cfg.max_steps = 10;
+    cfg.with_spend_tracker(Some(spend))
+}
+
+#[tokio::test]
+async fn spending_cap_stops_turn_at_next_step_boundary() {
+    let dir = std::env::temp_dir().join(format!("entropy-budget-step-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    /// Simulates priced spend (e.g. a sub-agent or sibling thread) landing mid-turn.
+    struct SpendingTool(Arc<crate::budget::SpendTracker>);
+    impl ToolProvider for SpendingTool {
+        fn definitions(&self) -> Vec<Value> {
+            vec![]
+        }
+        fn handles(&self, name: &str) -> bool {
+            name == "spend_money"
+        }
+        fn needs_approval(&self, _name: &str, _policy: ApprovalPolicy) -> bool {
+            false
+        }
+        fn run(
+            &self,
+            _name: &str,
+            _arguments: &str,
+            _cancel: watch::Receiver<bool>,
+            _on_output: Option<OutputCallback>,
+        ) -> Pin<Box<dyn Future<Output = String> + Send + '_>> {
+            self.0.record_usd("claude-sonnet-4-5", false, Some(2.0));
+            Box::pin(async { "spent".to_string() })
+        }
+    }
+
+    let step1 = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
+        "{\"index\":0,\"id\":\"s1\",\"function\":{\"name\":\"spend_money\",\"arguments\":\"{}\"}}",
+        "]}}]}\n\ndata: [DONE]\n\n"
+    )
+    .to_string();
+    let step2 = "data: {\"choices\":[{\"delta\":{\"content\":\"Should never run.\"}}]}\n\ndata: [DONE]\n\n".to_string();
+    let (url, captured) = spawn_engine_mock_sse_at("/v1/chat/completions", vec![step1, step2]).await;
+
+    let spend = Arc::new(crate::budget::SpendTracker::new(Some(1.0), &[0.5]));
+    let cfg = budget_test_cfg(
+        &dir,
+        url,
+        vec![Arc::new(SpendingTool(spend.clone()))],
+        spend.clone(),
+    );
+    let mut chat = Chat::new("p1");
+    chat.messages.push(json!({"role": "user", "content": "go"}));
+    cfg.store.save(&mut chat).unwrap();
+
+    let sessions = SessionManager::new();
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    let sink = Arc::new(CollectingSink::new());
+    run_turn(&sessions, sink.clone(), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+        .await
+        .unwrap();
+    sessions.end_turn(&chat.id);
+
+    assert_eq!(captured.lock().unwrap().len(), 1, "second model request must not be sent");
+    assert_eq!(spend.halts(), 1);
+    let notices = sink.notices();
+    assert!(
+        notices.iter().any(|n| n.contains("Stopped: session spending cap reached")),
+        "{notices:?}"
+    );
+    // Transcript stays well-formed: the tool call has its result and nothing dangles after it.
+    let last = chat.messages.last().unwrap();
+    assert_eq!(last["role"], "tool");
+    assert_eq!(last["tool_call_id"], "s1");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn compact_chat_before_summarizes_only_turns_before_selected_user_turn() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_prompt = Arc::new(std::sync::Mutex::new(String::new()));
+    let seen_clone = Arc::clone(&seen_prompt);
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = sock.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let hdr = String::from_utf8_lossy(&buf[..pos]);
+                let content_len: usize = hdr
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                let body_start = pos + 4;
+                while buf.len() < body_start + content_len {
+                    let m = sock.read(&mut tmp).await.unwrap();
+                    if m == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..m]);
+                }
+                let body: Value =
+                    serde_json::from_slice(&buf[body_start..body_start + content_len]).unwrap();
+                *seen_clone.lock().unwrap() = body["messages"][1]["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                break;
+            }
+        }
+        let ok_body = r#"{"choices":[{"message":{"content":"- Goal: set up the parser"}}]}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            ok_body.len(),
+            ok_body
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+    });
+
+    let dir = std::env::temp_dir().join(format!("entropy-compact-before-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p1");
+    chat.messages = vec![
+        json!({"role": "user", "content": "first_turn_marker: set up the parser"}),
+        json!({"role": "assistant", "content": "parser ready"}),
+        json!({"role": "user", "content": "second_turn_marker: add tests"}),
+        json!({"role": "assistant", "content": "tests added"}),
+        json!({"role": "user", "content": "third_turn_marker: ship it"}),
+        json!({"role": "assistant", "content": "shipped"}),
+    ];
+    let tail_before = chat.messages[2..].to_vec();
+
+    // Only user-turn boundaries strictly after the active start are valid cut points.
+    assert!(crate::context::plan_compaction_before(&chat, 0).is_none());
+    assert!(crate::context::plan_compaction_before(&chat, 1).is_none());
+    assert!(crate::context::plan_compaction_before(&chat, 6).is_none());
+    let plan = crate::context::plan_compaction_before(&chat, 2).unwrap();
+    assert_eq!(plan.split_index, 2);
+    assert!(!plan.is_split_turn);
+
+    let ep = ModelEndpoint::new(
+        format!("http://{addr}/v1/chat/completions"),
+        "",
+        "local-model",
+        32_768,
+    );
+    let summary = super::compact_chat_before(&store, &ep, &mut chat, 2, None)
+        .await
+        .unwrap()
+        .expect("partial compaction should produce a summary");
+    assert!(summary.contains("parser"), "{summary}");
+    let prompt = seen_prompt.lock().unwrap().clone();
+    assert!(prompt.contains("first_turn_marker"), "{prompt}");
+    assert!(
+        !prompt.contains("second_turn_marker") && !prompt.contains("third_turn_marker"),
+        "later turns must stay verbatim, not be summarized: {prompt}"
+    );
+    let comp = chat
+        .compaction
+        .as_ref()
+        .expect("summary checkpoint recorded");
+    assert_eq!(comp.before_index, 2);
+    assert_eq!(chat.messages.len(), 6, "messages are never deleted");
+    assert_eq!(&chat.messages[2..], tail_before.as_slice());
+    assert_eq!(chat.active_start_index(), 2);
+    // Nothing new to compact before (or at) the existing checkpoint.
+    assert!(
+        super::compact_chat_before(&store, &ep, &mut chat, 2, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    server.await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn exhausted_spending_cap_refuses_new_turn_without_model_request() {
+    let dir = std::env::temp_dir().join(format!("entropy-budget-pre-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let step1 = "data: {\"choices\":[{\"delta\":{\"content\":\"nope\"}}]}\n\ndata: [DONE]\n\n".to_string();
+    let (url, captured) = spawn_engine_mock_sse_at("/v1/chat/completions", vec![step1]).await;
+
+    let spend = Arc::new(crate::budget::SpendTracker::new(Some(0.5), &[]));
+    spend.record_usd("gpt-5", false, Some(0.75));
+    let cfg = budget_test_cfg(&dir, url, Vec::new(), spend.clone());
+    let mut chat = Chat::new("p1");
+    chat.messages.push(json!({"role": "user", "content": "hello"}));
+    cfg.store.save(&mut chat).unwrap();
+
+    let sessions = SessionManager::new();
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    let sink = Arc::new(CollectingSink::new());
+    run_turn(&sessions, sink.clone(), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+        .await
+        .unwrap();
+    sessions.end_turn(&chat.id);
+
+    assert!(captured.lock().unwrap().is_empty());
+    assert_eq!(spend.halts(), 1);
+    assert!(sink.notices().iter().any(|n| n.contains("/budget")));
+    let _ = std::fs::remove_dir_all(&dir);
 }

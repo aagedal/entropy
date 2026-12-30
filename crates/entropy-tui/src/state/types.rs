@@ -241,14 +241,62 @@ impl ToolVisibility {
     }
 }
 
+/// How much tool activity the transcript shows (`transcript_verbosity`, `/tools grouped|normal|verbose`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TranscriptVerbosity {
+    /// Consecutive tool calls (and interleaved reasoning) within a turn collapse into one
+    /// expandable activity row; failures stay individually visible.
+    #[default]
+    Grouped,
+    /// One compact card per tool call.
+    Normal,
+    /// Fully expanded tool cards (`expand_tools = true`).
+    Verbose,
+}
+
+impl TranscriptVerbosity {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "grouped" | "group" | "activity" | "quiet" => Some(Self::Grouped),
+            "normal" | "cards" | "compact" => Some(Self::Normal),
+            "verbose" | "expanded" | "full" => Some(Self::Verbose),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Grouped => "grouped",
+            Self::Normal => "normal",
+            Self::Verbose => "verbose",
+        }
+    }
+
+    /// Resolves the configured verbosity, honouring legacy `expand_tools = true` when
+    /// `transcript_verbosity` is unset or unrecognised.
+    pub fn from_config(verbosity: Option<&str>, expand_tools: Option<bool>) -> Self {
+        verbosity
+            .and_then(Self::parse)
+            .unwrap_or(if expand_tools == Some(true) {
+                Self::Verbose
+            } else {
+                Self::default()
+            })
+    }
+}
+
 /// Clickable action associated with a rendered transcript screen row.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
 pub enum TranscriptRowAction {
     /// Click on a folded-turn summary banner toggles that turn's fold state.
     ToggleTurnFold(usize),
     /// Click on a tool result row (including items inside stacked read-only groups) toggles
     /// individual expansion for that specific tool call ID.
     ToggleToolExpand(String),
+    /// Click on a grouped tool-activity row toggles expansion of the group starting at this
+    /// message index.
+    ToggleActivityGroup(usize),
 }
 
 /// CLI flag overrides preserved so accepting workspace trust mid-session does not clobber explicit CLI flags.
@@ -283,6 +331,8 @@ pub struct CliConfigOverrides {
     pub edit_mode: Option<entropy::EditMode>,
     pub image_max_dimension: Option<u32>,
     pub no_image_resize: bool,
+    /// `--max-cost <USD>` session spending cap override (`0` disables).
+    pub max_cost_usd: Option<f64>,
 }
 
 impl CliConfigOverrides {
@@ -313,6 +363,9 @@ impl CliConfigOverrides {
     /// Applies every CLI flag override uniformly onto a freshly loaded/merged [`EntropyConfig`]
     /// so startup, `/trust`, `/cd`, `/config edit`, and ACP secondary-`cwd` sessions stay in lockstep.
     pub fn apply(&self, cfg: &mut EntropyConfig) {
+        if let Some(usd) = self.max_cost_usd {
+            cfg.budget.session_usd = Some(usd);
+        }
         if let Some(reviewer) = self.approvals_reviewer {
             cfg.approvals_reviewer = Some(reviewer);
         }
@@ -444,7 +497,7 @@ pub enum TuiEvent {
     Connected {
         seq: u64,
         chat_id: Option<String>,
-        connection: Connection,
+        connection: Box<Connection>,
     },
     SkillsLoaded {
         seq: u64,
@@ -526,6 +579,11 @@ pub enum TuiEvent {
     LearnMemoryFinished {
         seq: u64,
         result: Result<entropy::LearnMemoryResult, String>,
+    },
+    /// AI-suggested session title for `/rename` (no argument), drafted into the composer.
+    ChatTitleSuggested {
+        chat_id: String,
+        result: Result<String, String>,
     },
     SkillImportFinished {
         seq: u64,
@@ -612,6 +670,16 @@ pub enum TuiEvent {
         /// to synchronously re-read and deserialize the full chat JSON from disk on turn completion.
         chat: Option<Box<Chat>>,
     },
+}
+
+/// Pre-split snapshot for an in-flight `/commit split` agent turn, verified when that turn ends.
+#[derive(Debug, Clone)]
+pub struct CommitSplitPending {
+    pub chat_id: String,
+    pub turn_id: u64,
+    pub workspace_seq: u64,
+    pub root: PathBuf,
+    pub snapshot: entropy::git::WorkingTreeSnapshot,
 }
 
 /// Outcome returned by [`super::AppState::apply_event_with_outcome`] so the event loop only reacts
@@ -1410,6 +1478,8 @@ pub struct RewindTurn {
     pub turn_number: usize,
     pub prompt: String,
     pub has_checkpoint: bool,
+    /// Already folded into the active summary checkpoint (or hidden behind `/clear`).
+    pub compacted: bool,
 }
 
 /// Ephemeral status notice shown inline in the transcript (not persisted to `chat.messages`).
@@ -1426,6 +1496,88 @@ pub struct NoticeEntry {
 pub struct QueuedPrompt {
     pub text: String,
     pub images: Vec<ImageAttachment>,
+}
+
+/// A mid-turn steer or follow-up shown in the queued strip while a turn is running.
+#[derive(Debug, Clone)]
+pub struct QueuedTurnItem {
+    pub is_steer: bool,
+    pub preview: String,
+    /// Full follow-up payload (`None` for steers) so "send now" can withdraw queued follow-ups
+    /// from the engine and re-send them merged into a single message.
+    pub follow_up: Option<QueuedPrompt>,
+}
+
+impl QueuedTurnItem {
+    pub fn steer(preview: String) -> Self {
+        Self {
+            is_steer: true,
+            preview,
+            follow_up: None,
+        }
+    }
+
+    pub fn follow_up(preview: String, payload: QueuedPrompt) -> Self {
+        Self {
+            is_steer: false,
+            preview,
+            follow_up: Some(payload),
+        }
+    }
+}
+
+/// Removes the queued steer/follow-up that a just-injected user `message` corresponds to.
+/// Follow-ups are only removed when their payload text matches, so engine-generated user nudges
+/// never drop a still-queued follow-up (whose payload "send now" would otherwise lose).
+pub(crate) fn pop_consumed_queued_item(items: &mut Vec<QueuedTurnItem>, message: &Value) {
+    if items.is_empty() {
+        return;
+    }
+    let text = match &message["content"] {
+        Value::String(s) => s.as_str(),
+        Value::Array(parts) => parts
+            .iter()
+            .find(|p| p["type"] == "text" && p.get("entropy_meta").is_none())
+            .and_then(|p| p["text"].as_str())
+            .unwrap_or(""),
+        _ => "",
+    };
+    // A follow-up whose payload matches is consumed wherever it sits: a steer sent just before
+    // the engine injected it may have been inserted ahead of it in the strip.
+    if let Some(idx) = items
+        .iter()
+        .position(|item| item.follow_up.as_ref().is_some_and(|p| p.text == text))
+    {
+        items.remove(idx);
+        return;
+    }
+    if items[0].follow_up.is_none() {
+        items.remove(0);
+    }
+}
+
+/// Joins prompt fragments (queued follow-ups first, then the live draft) into one message,
+/// skipping blank parts and capping images at `MAX_IMAGES_PER_MESSAGE`.
+pub(crate) fn merge_queued_prompts(parts: impl IntoIterator<Item = QueuedPrompt>) -> QueuedPrompt {
+    let mut merged = QueuedPrompt {
+        text: String::new(),
+        images: Vec::new(),
+    };
+    for part in parts {
+        let text = part.text.trim();
+        if !text.is_empty() {
+            if !merged.text.is_empty() {
+                merged.text.push_str("\n\n");
+            }
+            merged.text.push_str(text);
+        }
+        for img in part.images {
+            if merged.images.len() < entropy::MAX_IMAGES_PER_MESSAGE {
+                merged.images.push(img);
+            }
+        }
+    }
+    merged
 }
 
 /// Explicit target kind for a `/provider` overlay entry so built-in auto-detect or presets
@@ -1711,6 +1863,10 @@ pub enum Overlay {
     Shortcuts {
         scroll: usize,
     },
+    /// Fuzzy command palette (`Ctrl+P` / `/palette`).
+    Palette(Box<super::CommandPaletteState>),
+    /// Searchable `/settings` editor for common scalar settings.
+    Settings(Box<super::SettingsOverlayState>),
     Entropy {
         anim_tick: usize,
         /// Remaining frames for one-shot playback (`None` loops infinitely in fullscreen mode).
@@ -1888,6 +2044,9 @@ pub enum CommandAction {
     },
     Compact {
         focus: Option<String>,
+        /// Partial compaction: summarize only the turns before the user message at this index,
+        /// keeping it and everything after verbatim (rewind picker `c` / `/compact before <N>`).
+        before_index: Option<usize>,
     },
     Handoff {
         goal: String,
@@ -1895,6 +2054,13 @@ pub enum CommandAction {
     LearnMemory {
         focus: Option<String>,
     },
+    /// `/commit split [--split <guidance>]`: snapshot the working tree, then run an agent turn
+    /// that splits uncommitted changes into logical commits (verified afterwards).
+    CommitSplit {
+        focus: Option<String>,
+    },
+    /// `/rename` without a title: ask the `[classifier]` (or active) model for a suggestion.
+    SuggestChatTitle,
     ImportSkills {
         options: entropy::SkillImportOptions,
     },
