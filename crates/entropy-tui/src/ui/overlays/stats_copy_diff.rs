@@ -12,8 +12,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::state::{AppState, CopyFilterTab, CopyItem, CopyItemKind, truncate_inline};
 use super::{draw_filter_bar, list_highlight_style, surface_style};
 use super::super::{
-    ALT_ARROWS_COMPACT, ALT_ARROWS_LABEL, ALT_C_LABEL, ALT_ENTER_LABEL, ALT_M_LABEL, ALT_P_LABEL,
-    ALT_R_LABEL, ALT_T_LABEL, blend_color, c_accent, c_accent_alt, c_badge_fg, c_border_focus, c_border_subtle,
+    ALT_ARROWS_COMPACT, ALT_ARROWS_LABEL, ALT_ENTER_LABEL, blend_color, c_accent, c_accent_alt, c_badge_fg, c_border_focus, c_border_subtle,
     c_branch, c_code_bg, c_diff_add_bg, c_diff_del_bg, c_err, c_key_bg, c_muted, c_ok,
     c_surface_bg, c_surface_fg, c_user_bg, c_user_fg, c_warn,
 };
@@ -927,73 +926,90 @@ pub(super) fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, state: &App
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 
-    let subagents_desc = format!("Inspect, cycle ({ALT_ARROWS_COMPACT}), cancel, or review/apply worktree patches");
-    let provider_keys = format!("{ALT_P_LABEL} / F2");
-    let model_keys = format!("{ALT_M_LABEL} / F3");
-    let raw_keys = format!("{ALT_R_LABEL} / F4");
-    let copy_keys = format!("{ALT_C_LABEL} / F5");
-    let threads_keys = format!("{ALT_T_LABEL} / F9");
-    let sections: &[(&str, &[(&str, &str)])] = &[
+    // Remappable rows read the effective `[keybindings]` map so remaps show up here.
+    let km = &state.keymap;
+    let k = |id: &str| -> String {
+        let label = km.label(id);
+        if label.is_empty() { "(unbound)".into() } else { label }
+    };
+    let pair = |a: &str, b: &str| format!("{} · {}", k(a), k(b));
+    let row = |keys: String, desc: &str| (keys, desc.to_string());
+    let lit = |keys: &str, desc: &str| (keys.to_string(), desc.to_string());
+    let subagents_desc = format!(
+        "Inspect, cycle ({ALT_ARROWS_COMPACT}), cancel, or review/apply worktree patches (empty composer)"
+    );
+    let mut sections: Vec<(&str, Vec<(String, String)>)> = Vec::new();
+    if !km.warnings.is_empty() {
+        sections.push((
+            "Keybinding Warnings",
+            km.warnings.iter().map(|w| lit("⚠ [keybindings]", w)).collect(),
+        ));
+    }
+    sections.extend([
         (
             "Frequent & Modes",
-            &[
-                ("Shift+Tab", "Toggle Plan (read-only) ↔ Build mode"),
-                (provider_keys.as_str(), "Switch local server, cloud API provider, or profile"),
-                (model_keys.as_str(), "Filter & switch active model"),
-                (threads_keys.as_str(), "Open multi-thread overview (switch, close, archive)"),
-                ("Ctrl+S", "Open hierarchical sessions tree"),
-                ("Ctrl+P", "Command palette: fuzzy-search every command, skill, agent & action"),
-                ("? / F1", "Open this keyboard shortcuts viewer (when input empty / anytime)"),
-                ("Remote Mac Opt", "Set `macos_option_shortcuts = true` in config.toml (or use F2–F5)"),
-                ("Ctrl+Q", "Quit Entropy (or double-tap Ctrl+C)"),
+            vec![
+                row(k("toggle_plan_mode"), "Toggle Plan (read-only) ↔ Build mode"),
+                row(k("open_provider_picker"), "Switch local server, cloud API provider, or profile"),
+                row(k("open_model_picker"), "Filter & switch active model"),
+                row(k("open_threads"), "Open multi-thread overview (switch, close, archive)"),
+                row(k("open_sessions"), "Open hierarchical sessions tree"),
+                row(k("open_command_palette"), "Command palette: fuzzy-search every command, skill, agent & action"),
+                row(k("open_shortcuts"), "Open this keyboard shortcuts viewer (`?` only when input is empty)"),
+                lit("Remote Mac Opt", "Set `macos_option_shortcuts = true` in config.toml (or use F2–F5)"),
+                lit("[keybindings]", "Remap actions in ~/.config/entropy/config.toml (e.g. open_commands_view = \"f6\")"),
+                row(k("quit"), "Quit Entropy (or double-tap Ctrl+C)"),
             ],
         ),
         (
             "During a Turn",
-            &[
-                ("Enter", "Send prompt · mid-turn steer while busy · queue while connecting"),
-                (ALT_ENTER_LABEL, "Queue follow-up message (runs after current turn completes)"),
-                ("Ctrl+Enter / ^X", "Send now: stop turn & send queued follow-ups + draft as one message"),
-                ("Esc / Ctrl+C", "Stop turn (restores prompt to edit if no edits yet) · cancel queued"),
-                ("y / p / P / v", "Allow · session prefix · save prefix · view full command/diff"),
-                ("a / n / f / ?", "Auto-allow session · deny · deny with feedback · explain bash cmd"),
-                ("Ctrl+A", subagents_desc.as_str()),
-                ("Ctrl+B / F6", "Expand ongoing & recent bash commands (full command + live output)"),
-                ("F7", "Collapse / restore docked right-hand Sub-agents & Commands sidebars"),
+            vec![
+                lit("Enter", "Send prompt · mid-turn steer while busy · queue while connecting"),
+                lit(ALT_ENTER_LABEL, "Queue follow-up message (runs after current turn completes)"),
+                row(k("send_now"), "Send now: stop turn & send queued follow-ups + draft as one message"),
+                lit("Esc / Ctrl+C", "Stop turn (restores prompt to edit if no edits yet) · cancel queued"),
+                lit("y / p / P / v", "Allow · session prefix · save prefix · view full command/diff"),
+                lit("a / n / f / ?", "Auto-allow session · deny · deny with feedback · explain bash cmd"),
+                row(k("open_subagents"), &subagents_desc),
+                row(k("open_commands_view"), "Expand ongoing & recent bash commands (full command + live output)"),
+                row(k("toggle_sidebar"), "Collapse / restore docked right-hand Sub-agents & Commands sidebars"),
             ],
         ),
         (
             "Transcript & History",
-            &[
-                ("Ctrl+F", "Search inside current transcript (Enter / Shift+Enter to jump)"),
-                ("Ctrl+R", "Reverse search prompt history"),
-                ("Esc × 2", "Rewind or fork from any prior user turn (restores checkpoints)"),
-                ("Ctrl+T", "Collapse / expand model reasoning blocks"),
-                ("Ctrl+E", "Toggle compact vs. full tool output (when composer empty; else line end)"),
-                ("Ctrl+O", "Copy last assistant response to clipboard (OSC 52 + OS)"),
-                ("Alt+V / F8", "Vim transcript copy mode (hjkl · {/} user msgs · v/V · y yank)"),
-                ("Ctrl/Cmd+Click", "Open URL or workspace file:line directly from transcript"),
-                (copy_keys.as_str(), "Open /copy picker for latest bash commands, outputs & code blocks"),
-                ("Mouse drag", "Select & copy transcript text directly (2× word · 3× full line)"),
-                (raw_keys.as_str(), "Toggle borderless raw native scrollback for text selection"),
-                ("Ctrl+↑ / Alt+↑", "Jump to previous / next user message (also Shift/Alt+PgUp/PgDn)"),
-                ("PgUp / PgDn", "Scroll transcript (also Shift+↑/↓, Ctrl+U/D, mouse wheel, Home/End)"),
+            vec![
+                row(k("open_transcript_search"), "Search inside current transcript (Enter / Shift+Enter to jump)"),
+                row(k("open_history_search"), "Reverse search prompt history"),
+                row(k("open_rewind"), "Rewind or fork from any prior user turn (restores checkpoints)"),
+                row(k("toggle_thinking"), "Collapse / expand model reasoning blocks"),
+                row(k("toggle_tool_cards"), "Toggle compact vs. full tool output (when composer empty; else line end)"),
+                row(k("copy_last_response"), "Copy last assistant response to clipboard (OSC 52 + OS)"),
+                row(k("enter_copy_mode"), "Vim transcript copy mode (hjkl · {/} user msgs · v/V · y yank)"),
+                lit("Ctrl/Cmd+Click", "Open URL or workspace file:line directly from transcript"),
+                row(k("open_copy_picker"), "Open /copy picker for latest bash commands, outputs & code blocks"),
+                lit("Mouse drag", "Select & copy transcript text directly (2× word · 3× full line)"),
+                row(k("open_raw_scrollback"), "Toggle borderless raw native scrollback for text selection"),
+                row(
+                    pair("jump_prev_user_message", "jump_next_user_message"),
+                    "Jump to previous / next user message (also Alt+↓, Shift/Alt+PgUp/PgDn)",
+                ),
+                lit("PgUp / PgDn", "Scroll transcript (also Shift+↑/↓, Ctrl+U/D, mouse wheel, Home/End)"),
             ],
         ),
         (
             "Composer & Quick Prefixes",
-            &[
-                ("Shift+Enter / ^J", "Insert newline (or trailing `\\` + Enter; Up/Down moves rows then history)"),
-                ("Alt+Up / Alt+S", "Pop queued · stash/pop draft (/stash)"),
-                (ALT_ARROWS_LABEL, "Jump backward / forward by word (also Ctrl+← / Ctrl+→)"),
-                ("Ctrl+W / Alt+D", "Delete previous / next word (also Ctrl+Backspace, Ctrl+K, Ctrl+U)"),
-                ("Ctrl+Z / Ctrl+Y", "Undo / redo composer edits · ↑ on empty input restores a cleared draft"),
-                ("Ctrl+V", "Paste image directly from OS clipboard (also drag-and-drop path)"),
-                ("Ctrl+G", "Edit current draft in external $VISUAL / $EDITOR"),
-                ("/ · @ · !", "Slash autocomplete · @file / @file#start-end · !local shell"),
+            vec![
+                lit("Shift+Enter / ^J", "Insert newline (or trailing `\\` + Enter; Up/Down moves rows then history)"),
+                row(pair("pop_queued_prompt", "stash_draft"), "Pop queued · stash/pop draft (/stash)"),
+                lit(ALT_ARROWS_LABEL, "Jump backward / forward by word (also Ctrl+← / Ctrl+→)"),
+                lit("Ctrl+W / Alt+D", "Delete previous / next word (also Ctrl+Backspace, Ctrl+K, Ctrl+U)"),
+                lit("Ctrl+Z / Ctrl+Y", "Undo / redo composer edits · ↑ on empty input restores a cleared draft"),
+                row(k("paste_clipboard_image"), "Paste image directly from OS clipboard (also drag-and-drop path)"),
+                row(k("edit_in_external_editor"), "Edit current draft in external $VISUAL / $EDITOR"),
+                lit("/ · @ · !", "Slash autocomplete · @file / @file#start-end · !local shell"),
             ],
         ),
-    ];
+    ]);
 
     let desc_w = inner.width.saturating_sub(23).max(16) as usize;
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -1008,7 +1024,7 @@ pub(super) fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, state: &App
                 Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
             ),
         ]));
-        for &(keys, desc) in *entries {
+        for (keys, desc) in entries {
             let key_chip = format!(" {keys:<15} ");
             let wrapped = wrap_plain(desc, desc_w);
             for (w_idx, part) in wrapped.into_iter().enumerate() {

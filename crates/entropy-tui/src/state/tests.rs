@@ -6862,3 +6862,194 @@ mod composer_ergonomics {
         assert_eq!(suggest(&mut state, "/minimal-context st"), vec!["/minimal status"]);
     }
 }
+
+#[tokio::test]
+async fn keybindings_remap_unbind_and_live_reload_drive_key_dispatch() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use tokio::sync::mpsc;
+
+    let ctrl = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    let mut state = test_state();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    state.config.keybindings = serde_json::from_value(json!({
+        "open_commands_view": ["ctrl+shift+b", "f6"],
+        "open_subagents": "alt+a",
+        "toggle_sidebar": [],
+        "quit": "ctrl+shift+q",
+    }))
+    .unwrap();
+
+    // Live reload: the next key press picks up the edited `[keybindings]` table.
+    crate::input::handle_key_event(&mut state, ctrl('b'), &tx);
+    assert!(state.keymap.is_built_from(&state.config.keybindings));
+    assert!(state.overlay.is_none(), "Ctrl+B is no longer bound");
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(
+            KeyCode::Char('B'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ),
+        &tx,
+    );
+    assert!(matches!(state.overlay, Some(Overlay::Commands { .. })));
+    // The remapped chord also toggles the overlay closed again.
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(
+            KeyCode::Char('B'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ),
+        &tx,
+    );
+    assert!(state.overlay.is_none());
+
+    // Unbound default `Ctrl+A` on an empty composer no longer opens sub-agents; `Alt+A` does.
+    crate::input::handle_key_event(&mut state, ctrl('a'), &tx);
+    assert!(state.overlay.is_none());
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT),
+        &tx,
+    );
+    assert!(matches!(state.overlay, Some(Overlay::Agents { .. })));
+    state.overlay = None;
+
+    // `F7` is unbound: the sidebar state is unchanged.
+    let collapsed = state.sidebar_hidden;
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::F(7), KeyModifiers::NONE),
+        &tx,
+    );
+    assert_eq!(state.sidebar_hidden, collapsed);
+
+    // Default `Ctrl+Q` no longer quits; the remapped chord does.
+    crate::input::handle_key_event(&mut state, ctrl('q'), &tx);
+    assert!(!state.should_quit);
+
+    // The palette's key column shows the effective binding.
+    let entries = state.build_palette_entries(&[]);
+    let commands = entries
+        .iter()
+        .find(|e| e.key == "action:open_commands_view")
+        .unwrap();
+    assert_eq!(commands.keys, "Ctrl+Shift+B / F6");
+    let sidebar = entries
+        .iter()
+        .find(|e| e.key == "action:toggle_sidebar")
+        .unwrap();
+    assert!(sidebar.keys.is_empty());
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e.key == "action:open_command_palette")
+    );
+
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(
+            KeyCode::Char('Q'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ),
+        &tx,
+    );
+    assert!(state.should_quit);
+}
+
+#[tokio::test]
+async fn bound_actions_keep_composer_context_rules() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use tokio::sync::mpsc;
+
+    let ctrl = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    let mut state = test_state();
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    // `Ctrl+A` / `Ctrl+E` keep line start / end in a non-empty composer.
+    state.composer.insert_str("hello");
+    crate::input::handle_key_event(&mut state, ctrl('a'), &tx);
+    assert!(state.overlay.is_none());
+    assert_eq!(state.composer.cursor, 0);
+    crate::input::handle_key_event(&mut state, ctrl('e'), &tx);
+    assert_eq!(state.composer.cursor, 5);
+
+    // Plain-character bindings (`?`) are typed when the composer has text…
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE),
+        &tx,
+    );
+    assert_eq!(state.composer.text, "hello?");
+    assert!(state.overlay.is_none());
+    // …and open the shortcuts viewer when it is empty.
+    state.composer.clear();
+    state.on_composer_edited();
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Char('?'), KeyModifiers::SHIFT),
+        &tx,
+    );
+    assert!(matches!(state.overlay, Some(Overlay::Shortcuts { .. })));
+    state.overlay = None;
+
+    // `Ctrl+P` moves up inside an open slash popup instead of opening the palette.
+    state.composer.insert_str("/");
+    state.on_composer_edited();
+    assert!(state.has_slash_suggestions());
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        &tx,
+    );
+    let selected = state.slash_selected;
+    crate::input::handle_key_event(&mut state, ctrl('p'), &tx);
+    assert!(state.overlay.is_none());
+    assert!(state.slash_selected < selected);
+    state.composer.clear();
+    state.on_composer_edited();
+    crate::input::handle_key_event(&mut state, ctrl('p'), &tx);
+    assert!(matches!(state.overlay, Some(Overlay::Palette(_))));
+    state.overlay = None;
+
+    // Remapping the palette frees `Ctrl+P` (no popup: nothing happens).
+    state.config.keybindings =
+        serde_json::from_value(json!({ "open_command_palette": "f10" })).unwrap();
+    crate::input::handle_key_event(&mut state, ctrl('p'), &tx);
+    assert!(state.overlay.is_none());
+    crate::input::handle_key_event(
+        &mut state,
+        KeyEvent::new(KeyCode::F(10), KeyModifiers::NONE),
+        &tx,
+    );
+    assert!(matches!(state.overlay, Some(Overlay::Palette(_))));
+}
+
+#[test]
+fn keybinding_warnings_surface_at_startup_and_on_reload() {
+    let mut state = test_state();
+    let before = state.notices.len();
+    state.config.keybindings = serde_json::from_value(json!({
+        "open_sessions": "ctrl+b",
+        "toggle_thinking": "ctrl+nope",
+    }))
+    .unwrap();
+    assert!(state.sync_keymap());
+    assert!(!state.sync_keymap(), "unchanged config must not rebuild");
+    let pushed: Vec<&str> = state.notices[before..]
+        .iter()
+        .map(|n| n.text.as_str())
+        .collect();
+    assert!(
+        pushed
+            .iter()
+            .any(|t| t.contains("replacing its default action `open_commands_view`")),
+        "{pushed:?}"
+    );
+    assert!(
+        pushed
+            .iter()
+            .any(|t| t.contains("toggle_thinking") && t.contains("keeping default")),
+        "{pushed:?}"
+    );
+    assert_eq!(state.keymap.label("toggle_thinking"), "Ctrl+T");
+}

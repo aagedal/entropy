@@ -127,38 +127,46 @@ fn jsonl_sink_filters_deltas_and_emits_real_usage_summary() {
 
 #[test]
 fn alt_shortcuts_handle_alt_chords_and_macos_option_chars() {
+    // Remappable Alt / F-key shortcuts resolve through the default keymap.
+    let keymap = Keymap::default();
+    let bound = |key: KeyEvent, opt: bool| keymap.lookup(key, opt).map(|action| action.id);
+    for (ch, id) in [
+        ('p', "open_provider_picker"),
+        ('m', "open_model_picker"),
+        ('r', "open_raw_scrollback"),
+        ('c', "open_copy_picker"),
+        ('t', "open_threads"),
+        ('s', "stash_draft"),
+        ('v', "enter_copy_mode"),
+    ] {
+        for opt in [false, true] {
+            assert_eq!(
+                bound(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::ALT), opt),
+                Some(id)
+            );
+        }
+    }
     assert_eq!(
-        match_alt_shortcut(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT)),
-        Some(AltShortcut::Provider)
+        bound(KeyEvent::new(KeyCode::F(9), KeyModifiers::NONE), false),
+        Some("open_threads")
     );
     assert_eq!(
-        match_alt_shortcut(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT)),
-        Some(AltShortcut::Model)
+        bound(KeyEvent::new(KeyCode::Char('†'), KeyModifiers::NONE), true),
+        Some("open_threads")
     );
     assert_eq!(
-        match_alt_shortcut(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::ALT)),
-        Some(AltShortcut::RawScrollback)
-    );
-    assert_eq!(
-        match_alt_shortcut(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT)),
-        Some(AltShortcut::CopyPicker)
-    );
-    assert_eq!(
-        match_alt_shortcut(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT)),
-        Some(AltShortcut::Threads)
-    );
-    assert_eq!(
-        match_alt_shortcut_with(KeyEvent::new(KeyCode::F(9), KeyModifiers::NONE), false),
-        Some(AltShortcut::Threads)
-    );
-    assert_eq!(
-        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('†'), KeyModifiers::NONE), true),
-        Some(AltShortcut::Threads)
-    );
-    assert_eq!(
-        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('†'), KeyModifiers::NONE), false),
+        bound(KeyEvent::new(KeyCode::Char('†'), KeyModifiers::NONE), false),
         None
     );
+    assert_eq!(
+        bound(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            false
+        ),
+        Some("open_command_palette")
+    );
+
+    // Built-in (non-remappable) Alt editing chords.
     assert_eq!(
         match_alt_shortcut(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT)),
         Some(AltShortcut::WordLeft)
@@ -176,53 +184,54 @@ fn alt_shortcuts_handle_alt_chords_and_macos_option_chars() {
         Some(AltShortcut::FollowUpEnter)
     );
     assert_eq!(
-        match_alt_shortcut(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)),
+        match_alt_shortcut(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT)),
+        None
+    );
+    assert_eq!(
+        match_alt_shortcut(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)),
         None
     );
 
     // Non-Alt function-key fallbacks work on every OS regardless of `macos_option_shortcuts`.
     for opt in [false, true] {
+        for (f, id) in [
+            (2, "open_provider_picker"),
+            (3, "open_model_picker"),
+            (4, "open_raw_scrollback"),
+            (5, "open_copy_picker"),
+        ] {
+            assert_eq!(
+                bound(KeyEvent::new(KeyCode::F(f), KeyModifiers::NONE), opt),
+                Some(id)
+            );
+        }
         assert_eq!(
-            match_alt_shortcut_with(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE), opt),
-            Some(AltShortcut::Provider)
-        );
-        assert_eq!(
-            match_alt_shortcut_with(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE), opt),
-            Some(AltShortcut::Model)
-        );
-        assert_eq!(
-            match_alt_shortcut_with(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE), opt),
-            Some(AltShortcut::RawScrollback)
-        );
-        assert_eq!(
-            match_alt_shortcut_with(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE), opt),
-            Some(AltShortcut::CopyPicker)
-        );
-        assert_eq!(
-            match_alt_shortcut_with(KeyEvent::new(KeyCode::F(2), KeyModifiers::CONTROL), opt),
+            bound(KeyEvent::new(KeyCode::F(2), KeyModifiers::CONTROL), opt),
             None
         );
     }
 
     // Opt-in macOS Option-composed characters: off leaves symbols free to type; on maps shortcuts.
     for ch in ['π', '∏', 'µ', 'μ', '’', '®', '∫', 'ƒ', '∂'] {
+        let key = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
         assert_eq!(
-            match_alt_shortcut_with(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), false),
+            bound(key, false),
             None,
             "{ch} must stay typeable when macos_option_shortcuts is false"
         );
+        assert_eq!(match_alt_shortcut_with(key, false), None);
     }
     assert_eq!(
-        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('π'), KeyModifiers::NONE), true),
-        Some(AltShortcut::Provider)
+        bound(KeyEvent::new(KeyCode::Char('π'), KeyModifiers::NONE), true),
+        Some("open_provider_picker")
     );
     assert_eq!(
-        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('µ'), KeyModifiers::NONE), true),
-        Some(AltShortcut::Model)
+        bound(KeyEvent::new(KeyCode::Char('µ'), KeyModifiers::NONE), true),
+        Some("open_model_picker")
     );
     assert_eq!(
-        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('®'), KeyModifiers::NONE), true),
-        Some(AltShortcut::RawScrollback)
+        bound(KeyEvent::new(KeyCode::Char('®'), KeyModifiers::NONE), true),
+        Some("open_raw_scrollback")
     );
     assert_eq!(
         match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('∫'), KeyModifiers::NONE), true),
@@ -238,31 +247,20 @@ fn alt_shortcuts_handle_alt_chords_and_macos_option_chars() {
     );
     // Nordic macOS layouts (Norwegian/Swedish/Danish/Finnish) compose Opt+M as `’` (U+2019).
     assert_eq!(
-        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('’'), KeyModifiers::NONE), true),
-        Some(AltShortcut::Model)
+        bound(KeyEvent::new(KeyCode::Char('’'), KeyModifiers::NONE), true),
+        Some("open_model_picker")
     );
     assert_eq!(
-        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('’'), KeyModifiers::ALT), true),
-        Some(AltShortcut::Model)
+        bound(KeyEvent::new(KeyCode::Char('’'), KeyModifiers::ALT), true),
+        Some("open_model_picker")
     );
     // `ç` (French/Portuguese/Turkish) and `ß` (German/Austrian QWERTZ primary key) are
     // legitimately typed in prose and must never trigger CopyPicker or StashDraft.
-    assert_eq!(
-        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('ç'), KeyModifiers::NONE), true),
-        None
-    );
-    assert_eq!(
-        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('ß'), KeyModifiers::NONE), true),
-        None
-    );
-    assert_eq!(
-        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT), true),
-        Some(AltShortcut::StashDraft)
-    );
-    assert_eq!(
-        match_alt_shortcut_with(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT), false),
-        Some(AltShortcut::StashDraft)
-    );
+    for ch in ['ç', 'ß'] {
+        let key = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+        assert_eq!(bound(key, true), None);
+        assert_eq!(match_alt_shortcut_with(key, true), None);
+    }
 
     // Config helper defaults to OS behavior and respects explicit overrides + safe project split.
     let default_cfg = EntropyConfig::default();

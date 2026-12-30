@@ -54,8 +54,7 @@ use crate::connect::{
 };
 use crate::headless::run_headless;
 use crate::input::{
-    AltShortcut, LoopEffect, MouseEffect, handle_key_event, handle_mouse_event,
-    handle_overlay_paste, match_alt_shortcut_with,
+    LoopEffect, MouseEffect, handle_key_event, handle_mouse_event, handle_overlay_paste,
 };
 use crate::platform::{
     EnableButtonMouseCapture, copy_last_response, copy_text_to_clipboard, open_config_editor,
@@ -3611,11 +3610,16 @@ fn enter_raw_scrollback_view<W: io::Write>(
         } else {
             write!(out, "{plain}")?;
         }
-        writeln!(
-            out,
-            "--- Press Enter, Esc, q, {}, or F4 to return to Entropy ---",
-            ui::ALT_R_LABEL
-        )?;
+        let toggle_keys = state.keymap.label("open_raw_scrollback");
+        if toggle_keys.is_empty() {
+            writeln!(out, "--- Press Enter, Esc, or q to return to Entropy ---")?;
+        } else {
+            writeln!(
+                out,
+                "--- Press Enter, Esc, q, or {} to return to Entropy ---",
+                toggle_keys.replace(" / ", ", ")
+            )?;
+        }
         out.flush()
     })();
 
@@ -3628,10 +3632,10 @@ fn enter_raw_scrollback_view<W: io::Write>(
                     let exit = matches!(
                         key.code,
                         KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q')
-                    ) || matches!(
-                        match_alt_shortcut_with(key, macos_opt_chars),
-                        Some(AltShortcut::RawScrollback)
-                    ) || (key.modifiers.contains(KeyModifiers::CONTROL)
+                    ) || state
+                        .keymap
+                        .is_bound(key, "open_raw_scrollback", macos_opt_chars)
+                        || (key.modifiers.contains(KeyModifiers::CONTROL)
                         && key.code == KeyCode::Char('c'));
                     if exit {
                         break;
