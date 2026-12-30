@@ -355,6 +355,8 @@ on_failure = "block"   # "keep" (default) | "block"
 - **On failure** (non-zero exit, error or timeout):
   - `on_failure = "keep"` (default, fail-open): the original result is kept and a diagnostic tail is appended.
   - `on_failure = "block"` (fail-closed, recommended for redaction): the result is replaced with `[withheld: post-tool rewrite hook failed (…)]`, no hook output tail is added (it could echo the unredacted text), and later rewrite hooks are skipped.
+- Rewrite hooks still run when a turn is stopped right after a tool finishes, and a stop while a `block` hook is pending withholds the result rather than keeping the raw output.
+- They also apply to tool calls made by sub-agents the model spawns, and a hook scoped to `read`, `grep`, `glob`, `outline` or `git_read` also covers the `batch` tool, which can chain those operations.
 - Live streaming output in the TUI (for example a running `bash` command) is shown before the hook runs. Only the final result is rewritten.
 - Rewrite hooks need the local or OS-sandboxed command runner. They fail (and follow `on_failure`) on runners that can't pass stdin.
 

@@ -330,6 +330,11 @@ pub struct SubagentCapabilities {
     /// Optional shared session spending tracker (`[budget]`): sub-agent requests are recorded
     /// against the parent session's cap and the sub-agent stops once the cap is reached.
     pub spend: Option<Arc<crate::budget::SpendTracker>>,
+    /// Parent session hooks. Only `post-tool` `rewrite = true` hooks apply inside sub-agents, so
+    /// redaction covers sub-agent tool results too (set from the parent's [`HookRunner`]).
+    ///
+    /// [`HookRunner`]: crate::hooks::HookRunner
+    pub hooks: Option<crate::hooks::HookRunner>,
 }
 
 impl SubagentCapabilities {
@@ -2394,6 +2399,7 @@ async fn run_subagent_loop_with_capabilities_body(
                                         direct_secrets: caps_ref.direct_secrets.clone(),
                                         max_depth: 1,
                                         spend: caps_ref.spend.clone(),
+                                        hooks: caps_ref.hooks.clone(),
                                     };
                                     let max_steps_ceiling = sub_budget.max_steps.clamp(1, 8);
                                     let remaining_dur = deadline.map(|dl| {
@@ -2660,6 +2666,7 @@ async fn run_subagent_loop_with_capabilities_body(
                                     direct_secrets: caps.direct_secrets.clone(),
                                     max_depth: 1,
                                     spend: caps.spend.clone(),
+                                    hooks: caps.hooks.clone(),
                                 };
                                 let max_steps_ceiling = sub_budget.max_steps.clamp(1, 8);
                                 let remaining_dur = deadline.map(|dl| {
@@ -2957,6 +2964,29 @@ async fn run_subagent_loop_with_capabilities_body(
             for (call_idx, (sub_call, (executed, mut tool_out))) in
                 reply.calls.iter().zip(outputs).enumerate()
             {
+                if executed
+                    && let Some(hooks) = caps.hooks.as_ref()
+                    && hooks.has_rewrite_for_tool(&sub_call.name)
+                {
+                    // Redaction hooks run with a fresh channel: the bounded hook timeout decides,
+                    // and a stop must never let unredacted output into the child transcript.
+                    let (_keep, hook_cancel) = watch::channel(false);
+                    let outcome = hooks
+                        .run_post_tool_with_output(
+                            &sub_call.name,
+                            None,
+                            Some(&sub_call.arguments),
+                            crate::attachments::tool_result_text(&tool_out),
+                            hook_cancel,
+                        )
+                        .await;
+                    if let Some(rewritten) = &outcome.rewritten {
+                        crate::attachments::replace_tool_result_text(&mut tool_out, rewritten);
+                    }
+                    if let Some(diag) = &outcome.notes {
+                        crate::attachments::append_tool_result_note(&mut tool_out, diag);
+                    }
+                }
                 let failed = tool_output_failed(&sub_call.name, &tool_out);
                 if executed
                     && let Some(nudge) =
@@ -4213,7 +4243,10 @@ impl DefaultSubagentHandler {
                 let observer = self.observer.clone();
                 let persistence = self.persistence.clone();
                 let lsp = self.lsp.clone();
-                let capabilities = self.capabilities.clone();
+                let mut capabilities = self.capabilities.clone();
+                if hooks.is_some() {
+                    capabilities.hooks = hooks.clone();
+                }
                 let board = self.board.clone();
                 let spawn_chat_id = chat_id.clone();
                 let spawn_id = bg_id.clone();
@@ -4384,7 +4417,13 @@ impl DefaultSubagentHandler {
                 self.persistence.as_ref(),
                 sub_budget,
                 self.lsp.clone(),
-                self.capabilities.clone(),
+                {
+                    let mut caps = self.capabilities.clone();
+                    if hooks.is_some() {
+                        caps.hooks = hooks.clone();
+                    }
+                    caps
+                },
                 self.sessions.as_deref(),
                 self.board.clone(),
                 None,

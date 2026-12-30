@@ -171,6 +171,22 @@ impl HookConfig {
         self.tools.iter().any(|t| t == name || t == "*")
     }
 
+    /// Like [`Self::matches`] for `post-tool` rewrite hooks, but a hook scoped to any read-only
+    /// operation that the `batch` tool can chain (`read`, `grep`, `glob`, `outline`, `git_read`)
+    /// also covers `batch`, so redaction can't be sidestepped by reading through `batch`.
+    pub fn matches_rewrite(&self, tool_name: &str) -> bool {
+        if !self.rewrite {
+            return false;
+        }
+        if self.matches(HookEvent::PostTool, Some(tool_name)) {
+            return true;
+        }
+        tool_name == "batch"
+            && ["read", "grep", "glob", "outline", "git_read"]
+                .iter()
+                .any(|op| self.matches(HookEvent::PostTool, Some(op)))
+    }
+
     /// Convenience constructor for an enabled hook with default options.
     pub fn new(event: HookEvent, command: impl Into<String>) -> Self {
         Self {
@@ -486,11 +502,19 @@ impl HookRunner {
     ) -> PostToolHookResult {
         let mut notes = Vec::new();
         let mut rewritten: Option<String> = None;
-        for hook in &self.hooks {
+        for (idx, hook) in self.hooks.iter().enumerate() {
             if *cancel.borrow() {
+                // Fail closed: if a not-yet-run redaction hook would have blocked on failure,
+                // never hand the unredacted output back just because the turn was stopped.
+                if self.hooks[idx..].iter().any(|h| {
+                    h.on_failure == HookFailurePolicy::Block && h.matches_rewrite(tool_name)
+                }) {
+                    rewritten = Some(withheld_notice("turn stopped"));
+                }
                 break;
             }
-            if !hook.matches(HookEvent::PostTool, Some(tool_name)) {
+            if !hook.matches(HookEvent::PostTool, Some(tool_name)) && !hook.matches_rewrite(tool_name)
+            {
                 continue;
             }
             if !hook.rewrite {
@@ -559,9 +583,7 @@ impl HookRunner {
 
     /// Returns `true` when an enabled `rewrite = true` `post-tool` hook matches `tool_name`.
     pub fn has_rewrite_for_tool(&self, tool_name: &str) -> bool {
-        self.hooks
-            .iter()
-            .any(|h| h.rewrite && h.matches(HookEvent::PostTool, Some(tool_name)))
+        self.hooks.iter().any(|h| h.matches_rewrite(tool_name))
     }
 
     /// Fires matching hooks for a notification-style `event` (`needs-input`, `interrupt`,
@@ -1865,6 +1887,48 @@ mod tests {
             !ser.contains("rewrite") && !ser.contains("on_failure"),
             "{ser}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rewrite_hook_fails_closed_when_already_cancelled() {
+        let dir = unique_dir("rewrite-cancelled");
+        let runner: Arc<dyn CommandRunner> = Arc::new(LocalShellRunner::new(&dir));
+        let (tx, rx) = watch::channel(false);
+        tx.send(true).unwrap();
+
+        // A blocking redaction hook that never got to run must not hand back the raw output.
+        let hr = HookRunner::new(
+            vec![rewrite_hook("cat", HookFailurePolicy::Block)],
+            runner.clone(),
+        );
+        let out = hr
+            .run_post_tool_with_output("read", None, None, "SECRET", rx.clone())
+            .await;
+        let withheld = out.rewritten.unwrap();
+        assert!(
+            withheld.starts_with("[withheld:") && !withheld.contains("SECRET"),
+            "{withheld}"
+        );
+
+        // A `read`-scoped redaction hook also covers `batch` (which can chain reads).
+        let mut scoped = rewrite_hook("cat", HookFailurePolicy::Block);
+        scoped.tools = vec!["read".into()];
+        assert!(scoped.matches_rewrite("batch") && scoped.matches_rewrite("read"));
+        assert!(!scoped.matches_rewrite("bash"));
+        let hr = HookRunner::new(vec![scoped], runner.clone());
+        assert!(hr.has_rewrite_for_tool("batch"));
+
+        // `keep` hooks keep their documented best-effort behaviour.
+        let hr = HookRunner::new(
+            vec![rewrite_hook("cat", HookFailurePolicy::Keep)],
+            runner.clone(),
+        );
+        let out = hr
+            .run_post_tool_with_output("read", None, None, "SECRET", rx.clone())
+            .await;
+        assert_eq!(out.rewritten, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

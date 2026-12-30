@@ -602,6 +602,23 @@ pub(crate) fn dispatch_action(
             sub_rules.allow_trusted_verify =
                 state.is_workspace_trusted() || state.sandbox.is_enabled();
             sub_rules.sandbox_enforces_path_rules = state.sandbox.is_enabled();
+            // Redaction (`post-tool` + `rewrite = true`) hooks also cover custom agents.
+            let rewrite_hooks = {
+                let rewrite: Vec<entropy::HookConfig> =
+                    state.config.hooks.iter().filter(|h| h.rewrite).cloned().collect();
+                (!rewrite.is_empty()).then(|| {
+                    let hook_runner: std::sync::Arc<dyn entropy::CommandRunner> =
+                        match &runner {
+                            Some(r) => r.clone(),
+                            None => std::sync::Arc::new(
+                                entropy::LocalShellRunner::new(&root).with_stripped_env(
+                                    entropy::collect_config_secret_env_vars(&state.config),
+                                ),
+                            ),
+                        };
+                    entropy::HookRunner::new(rewrite, hook_runner)
+                })
+            };
             let sub_caps = entropy::SubagentCapabilities {
                 runner,
                 sandbox: state.sandbox,
@@ -612,6 +629,7 @@ pub(crate) fn dispatch_action(
                 direct_secrets,
                 max_depth: state.config.subagent.max_depth.unwrap_or(1),
                 spend: Some(state.spend.clone()),
+                hooks: rewrite_hooks,
             };
             let profile = entropy::RuntimeProfile::detect(&endpoint);
             let sub_budget = entropy::SubagentBudget::for_profile(&profile, agent.mode)

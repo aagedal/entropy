@@ -3277,19 +3277,33 @@ async fn run_turn_inner(
             }
 
             let mut pre_post_tool_result: Option<String> = None;
+            // Rewrite (redaction) hooks must run even when the turn was already stopped: the
+            // tool result is still persisted and replayed to the model on the next turn.
+            let needs_rewrite = executed
+                && cfg
+                    .hooks
+                    .as_ref()
+                    .is_some_and(|h| h.has_rewrite_for_tool(&call.name));
             if executed
-                && !*stopped.borrow()
+                && (!*stopped.borrow() || needs_rewrite)
                 && let Some(hooks) = &cfg.hooks
                 && hooks.has_event(HookEvent::PostTool)
             {
-                let outcome = if hooks.has_rewrite_for_tool(&call.name) {
+                let outcome = if needs_rewrite {
+                    // Once stopped, run with a fresh (never-cancelled) channel so the bounded
+                    // hook timeout, not the stop, decides; mid-hook stops still fail closed.
+                    let hook_cancel = if *stopped.borrow() {
+                        watch::channel(false).1
+                    } else {
+                        stopped.clone()
+                    };
                     hooks
                         .run_post_tool_with_output(
                             &call.name,
                             call_path.as_deref(),
                             Some(&call.arguments),
                             crate::attachments::tool_result_text(&result),
-                            stopped.clone(),
+                            hook_cancel,
                         )
                         .await
                 } else {
