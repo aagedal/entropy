@@ -1904,17 +1904,15 @@ pub(crate) fn absorb_withdrawn_follow_ups(
         .into_iter()
         .filter_map(|item| item.follow_up)
         .collect();
-    if withdrawn.is_empty() {
-        return None;
-    }
     match queued_prompt.take() {
+        // Merging drops a send-now placeholder that ended up with nothing to send (the engine
+        // consumed every follow-up before the stop landed), so no empty turn is started.
         Some(pending) => {
-            *queued_prompt = Some(super::merge_queued_prompts(
-                withdrawn.into_iter().chain(std::iter::once(pending)),
-            ));
+            *queued_prompt =
+                super::merge_queued_prompts(withdrawn.into_iter().chain(std::iter::once(pending)));
             None
         }
-        None => Some(super::merge_queued_prompts(withdrawn)),
+        None => super::merge_queued_prompts(withdrawn),
     }
 }
 

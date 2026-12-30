@@ -1498,6 +1498,13 @@ pub struct QueuedPrompt {
     pub images: Vec<ImageAttachment>,
 }
 
+impl QueuedPrompt {
+    /// `true` when there is nothing to send (blank text and no images).
+    pub fn is_empty(&self) -> bool {
+        self.text.trim().is_empty() && self.images.is_empty()
+    }
+}
+
 /// A mid-turn steer or follow-up shown in the queued strip while a turn is running.
 #[derive(Debug, Clone)]
 pub struct QueuedTurnItem {
@@ -1557,8 +1564,13 @@ pub(crate) fn pop_consumed_queued_item(items: &mut Vec<QueuedTurnItem>, message:
 }
 
 /// Joins prompt fragments (queued follow-ups first, then the live draft) into one message,
-/// skipping blank parts and capping images at `MAX_IMAGES_PER_MESSAGE`.
-pub(crate) fn merge_queued_prompts(parts: impl IntoIterator<Item = QueuedPrompt>) -> QueuedPrompt {
+/// skipping blank parts. Returns `None` when nothing (no text, no images) is left.
+///
+/// Images are never dropped here: the merged prompt may carry more than
+/// `MAX_IMAGES_PER_MESSAGE`; the send path keeps the overflow as composer attachments.
+pub(crate) fn merge_queued_prompts(
+    parts: impl IntoIterator<Item = QueuedPrompt>,
+) -> Option<QueuedPrompt> {
     let mut merged = QueuedPrompt {
         text: String::new(),
         images: Vec::new(),
@@ -1571,13 +1583,9 @@ pub(crate) fn merge_queued_prompts(parts: impl IntoIterator<Item = QueuedPrompt>
             }
             merged.text.push_str(text);
         }
-        for img in part.images {
-            if merged.images.len() < entropy::MAX_IMAGES_PER_MESSAGE {
-                merged.images.push(img);
-            }
-        }
+        merged.images.extend(part.images);
     }
-    merged
+    (!merged.is_empty()).then_some(merged)
 }
 
 /// Explicit target kind for a `/provider` overlay entry so built-in auto-detect or presets
