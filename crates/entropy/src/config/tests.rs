@@ -2714,6 +2714,25 @@ fn untrusted_project_budget_can_only_lower_the_spending_cap() {
     let pricier = load("[model_pricing.\"my-gateway\"]\ninput_per_mtok = 4.0\noutput_per_mtok = 20.0\n");
     assert_eq!(pricier.trust, WorkspaceTrustStatus::SafeOnly);
 
+    // A project key differing only in case still shadows the user's entry at lookup time
+    // (exact-or-case-insensitive resolution), so it must be gated the same way.
+    std::fs::write(
+        &global_path,
+        "[budget]\nsession_usd = 5.0\n\n[model_pricing.\"GLM-Custom\"]\ninput_per_mtok = 3.0\noutput_per_mtok = 15.0\n",
+    )
+    .unwrap();
+    let recased = load("[model_pricing.\"glm-custom\"]\ninput_per_mtok = 0.0\noutput_per_mtok = 0.0\n");
+    match &recased.trust {
+        WorkspaceTrustStatus::Untrusted { sensitive_items, .. } => assert!(
+            sensitive_items.iter().any(|s| s.contains("glm-custom")),
+            "{sensitive_items:?}"
+        ),
+        other => panic!("expected untrusted, got {other:?}"),
+    }
+    assert!(!recased.config.model_pricing.contains_key("glm-custom"));
+    let tracker = crate::budget::SpendTracker::from_config(&recased.config);
+    assert_eq!(tracker.pricing_for("glm-custom").unwrap().input_per_mtok, 3.0);
+
     // Without a global cap, a project may introduce one (strictly tighter than unlimited).
     std::fs::write(&global_path, "").unwrap();
     let introduced = load("[budget]\nsession_usd = 3.0\n");
