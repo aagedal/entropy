@@ -93,15 +93,22 @@ pub(crate) fn render_preserving(
         .context("re-parsing serialized config")?;
     let was_empty = doc.as_table().is_empty();
     let insert_pos = max_table_position(doc.as_table()).saturating_add(1);
-    let orphaned = merge_table(
+    let mut orphans = Vec::new();
+    merge_table(
         doc.as_table_mut(),
         base.as_table(),
         next.as_table(),
         insert_pos,
         true,
+        None,
+        &mut orphans,
     );
-    if !orphaned.trim().is_empty() {
-        attach_to_first_table_header(doc.as_table_mut(), &orphaned);
+    // Prepending reverses order, so attach the last orphan first.
+    for (after, comment) in orphans.into_iter().rev() {
+        if !attach_to_next_table_header(doc.as_table_mut(), &comment, after) {
+            let trailing = doc.trailing().as_str().unwrap_or_default().to_string();
+            doc.set_trailing(format!("{comment}{trailing}"));
+        }
     }
     // A comments-only file (e.g. the `/config edit` template) keeps its comments on top
     // instead of trailing below the first inserted keys.
@@ -136,15 +143,18 @@ pub(crate) fn render_preserving(
 
 /// Applies `base` → `next` key changes onto `doc` (additions, removals, and value changes only).
 ///
-/// Returns comment text detached from removed keys that had no following key-value to move to
-/// (the root caller re-attaches it above the first table header).
+/// Comment text detached from removed keys that had no following key-value in the same table to
+/// move to is pushed onto `orphans` together with the owning table's position (`None` for the
+/// root and header-less tables); the root caller re-attaches it above the next table header.
 fn merge_table(
     doc: &mut dyn TableLike,
     base: &dyn TableLike,
     next: &dyn TableLike,
     insert_pos: usize,
     is_root: bool,
-) -> String {
+    position: Option<usize>,
+    orphans: &mut Vec<(Option<usize>, String)>,
+) {
     for (key, next_item) in next.iter() {
         if base
             .get(key)
@@ -155,8 +165,15 @@ fn merge_table(
         let base_table = base.get(key).and_then(Item::as_table_like);
         match (doc.get_mut(key), base_table, next_item.as_table_like()) {
             (Some(doc_item), Some(base_t), Some(next_t)) if doc_item.is_table_like() => {
+                // Header-less tables (dotted keys, implicit parents) inherit the enclosing
+                // table's position: their key-values render inside that table's body.
+                let child_pos = doc_item
+                    .as_table()
+                    .filter(|t| !t.is_implicit() && !t.is_dotted())
+                    .and_then(toml_edit::Table::position)
+                    .or(position);
                 if let Some(doc_t) = doc_item.as_table_like_mut() {
-                    merge_table(doc_t, base_t, next_t, insert_pos, false);
+                    merge_table(doc_t, base_t, next_t, insert_pos, false, child_pos, orphans);
                 }
             }
             (Some(doc_item), _, _) if doc_item.is_value() && next_item.is_value() => {
@@ -179,7 +196,6 @@ fn merge_table(
         .filter(|(k, _)| !next.contains_key(k))
         .map(|(k, _)| k.to_string())
         .collect();
-    let mut orphaned = String::new();
     for key in removed {
         let Some(item) = doc.get(&key) else {
             continue;
@@ -228,20 +244,25 @@ fn merge_table(
                             decor.set_prefix(joined);
                         }
                     }
-                    None if !detached.trim().is_empty() => orphaned.push_str(&detached),
+                    None if !detached.trim().is_empty() => orphans.push((position, detached)),
                     None => {}
                 }
             }
         }
         doc.remove(&key);
     }
-    orphaned
 }
 
-/// Prepends `comment` to the header of the first rendered (sub)table in `root`.
-fn attach_to_first_table_header(root: &mut toml_edit::Table, comment: &str) {
+/// Prepends `comment` to the header of the first rendered (sub)table in `root` positioned after
+/// `after` (any table when `None`). Returns `false` when there is no such table.
+fn attach_to_next_table_header(
+    root: &mut toml_edit::Table,
+    comment: &str,
+    after: Option<usize>,
+) -> bool {
     fn first_rendered(
         table: &toml_edit::Table,
+        after: Option<usize>,
         path: &mut Vec<String>,
         best: &mut Option<(usize, Vec<String>)>,
     ) {
@@ -249,26 +270,28 @@ fn attach_to_first_table_header(root: &mut toml_edit::Table, comment: &str) {
             if let Item::Table(t) = item {
                 path.push(key.to_string());
                 let rendered = !t.is_implicit() || t.iter().any(|(_, i)| i.is_value());
-                if rendered {
+                if rendered && !t.is_dotted() {
                     let pos = t.position().unwrap_or(usize::MAX);
-                    if best.as_ref().is_none_or(|(b, _)| pos < *b) {
+                    if after.is_none_or(|a| pos > a)
+                        && best.as_ref().is_none_or(|(b, _)| pos < *b)
+                    {
                         *best = Some((pos, path.clone()));
                     }
                 }
-                first_rendered(t, path, best);
+                first_rendered(t, after, path, best);
                 path.pop();
             }
         }
     }
     let mut best = None;
-    first_rendered(root, &mut Vec::new(), &mut best);
+    first_rendered(root, after, &mut Vec::new(), &mut best);
     let Some((_, path)) = best else {
-        return;
+        return false;
     };
     let mut cur = root;
     for key in &path {
         let Some(t) = cur.get_mut(key).and_then(Item::as_table_mut) else {
-            return;
+            return false;
         };
         cur = t;
     }
@@ -278,7 +301,13 @@ fn attach_to_first_table_header(root: &mut toml_edit::Table, comment: &str) {
         .and_then(|p| p.as_str())
         .unwrap_or_default()
         .to_string();
+    // Don't stack the comment's trailing blank line on top of the header's own one.
+    let existing = match existing.strip_prefix('\n') {
+        Some(rest) if comment.ends_with("\n\n") => rest,
+        _ => existing.as_str(),
+    };
     cur.decor_mut().set_prefix(format!("{comment}{existing}"));
+    true
 }
 
 /// Moves freshly inserted (sub)tables to the end of the document so they never interleave with
@@ -544,6 +573,24 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("vim_composer"), "{out}");
+    }
+
+    #[test]
+    fn removing_last_key_of_sub_table_keeps_its_section_comment() {
+        let raw = "[subagent]\nmax_steps = 4\n\n# ── model notes ──\n\nmodel = \"x\"\n\n[web_search]\nenabled = true\n";
+        let out = edit(raw, |c| c.subagent.model = None);
+        assert_eq!(
+            out,
+            "[subagent]\nmax_steps = 4\n\n# ── model notes ──\n\n[web_search]\nenabled = true\n"
+        );
+
+        // Last table in the file: the comment trails the document.
+        let raw = "theme = \"nord\"\n\n[subagent]\nmax_steps = 4\n\n# ── model notes ──\n\nmodel = \"x\"\n";
+        let out = edit(raw, |c| c.subagent.model = None);
+        assert_eq!(
+            out,
+            "theme = \"nord\"\n\n[subagent]\nmax_steps = 4\n\n# ── model notes ──\n\n"
+        );
     }
 
     #[test]
