@@ -10,7 +10,7 @@
 use serde::{Deserialize, Serialize};
 
 /// One declarative automation routine configured under `[[automations]]` in `config.toml`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AutomationConfig {
     /// Short unique identifier (e.g. `"nightly-tests"`, `"pr-audit"`).
     pub name: String,
@@ -31,6 +31,10 @@ pub struct AutomationConfig {
     /// Optional step cap override (defaults to `40` for unattended runs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_steps: Option<usize>,
+    /// Optional per-run spending cap in USD (overrides `[budget] session_usd` for this run
+    /// unless `--max-cost` is passed explicitly).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cost_usd: Option<f64>,
     /// Whether this automation is active (defaults to `true`).
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -83,6 +87,14 @@ impl AutomationConfig {
         if self.max_steps == Some(0) {
             return Err(format!(
                 "automation `{}` `max_steps` must be >= 1",
+                self.name
+            ));
+        }
+        if let Some(usd) = self.max_cost_usd
+            && !(usd.is_finite() && usd >= 0.0)
+        {
+            return Err(format!(
+                "automation `{}` `max_cost_usd` must be a non-negative USD amount",
                 self.name
             ));
         }
@@ -445,6 +457,7 @@ mod tests {
             sandbox: None,
             approvals: None,
             max_steps: None,
+            max_cost_usd: None,
             enabled: true,
         };
         assert!(bad_date.validate().is_err());
@@ -462,6 +475,13 @@ mod tests {
             ..bad_date.clone()
         };
         assert!(bad_app.validate().is_err());
+
+        let negative_cost = AutomationConfig {
+            schedule: "every 10m".into(),
+            max_cost_usd: Some(-1.0),
+            ..bad_date.clone()
+        };
+        assert!(negative_cost.validate().is_err());
 
         let zero_steps = AutomationConfig {
             schedule: "every 10m".into(),

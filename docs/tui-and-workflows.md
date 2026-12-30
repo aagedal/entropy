@@ -8,7 +8,7 @@
 
 - **Build vs. Plan mode** (`Shift+Tab`, `/plan`, `/build`): Plan mode disables file edits and shell execution for safe exploration and architecture design. Optionally pin separate profiles per mode via `[modes]` in `config.toml`.
 - **Minimal Context mode** (`/minimal`, `--minimal`): Opt-in single-tool (`bash`-only) mode with catastrophic and recursive `rm` safety guards intact.
-- **Autonomous Goal mode** (`/goal <objective>`): Persisted 250-step autonomous loop with completion/blocked verification nudges (`/goal status`, `/goal clear`).
+- **Autonomous Goal mode** (`/goal <objective>`): Persisted 250-step autonomous loop with completion/blocked verification nudges (`/goal status`, `/goal clear`). Pair it with a spending cap (`[budget] session_usd`, `--max-cost`, or `/budget <usd>`) on cloud profiles; the loop stops cleanly at the next step once the cap is reached.
 - **Lightweight Persistent mode** (`/persistent [on|off]`, `--persistent`): Verifies file edits with real build/test checks before stopping a turn.
 - **Modal Vim composer & history ghost-text** (`/vim [on|off]`, `vim_composer = true`): Full Normal/Insert Vim editing in the prompt box (`hjkl`/`wb`/`0$`/`x`/`dd`/`dw`/`u`/`Ctrl+R`), Fish-style inline prompt history ghost-text (`Right`/`End` to accept), and `Q` in `Alt+V` copy mode to quote lines straight into the composer.
 - **Accessible / screen-reader mode** (`--accessible`, `screen_reader = "on"`): Disables animations/spinners, uses plain borders, and turns off terminal title and progress updates unless set explicitly.
@@ -42,6 +42,7 @@
   - `/settings [query]`: Searchable inline settings editor (see *Modes & Controls*); `/config` with no arguments opens it too, while `/config save|project|show|edit` keep their existing behavior.
   - `/status`: Tabbed status overview with quick hotkeys (`[p]` provider, `[m]` model, `[t]` theme, `[e]` edit config with live hot-reload) plus live provider rate-limit telemetry.
   - `/stats [csv|json|cost]`: Inspect persistent per-model token usage, API/local cost estimates, and export CSV/JSON summaries.
+  - `/budget [<usd>|off|reset|status]`: Show or change the session spending cap (`[budget] session_usd` / `--max-cost`). `status` lists the cap, spend, and remaining amount, plus unpriced and local calls. A number sets the cap for this session only, `off` (or `0`) disables it, and `reset` goes back to the configured value. When a cap is set, the footer shows `$spent/$cap` (amber from the first warning, red at the cap) and `/status` shows the same summary.
   - `/doctor` (or CLI `entropy --doctor`): Deterministic workspace audit (instruction bloat, emphatic anti-patterns, unprotected `.env*` files, duplicate memory notes, trust & Stop gate health).
   - `/btw <question>`: Quick tool-free side question using the current session context without adding to chat history.
   - **Structured clarification cards (`ask_user`)**: Interactive single/multi-select + custom `"Other…"` prompts above the composer when the model needs a user decision (`Tab`/`Shift+Tab` between questions, `Space`/`1`–`6` select, `Enter` advance/submit, `Esc` skip).

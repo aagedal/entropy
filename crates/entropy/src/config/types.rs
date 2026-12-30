@@ -1208,6 +1208,41 @@ impl std::fmt::Debug for WebSearchConfig {
     }
 }
 
+/// Optional session spending cap (`[budget]`) for priced cloud API usage.
+///
+/// The cap covers everything one Entropy process triggers (main turns, sub-agents, background
+/// threads, and external CLI harness turns). Local/LAN endpoints are free and never count.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BudgetConfig {
+    /// Maximum estimated API spend in USD per session (`0` or unset disables the cap).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_usd: Option<f64>,
+    /// Fractions of `session_usd` at which a one-time warning is shown (defaults to `[0.5, 0.8]`;
+    /// values outside `0 < x < 1` are ignored).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warn_at: Option<Vec<f64>>,
+}
+
+impl BudgetConfig {
+    pub fn is_empty(&self) -> bool {
+        self.session_usd.is_none() && self.warn_at.is_none()
+    }
+
+    /// Effective session cap in USD (`None` when unset, `0`, negative, or non-finite).
+    pub fn effective_session_usd(&self) -> Option<f64> {
+        self.session_usd.filter(|v| v.is_finite() && *v > 0.0)
+    }
+
+    /// Effective sorted, de-duplicated warning thresholds (`0 < x < 1`).
+    pub fn effective_warn_at(&self) -> Vec<f64> {
+        crate::budget::normalize_warn_at(
+            self.warn_at
+                .as_deref()
+                .unwrap_or(&crate::budget::DEFAULT_WARN_AT),
+        )
+    }
+}
+
 /// Optional user-defined per-model token pricing in USD per 1,000,000 tokens (e.g. for
 /// estimating local-model power/hardware costs or overriding cloud API rates).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]

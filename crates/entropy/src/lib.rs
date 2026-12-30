@@ -17,6 +17,7 @@ pub mod agents;
 pub mod approval;
 pub mod attachments;
 pub mod automations;
+pub mod budget;
 pub mod chat;
 pub mod checkpoint;
 pub mod config;
@@ -66,6 +67,7 @@ pub use attachments::{
     build_tool_message, build_user_message, encode_tool_image_result, maybe_resize_image_bytes,
 };
 pub use automations::{AutomationConfig, CronSchedule, ScheduleSpec};
+pub use budget::{BudgetLevel, SpendSnapshot, SpendTracker};
 pub use chat::{
     Chat, ChatSearchHit, ChatStore, ChatSummary, Compaction, DanglingToolCall, ExportFormat,
     ExternalSessionMeta, ReconcileReport, SubagentMeta, TaskItem, TaskStatus, format_task_list,
@@ -76,7 +78,7 @@ pub use checkpoint::{
     diff_git_trees, diff_turn_at, diff_turn_at_in, restore_git_tree_snapshot,
 };
 pub use config::{
-    CompactionConfig, CustomModelPricing, CustomToolConfig, DEFAULT_MAX_CONVERSATION_WIDTH,
+    BudgetConfig, CompactionConfig, CustomModelPricing, CustomToolConfig, DEFAULT_MAX_CONVERSATION_WIDTH,
     EntropyConfig, LoadedConfig, McpOAuthConfig,
     ApprovalsReviewer, ClassifierConfig, McpServerConfig, ModesConfig, OracleConfig,
     ProfileConfig, ProjectConfigSplit,

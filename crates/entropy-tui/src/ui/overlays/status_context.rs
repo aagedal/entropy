@@ -485,6 +485,21 @@ pub(super) fn draw_status_overlay(
             } else {
                 lines.push(kv("Est. session cost", "local / unpriced".into(), c_muted()));
             }
+            {
+                let snap = state.spend.snapshot();
+                let color = match snap.level() {
+                    entropy::BudgetLevel::Exhausted => c_err(),
+                    entropy::BudgetLevel::Warning => c_warn(),
+                    entropy::BudgetLevel::Normal => c_ok(),
+                    entropy::BudgetLevel::Unlimited => c_muted(),
+                };
+                let value = if snap.limit_usd.is_some() || snap.spent_usd > 0.0 {
+                    snap.summary()
+                } else {
+                    "no cap (`/budget <usd>` or [budget] session_usd)".to_string()
+                };
+                lines.push(kv("Spending budget", value, color));
+            }
             if let Some(rl) = entropy::latest_endpoint_rate_limit(&ep.completions_url) {
                 lines.push(Line::default());
                 lines.push(section_hdr("Provider Rate Limits & Quota"));

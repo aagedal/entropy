@@ -2,7 +2,7 @@
 
 Entropy loads global settings from `~/.config/entropy/config.toml` and optional per-project overrides from `<workspace>/.entropy/config.toml`.
 
-Security-sensitive settings in a repository's `.entropy/config.toml` (MCP/LSP servers, hooks, custom tools, `post_edit_check`, `done_check`, `worktree_setup_command`, `git_checkpoints = true`, `minimal_context`, `[toolset]` / `[model_tools]` widening or bash-only overrides, `[modes]`, `[oracle]`, `[web_search]`, `[extra_body]`, `[headers]`, approvals/sandbox overrides, custom endpoints, or `stream_idle_timeout_secs` outside `30..=600`) are withheld until you approve the workspace with `/trust` or `--trust-workspace`.
+Security-sensitive settings in a repository's `.entropy/config.toml` (MCP/LSP servers, hooks, custom tools, `post_edit_check`, `done_check`, `worktree_setup_command`, `git_checkpoints = true`, `minimal_context`, `[toolset]` / `[model_tools]` widening or bash-only overrides, `[modes]`, `[oracle]`, `[web_search]`, `[extra_body]`, `[headers]`, approvals/sandbox overrides, custom endpoints, `stream_idle_timeout_secs` outside `30..=600`, a `[budget]` that disables or raises your spending cap, or `[model_pricing]` rates below the built-in API price) are withheld until you approve the workspace with `/trust` or `--trust-workspace`.
 
 ### Editing settings from the TUI (`/settings`)
 
@@ -186,6 +186,25 @@ You can inspect the active effective timeout at any time in `/status`.
 
 ---
 
+## Spending Caps (`[budget]`)
+
+Cap the estimated API spend of one Entropy session (useful for unattended `/goal`, `/persistent`, `[[automations]]`, headless `-p`, background threads, and sub-agents on cloud profiles):
+
+```toml
+[budget]
+session_usd = 5.0        # 0 or unset = no cap
+warn_at = [0.5, 0.8]     # one-time warnings at 50% and 80% (default)
+```
+
+- **What counts**: every priced cloud model request triggered by the session — main turns, sub-agents (including `/review`, `/oracle`, `/agent`), background threads, idle cache-warming pings, and external CLI harness turns (using the cost the harness reports; for subscription logins this is an API-equivalent estimate). Prices come from `[model_pricing]` when set, else the built-in API table. A "session" is one Entropy process (TUI launch, `-p` run, or RPC server; each ACP session has its own tracker).
+- **What doesn't**: local/LAN endpoints are free and never count, so the cap never nags on local models. Cloud models without a known price (or responses without token usage) count as `$0`; `/budget status` reports them as `N calls unpriced` so the total isn't mistaken for the full spend. Compaction summaries and other one-shot helper calls (`/commit` drafting, Guardian reviews) are not metered.
+- **Warnings**: each `warn_at` threshold is announced once as a transcript notice, and the footer cost turns into `$spent/$cap` (amber after the first threshold, red at the cap).
+- **At the cap**: the running turn finishes its in-flight request and tool batch, then stops before the next model request, using the same clean path as a user stop. `/goal`, `/persistent`, and queued follow-ups halt too, and sub-agents stop before their next request. New prompts are refused (and put back in the composer) until you raise or disable the cap. External harness turns can't be interrupted mid-turn, so the cap is checked between their turns.
+- **Overrides**: `--max-cost <USD>` (env `ENTROPY_MAX_COST`; `0` disables) overrides the config for any mode, `max_cost_usd` on an `[[automations]]` entry sets a per-run cap for `--automation`, and `/budget <usd>|off|reset` changes the cap for the current TUI session only.
+- **Workspace trust**: a repository `.entropy/config.toml` may *lower* your cap (or add one when you have none) without trust. Disabling it (`session_usd = 0`), raising it above your global cap, or setting `[model_pricing]` rates below the built-in API price requires `/trust`.
+
+---
+
 ## Permissions & OS Sandbox
 
 ```toml
@@ -248,7 +267,7 @@ enabled = false          # set true to enable by default
 provider = "duckduckgo"  # duckduckgo | searxng | firecrawl | kagi | brave | tavily | exa
 ```
 
-Additional top-level options: `edit_mode` (`"replace"` | `"hashline"`), `ask_user` (`true`/`false`, defaults to `true` in interactive TUI/RPC sessions), `reasoning_summary` (`"auto"` | `"concise"` | `"detailed"` | `"none"`, alias `"off"`), `verbosity` (`"auto"` | `"low"` | `"medium"` | `"high"`), `[toolset]` & `[model_tools."<model>"]` (custom tool presets and enable/disable lists), `minimal_context` (`true`/`false`, also supported per `[profiles.<name>]`), `resource_meter` (`true`/`false`, defaults to `true` — appends a compact `[ctx: ...]` footer to the final tool result of each step with zero KV-cache impact), `max_bash_timeout_secs` (default `600`, clamped `1..=3600`), `idle_background_secs` (default `15`; `0` disables), `foreground_background_secs` (default `30`; `0` disables early promotion), `persistent_shell` (`true`/`false`), `auto_load_skills` (`true`/`false`, defaults to `false`), `git_checkpoints` (`true`/`false`, defaults to `false`), `worktree_setup_command` (trust-gated one-shot command run in freshly created `--worktree` checkouts) & `worktree_setup_timeout_secs` (default `120`), `done_check` (`"auto"` | `"off"` | shell command), `post_edit_check_timeout_secs` (default `15`), `web_fetch` (`true`/`false`), `[model_pricing."<model>"]` (optional custom/local per-1M token pricing for `/stats`), `show_thinking` (`true`/`false`), `expand_tools` (`true`/`false`), `transcript_verbosity` (`"grouped"` (default) | `"normal"` | `"verbose"`; how much tool activity the TUI transcript shows), `welcome_animation_loop` (`true`/`false`), `theme` (preset name or custom theme slug), `auto_update_check` (`true`/`false`), `image_auto_resize` (`true`/`false`, defaults to `true`), `image_max_dimension` (max long-edge pixels, defaults to `2048`; set `0` or `image_auto_resize = false` to disable), `macos_option_shortcuts` (`true`/`false`), and `max_conversation_width` (columns; defaults to `120`, set `0` for unbounded full width).
+Additional top-level options: `edit_mode` (`"replace"` | `"hashline"`), `ask_user` (`true`/`false`, defaults to `true` in interactive TUI/RPC sessions), `reasoning_summary` (`"auto"` | `"concise"` | `"detailed"` | `"none"`, alias `"off"`), `verbosity` (`"auto"` | `"low"` | `"medium"` | `"high"`), `[toolset]` & `[model_tools."<model>"]` (custom tool presets and enable/disable lists), `minimal_context` (`true`/`false`, also supported per `[profiles.<name>]`), `resource_meter` (`true`/`false`, defaults to `true` — appends a compact `[ctx: ...]` footer to the final tool result of each step with zero KV-cache impact), `max_bash_timeout_secs` (default `600`, clamped `1..=3600`), `idle_background_secs` (default `15`; `0` disables), `foreground_background_secs` (default `30`; `0` disables early promotion), `persistent_shell` (`true`/`false`), `auto_load_skills` (`true`/`false`, defaults to `false`), `git_checkpoints` (`true`/`false`, defaults to `false`), `worktree_setup_command` (trust-gated one-shot command run in freshly created `--worktree` checkouts) & `worktree_setup_timeout_secs` (default `120`), `done_check` (`"auto"` | `"off"` | shell command), `post_edit_check_timeout_secs` (default `15`), `web_fetch` (`true`/`false`), `[model_pricing."<model>"]` (optional custom/local per-1M token pricing for `/stats` and `[budget]`), `show_thinking` (`true`/`false`), `expand_tools` (`true`/`false`), `transcript_verbosity` (`"grouped"` (default) | `"normal"` | `"verbose"`; how much tool activity the TUI transcript shows), `welcome_animation_loop` (`true`/`false`), `theme` (preset name or custom theme slug), `auto_update_check` (`true`/`false`), `image_auto_resize` (`true`/`false`, defaults to `true`), `image_max_dimension` (max long-edge pixels, defaults to `2048`; set `0` or `image_auto_resize = false` to disable), `macos_option_shortcuts` (`true`/`false`), and `max_conversation_width` (columns; defaults to `120`, set `0` for unbounded full width).
 
 ---
 
@@ -413,6 +432,7 @@ program_status = true    # OSC 7501 program status reports
 | `--chats-dir <PATH>` | — | Override session history storage directory. |
 | `-c, --continue` / `--session <ID>` | — | Resume the latest or a specific session. |
 | `-p, --prompt <TEXT>` | — | Run non-interactively (`--output text\|jsonl`, `--max-steps`). |
+| `--max-cost <USD>` | `ENTROPY_MAX_COST` | Session spending cap for priced cloud usage (overrides `[budget] session_usd`; `0` disables). Headless runs stopped by the cap exit with code `3`. |
 | `--rpc` / `--acp` | — | Run in bidirectional JSON-lines RPC or ACP v1 stdio mode. |
 | `--inline` | — | Use inline viewport (preserves native terminal scrollback). |
 | `--check-update` / `--update[=TAG]` / `--force-update` | — | Check for or install SHA-256 verified GitHub Releases. |

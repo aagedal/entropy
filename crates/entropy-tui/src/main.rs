@@ -362,6 +362,11 @@ struct Cli {
     #[arg(long)]
     max_steps: Option<usize>,
 
+    /// Session spending cap in USD for priced cloud API usage (overrides `[budget] session_usd`;
+    /// `0` disables). Runs stop at the next step boundary once reached (headless exits with code 3).
+    #[arg(long = "max-cost", value_name = "USD", env = "ENTROPY_MAX_COST", value_parser = parse_max_cost_arg)]
+    max_cost: Option<f64>,
+
     /// Disable file write/edit tools (read-only mode).
     #[arg(long)]
     no_edits: bool,
@@ -884,6 +889,9 @@ async fn main() -> anyhow::Result<()> {
         if cli.max_steps.is_none() {
             cli.max_steps = Some(auto.max_steps.unwrap_or(40));
         }
+        if cli.max_cost.is_none() {
+            cli.max_cost = auto.max_cost_usd;
+        }
         if cli.approvals.is_none()
             && let Some(app) = auto.approvals.as_deref().map(str::trim).filter(|s| !s.is_empty())
         {
@@ -1330,6 +1338,7 @@ async fn main() -> anyhow::Result<()> {
         edit_mode: cli.edit_mode.map(Into::into),
         image_max_dimension: cli.image_max_dimension,
         no_image_resize: cli.no_image_resize,
+        max_cost_usd: cli.max_cost,
     };
     cli_overrides.apply(&mut config);
 
@@ -1627,6 +1636,13 @@ async fn main() -> anyhow::Result<()> {
                 wt.path.display()
             );
         }
+        if let Err(err) = &res
+            && err.downcast_ref::<headless::BudgetExhausted>().is_some()
+        {
+            eprintln!("Error: {err}");
+            io::stderr().flush().ok();
+            std::process::exit(EXIT_BUDGET_EXHAUSTED);
+        }
         return res;
     }
 
@@ -1716,6 +1732,15 @@ pub(crate) fn filter_allowed_mcp_servers(
         .collect()
 }
 
+/// Parses `--max-cost <USD>` (`5`, `$2.50`, `0` = disabled).
+fn parse_max_cost_arg(raw: &str) -> Result<f64, String> {
+    entropy::budget::parse_usd(raw)
+        .ok_or_else(|| format!("invalid USD amount `{raw}` (expected e.g. `5`, `2.50`, or `0`)"))
+}
+
+/// Process exit code for headless `-p` / `--automation` runs stopped by the spending cap.
+pub(crate) const EXIT_BUDGET_EXHAUSTED: i32 = 3;
+
 /// Optional host-delegated I/O overrides (used by ACP v1 `fs/*` and `terminal/*`).
 #[derive(Default)]
 pub(crate) struct TurnHostOverrides {
@@ -1730,6 +1755,8 @@ pub(crate) struct TurnHostOverrides {
     pub minimal_context: bool,
     pub toolset: Option<entropy::ToolSet>,
     pub chat_id: Option<String>,
+    /// Shared session spending tracker (`[budget]` / `--max-cost` / `/budget`).
+    pub spend: Option<Arc<entropy::SpendTracker>>,
 }
 
 /// Constructs a session-scoped [`entropy::PersistentShellRunner`] that applies OS sandboxing (if
@@ -1788,6 +1815,7 @@ pub(crate) fn build_turn_config_with_host(
             connection.source_label
         );
     }
+    let spend = host.spend.clone();
     let folders = vec![WorkspaceFolder {
         path: workspace_root.clone(),
         writable: capabilities.edits,
@@ -2025,6 +2053,7 @@ pub(crate) fn build_turn_config_with_host(
                 secret_env_vars: config_secret_env_vars.clone(),
                 direct_secrets: config_direct_secrets.clone(),
                 max_depth: config.subagent.max_depth.unwrap_or(1),
+                spend: spend.clone(),
             },
             swarm_enabled: effective_toolset.swarm,
             board: shared_board.clone(),
@@ -2249,6 +2278,7 @@ pub(crate) fn build_turn_config_with_host(
         guardian_endpoint,
         persistent: false,
         max_steps: MAX_STEPS,
+        spend,
     })
 }
 
@@ -3367,6 +3397,7 @@ async fn tui_event_loop<W: io::Write>(
                     && !state.connection.connecting
                     && !state.cache_warm_in_flight
                     && !state.chat.messages.is_empty()
+                    && !state.spend.is_exhausted()
                     && state.idle_warm_count < MAX_IDLE_WARMS
                     && state
                         .last_llm_activity
@@ -3385,6 +3416,7 @@ async fn tui_event_loop<W: io::Write>(
                         minimal_context: state.minimal_context,
                         toolset: Some(state.effective_toolset()),
                         chat_id: Some(state.chat.id.clone()),
+                        spend: None,
                     };
                     if let Ok(mut turn_cfg) = build_turn_config_with_host(
                         &state.project_name,
@@ -4161,6 +4193,14 @@ fn submit_background_user_message(
     queued: QueuedPrompt,
     tx: &mpsc::UnboundedSender<TuiEvent>,
 ) -> bool {
+    if let Some(notice) = state.budget_block_notice() {
+        if let Some(bg) = state.background_threads.get_mut(chat_id) {
+            crate::state::restore_queued_prompt_to_bg_draft(bg, queued);
+            bg.push_notice(notice, true);
+            bg.unread = true;
+        }
+        return false;
+    }
     let (stopped, steer_rx, follow_up_rx) =
         match state.sessions.begin_turn(chat_id, &state.project_id) {
             Ok(chans) => chans,
@@ -4239,6 +4279,15 @@ pub(crate) fn submit_user_message(
             "An operation is already running on this chat — press Esc to cancel or wait a moment.",
             false,
         );
+        return;
+    }
+
+    if let Some(notice) = state.budget_block_notice() {
+        if state.composer.text.is_empty() && !text.is_empty() {
+            state.composer.insert_str(&text);
+            state.on_composer_edited();
+        }
+        state.push_notice(notice, true);
         return;
     }
 
@@ -4324,6 +4373,10 @@ pub(crate) fn submit_user_message(
 }
 
 pub(crate) fn resume_interrupted_turn(state: &mut AppState, tx: &mpsc::UnboundedSender<TuiEvent>) {
+    if let Some(notice) = state.budget_block_notice() {
+        state.push_notice(notice, true);
+        return;
+    }
     if state.connection.missing_required_key() {
         let env_hint = state
             .connection
@@ -4413,6 +4466,7 @@ fn launch_turn_task(
         minimal_context: state.minimal_context,
         toolset: Some(state.effective_toolset()),
         chat_id: Some(state.chat.id.clone()),
+        spend: Some(state.spend.clone()),
     };
     let mut cfg = match build_turn_config_with_host(
         &state.project_name,
@@ -4549,6 +4603,7 @@ fn launch_background_turn_task(
             checkpoint,
             tx.clone(),
             save_before_run,
+            state.spend.clone(),
         );
         return true;
     }
@@ -4582,6 +4637,7 @@ fn launch_background_turn_task(
         minimal_context: bg_minimal_context,
         toolset: Some(bg_toolset),
         chat_id: Some(chat_id.to_string()),
+        spend: Some(state.spend.clone()),
     };
     let mut cfg = match build_turn_config_with_host(
         &state.project_name,
@@ -4860,6 +4916,7 @@ fn launch_external_harness_turn_task(
         checkpoint,
         tx.clone(),
         save_before_run,
+        state.spend.clone(),
     );
     true
 }
@@ -4889,6 +4946,7 @@ fn spawn_external_harness_turn_task(
     checkpoint: Arc<CheckpointRecorder>,
     tx: mpsc::UnboundedSender<TuiEvent>,
     save_before_run: bool,
+    spend: Arc<entropy::SpendTracker>,
 ) {
     let chat_id = chat_clone.id.clone();
     tokio::spawn(async move {
@@ -4955,10 +5013,17 @@ fn spawn_external_harness_turn_task(
             .await;
         }
 
-        let sink: Arc<dyn EventSink> = Arc::new(
-            TuiEventSink::new(tx.clone(), turn_id, workspace_root.clone())
-                .with_path_rules(path_rules),
-        );
+        let budget_model = model
+            .clone()
+            .unwrap_or_else(|| ext_spec.command.clone());
+        let sink: Arc<dyn EventSink> = Arc::new(BudgetRecordingSink {
+            inner: Arc::new(
+                TuiEventSink::new(tx.clone(), turn_id, workspace_root.clone())
+                    .with_path_rules(path_rules),
+            ),
+            spend,
+            model: budget_model,
+        });
         let req = crate::harness::ExternalTurnRequest {
             spec: ext_spec,
             provider_id,
@@ -4998,6 +5063,39 @@ fn spawn_external_harness_turn_task(
             chat: Some(Box::new(chat_clone)),
         });
     });
+}
+
+/// Records external CLI harness turn costs (reported via `HarnessEvent::Metrics`) against the
+/// shared session spending tracker and surfaces newly crossed `[budget]` thresholds as notices.
+pub(crate) struct BudgetRecordingSink {
+    pub inner: Arc<dyn EventSink>,
+    pub spend: Arc<entropy::SpendTracker>,
+    pub model: String,
+}
+
+impl EventSink for BudgetRecordingSink {
+    fn emit(&self, event: entropy::HarnessEvent) {
+        let notices = match &event {
+            entropy::HarnessEvent::Metrics { chat, metrics } => {
+                self.spend.record_usd(&self.model, false, metrics.estimated_cost_usd);
+                Some((chat.clone(), self.spend.take_notices()))
+            }
+            _ => None,
+        };
+        self.inner.emit(event);
+        if let Some((chat, notices)) = notices {
+            for text in notices {
+                self.inner.emit(entropy::HarnessEvent::Notice {
+                    chat: chat.clone(),
+                    text,
+                });
+            }
+        }
+    }
+
+    fn wants_deltas(&self) -> bool {
+        self.inner.wants_deltas()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

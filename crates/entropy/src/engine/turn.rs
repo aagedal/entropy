@@ -658,6 +658,16 @@ pub async fn run_turn(
     result
 }
 
+/// Emits any newly crossed `[budget]` warning thresholds as transcript notices.
+fn emit_budget_notices(spend: &crate::budget::SpendTracker, sink: &dyn EventSink, chat_id: &str) {
+    for text in spend.take_notices() {
+        sink.emit(HarnessEvent::Notice {
+            chat: chat_id.to_string(),
+            text,
+        });
+    }
+}
+
 /// Executes a synchronous Stage 2 compaction plan (with `PreCompact` hook, cancellation handling,
 /// extractive fallback, read/instruction cache invalidation, persistence, and post-compaction
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1265,6 +1275,29 @@ async fn run_turn_inner(
             .await;
             return Ok(());
         }
+        // Session spending cap: stop cleanly at this step boundary (same drain path as a user
+        // stop) once spend recorded by this turn, sub-agents, or sibling threads reaches the cap.
+        if let Some(spend) = cfg.spend.as_ref() {
+            if spend.is_exhausted() {
+                let text = spend.note_halt();
+                tracing::info!(chat = %chat.id, step, "spending cap reached; stopping turn");
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat.id.clone(),
+                    text,
+                });
+                drain_and_close_pending(
+                    sessions,
+                    sink.as_ref(),
+                    &cfg.store,
+                    chat,
+                    &mut steer_rx,
+                    &mut follow_up_rx,
+                )
+                .await;
+                return Ok(());
+            }
+            emit_budget_notices(spend, sink.as_ref(), &chat.id);
+        }
 
         // Drain any Pi-style mid-turn steering messages queued before this step.
         if drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut steer_rx).await? > 0 {
@@ -1839,6 +1872,10 @@ async fn run_turn_inner(
             });
         } else {
             recovery.last_reported_prompt_tokens = None;
+        }
+        if let Some(spend) = cfg.spend.as_ref() {
+            spend.record_usage(&cfg.endpoint.model, &cfg.endpoint.completions_url, reply.usage);
+            emit_budget_notices(spend, sink.as_ref(), &chat.id);
         }
 
         if reply.content.trim().is_empty() && !reply.refusal.trim().is_empty() {

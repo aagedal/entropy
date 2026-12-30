@@ -1202,6 +1202,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("vim", "[on|off]", "Toggle modal Vim editing inside the prompt composer", false),
     ("status", "", "Open tabbed live status panel (overview, context/cost, sandbox, tools)", false),
     ("stats", "[csv|json|cost]", "Inspect per-model token usage, API/local costs, and export CSV/JSON", false),
+    ("budget", "[<usd>|off|reset|status]", "Show or set the session spending cap for priced cloud usage", false),
     ("context", "[text|<size>|auto]", "Open visual context breakdown or override context window (e.g. /context 128k)", false),
     ("connect", "[target] [key]", "Connect to local, preset (openai/anthropic/openrouter/...), profile, or URL", false),
     ("agents", "", "Inspect, navigate, or cancel sub-agents (Ctrl+A)", false),

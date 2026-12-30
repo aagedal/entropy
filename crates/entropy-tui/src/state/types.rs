@@ -331,6 +331,8 @@ pub struct CliConfigOverrides {
     pub edit_mode: Option<entropy::EditMode>,
     pub image_max_dimension: Option<u32>,
     pub no_image_resize: bool,
+    /// `--max-cost <USD>` session spending cap override (`0` disables).
+    pub max_cost_usd: Option<f64>,
 }
 
 impl CliConfigOverrides {
@@ -361,6 +363,9 @@ impl CliConfigOverrides {
     /// Applies every CLI flag override uniformly onto a freshly loaded/merged [`EntropyConfig`]
     /// so startup, `/trust`, `/cd`, `/config edit`, and ACP secondary-`cwd` sessions stay in lockstep.
     pub fn apply(&self, cfg: &mut EntropyConfig) {
+        if let Some(usd) = self.max_cost_usd {
+            cfg.budget.session_usd = Some(usd);
+        }
         if let Some(reviewer) = self.approvals_reviewer {
             cfg.approvals_reviewer = Some(reviewer);
         }

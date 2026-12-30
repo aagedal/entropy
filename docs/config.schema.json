@@ -193,6 +193,23 @@
         "additionalProperties": false
       }
     },
+    "budget": {
+      "type": "object",
+      "description": "Session spending cap for priced cloud API usage (main turns, sub-agents, background threads, external harness turns). Local endpoints are free. Untrusted project configs may only lower the cap.",
+      "additionalProperties": false,
+      "properties": {
+        "session_usd": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Maximum estimated USD spend per Entropy session; the running turn stops at the next step boundary once reached (0 or unset disables)."
+        },
+        "warn_at": {
+          "type": "array",
+          "items": { "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1 },
+          "description": "Fractions of session_usd that trigger a one-time warning (default [0.5, 0.8])."
+        }
+      }
+    },
     "macos_option_shortcuts": { "type": "boolean" },
     "auto_update_check": { "type": "boolean" },
     "image_auto_resize": {
@@ -659,6 +676,7 @@
           "sandbox": { "type": "string", "enum": ["off", "workspace", "workspace-net"] },
           "approvals": { "type": "string", "enum": ["commands", "everything", "never"] },
           "max_steps": { "type": "integer", "minimum": 1 },
+          "max_cost_usd": { "type": "number", "minimum": 0, "description": "Per-run spending cap in USD (overrides [budget] session_usd unless --max-cost is passed)." },
           "enabled": { "type": "boolean" }
         }
       }

@@ -244,6 +244,7 @@ pub(crate) fn dispatch_action(
                 rules: state.config.permissions.clone(),
                 secret_env_vars: entropy::collect_config_secret_env_vars(&state.config),
                 direct_secrets: entropy::collect_config_direct_secrets(&state.config),
+                spend: Some(state.spend.clone()),
                 ..Default::default()
             };
             let tx = tx.clone();
@@ -456,6 +457,7 @@ pub(crate) fn dispatch_action(
                 rules: state.config.permissions.clone(),
                 secret_env_vars: entropy::collect_config_secret_env_vars(&state.config),
                 direct_secrets: entropy::collect_config_direct_secrets(&state.config),
+                spend: Some(state.spend.clone()),
                 ..Default::default()
             };
             let tx = tx.clone();
@@ -609,6 +611,7 @@ pub(crate) fn dispatch_action(
                 secret_env_vars,
                 direct_secrets,
                 max_depth: state.config.subagent.max_depth.unwrap_or(1),
+                spend: Some(state.spend.clone()),
             };
             let profile = entropy::RuntimeProfile::detect(&endpoint);
             let sub_budget = entropy::SubagentBudget::for_profile(&profile, agent.mode)

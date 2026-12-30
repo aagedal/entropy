@@ -16,7 +16,10 @@ entropy --list-automations
 entropy --automation nightly-tests
 entropy --mcp-broker
 entropy --ssh dev@gpu-box:/srv/repo
+entropy --max-cost 2.50 -p "Fix the failing tests" --output jsonl
 ```
+
+**Spending caps**: `--max-cost <USD>` (or `[budget] session_usd`, or `max_cost_usd` on an `[[automations]]` entry) caps the priced cloud spend of a run, including sub-agents. When the cap is reached, the run stops before its next model request and Entropy exits with code **`3`**. The JSONL `summary` line includes `"finished_reason"` (`"completed"`, `"error"`, `"interrupted"`, or `"budget_exhausted"`) and a `"budget"` object: `limit_usd`, `spent_usd`, `remaining_usd`, `exhausted`, `priced_calls`, `unpriced_calls`, `unpriced_models`, and `local_calls`. Threshold warnings and the stop message appear as `notice` events.
 
 ---
 
@@ -27,7 +30,7 @@ entropy --rpc --profile local
 ```
 
 Exposes a cursor-resumable `EventLog` over stdin/stdout JSON-lines with:
-- Sequenced streaming events, token/latency/cost telemetry, and `replay` from a cursor.
+- Sequenced streaming events, token/latency/cost telemetry, and `replay` from a cursor. A `[budget]` / `--max-cost` spending cap is shared by every turn in the RPC process; threshold warnings and the stop at the cap arrive as `notice` events.
 - Mid-turn `steer` / `follow_up`, interactive tool `approve`, and `answer_question` (for `UserQuestion` events).
 - Session lifecycle: `new`, `switch`, `sessions`, `continue`, `fork`, `rewind`, `delete_session`, `undo`, `redo`, `compact`, `clear_context`, `side_chat`, `stop`, `quit`.
 - Runtime controls: `config`, `set_mode`, `set_model`, `set_approvals`, `set_sandbox`, `context`, `messages`, `skills`.
@@ -45,7 +48,7 @@ Native **ACP v1** JSON-RPC 2.0 stdio server for **Zed**, **T3 Code**, **Neovim**
 - Host-delegated filesystem (`fs/read_text_file`, `fs/write_text_file` for unsaved editor buffers and native undo stacks) and host terminal execution (`terminal/*`) when advertised by the client (preserving OS sandboxing whenever `sandbox != off`).
 - Full session lifecycle (`session/new`, `session/list`, `session/load` with tool-call replay, `session/resume`, `session/fork`, `session/cancel`).
 - Live configuration (`session/set_mode`, `session/set_model`, `session/set_config_option` for `mode`, `model`, `thought_level`, `approvals`, `sandbox`).
-- Streaming `session/update` with file `locations`, structured `diff` blocks, `usage_update`, and reverse `session/request_permission` with inline diff previews.
+- Streaming `session/update` with file `locations`, structured `diff` blocks, `usage_update`, and reverse `session/request_permission` with inline diff previews. Each ACP session enforces the `[budget]` / `--max-cost` spending cap; a turn stopped by the cap ends with `stopReason: "end_turn"` after an `agent_message_chunk` explaining the stop.
 - Mid-turn steering via `session/prompt` `_meta.steer: true`, plus slash commands (`/doctor`, `/btw`, `/clear`, `/review`, `/compact`, `/context`, `/undo`, `/redo`, `/continue`, `/patches`, `/apply-patch`, `/discard-patch`, `/plan`, `/build`, and discovered `SKILL.md` commands).
 
 ---

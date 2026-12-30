@@ -4640,3 +4640,100 @@ fn parse_mcp_command_line_keeps_windows_paths_and_empty_args() {
     assert_eq!(parse(""), None);
     assert_eq!(parse(r#""" arg"#), None);
 }
+
+#[test]
+fn submit_is_refused_and_prompt_restored_when_spending_cap_is_exhausted() {
+    let dir = std::env::temp_dir().join(format!("entropy-budget-submit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut config = EntropyConfig::default();
+    config.budget.session_usd = Some(1.0);
+    let conn = Connection::pending(&ConnectionSpec {
+        url: Some("https://api.anthropic.com/v1".into()),
+        model: Some("claude-sonnet-4-5".into()),
+        ..Default::default()
+    });
+    let mut state = AppState::new(
+        dir.clone(),
+        ChatStore::at(dir.join("chats")),
+        conn,
+        config,
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        Chat::new("p1"),
+    );
+    state.spend.record_usd("claude-sonnet-4-5", false, Some(1.5));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    submit_user_message(&mut state, "keep going".into(), &tx);
+    assert!(state.chat.messages.is_empty(), "no user message may be appended");
+    assert!(state.queued_prompt.is_none());
+    assert_eq!(state.composer.text, "keep going");
+    let notice = state.notices.last().expect("refusal notice");
+    assert!(notice.is_error && notice.text.contains("spending cap"), "{}", notice.text);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn headless_summary_reports_budget_and_finished_reason() {
+    use crate::headless::headless_finished_reason;
+    assert_eq!(headless_finished_reason(None, false), "completed");
+    assert_eq!(headless_finished_reason(Some("interrupted"), false), "interrupted");
+    assert_eq!(headless_finished_reason(Some("boom"), false), "error");
+    assert_eq!(headless_finished_reason(Some("cap"), true), "budget_exhausted");
+
+    let buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for SharedBuf {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let sink = JsonlSink::with_writer(Box::new(SharedBuf(buf.clone())));
+    let spend = Arc::new(entropy::SpendTracker::new(Some(1.0), &[]));
+    spend.record_usd("claude-sonnet-4-5", false, Some(1.25));
+    let _ = spend.note_halt();
+    sink.set_spend_tracker(spend);
+    let conn = Connection::pending(&ConnectionSpec {
+        model: Some("claude-sonnet-4-5".into()),
+        ..Default::default()
+    });
+    sink.emit_summary(
+        "c1",
+        &conn,
+        entropy::TextVerbosity::Auto,
+        Duration::from_millis(5),
+        Some("session spending cap reached"),
+    );
+    let raw = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+    let summary: serde_json::Value = serde_json::from_str(raw.lines().last().unwrap()).unwrap();
+    assert_eq!(summary["finished_reason"], "budget_exhausted");
+    assert_eq!(summary["ok"], false);
+    assert_eq!(summary["budget"]["limit_usd"], 1.0);
+    assert_eq!(summary["budget"]["exhausted"], true);
+    assert!((summary["budget"]["spent_usd"].as_f64().unwrap() - 1.25).abs() < 1e-9);
+}
+
+#[test]
+fn max_cost_flag_parses_usd_and_overrides_config_budget() {
+    let cli = Cli::try_parse_from(["entropy", "--max-cost", "$2.50"]).unwrap();
+    assert_eq!(cli.max_cost, Some(2.5));
+    assert!(Cli::try_parse_from(["entropy", "--max-cost", "lots"]).is_err());
+    assert!(Cli::try_parse_from(["entropy", "--max-cost", "-1"]).is_err());
+
+    let mut cfg = EntropyConfig::default();
+    cfg.budget.session_usd = Some(10.0);
+    let overrides = crate::state::CliConfigOverrides {
+        max_cost_usd: Some(0.0),
+        ..Default::default()
+    };
+    overrides.apply(&mut cfg);
+    assert_eq!(cfg.budget.effective_session_usd(), None, "--max-cost 0 disables the cap");
+}

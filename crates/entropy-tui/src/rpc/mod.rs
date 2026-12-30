@@ -287,6 +287,8 @@ where
     };
 
     let sessions = Arc::new(SessionManager::new());
+    // Process-wide `[budget]` / `--max-cost` spending tracker shared by every RPC turn.
+    let spend = Arc::new(entropy::SpendTracker::from_config(&cfg.config));
     let event_log = Arc::new(EventLog::new(DEFAULT_EVENT_LOG_CAPACITY));
     let (transport_closed_tx, _transport_closed_rx) = watch::channel(false);
     let (writer, mut writer_closed_rx, writer_task) =
@@ -720,6 +722,7 @@ where
                             &expanded_text,
                             internal_tx.clone(),
                             host_runner,
+                            spend.clone(),
                         ) {
                             Ok(()) => {
                                 active_turn = true;
@@ -818,6 +821,7 @@ where
                             "Resumed turn",
                             internal_tx.clone(),
                             host_runner,
+                            spend.clone(),
                         ) {
                             Ok(()) => {
                                 active_turn = true;
@@ -2217,6 +2221,7 @@ fn spawn_rpc_turn(
     checkpoint_label: &str,
     internal_tx: mpsc::UnboundedSender<InternalEvent>,
     host_runner: Option<Arc<dyn entropy::CommandRunner>>,
+    spend: Arc<entropy::SpendTracker>,
 ) -> anyhow::Result<()> {
     let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, project_id)?;
     let checkpoint = Arc::new(CheckpointRecorder::new(
@@ -2258,6 +2263,7 @@ fn spawn_rpc_turn(
         minimal_context,
         toolset: Some(eff_toolset),
         chat_id: Some(chat.id.clone()),
+        spend: Some(spend),
     };
     let mut turn_cfg = match crate::build_turn_config_with_host(
         project_name,

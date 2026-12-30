@@ -417,6 +417,7 @@ impl AppState {
         }
         self.files_sidebar_enabled = merged.show_files_sidebar_enabled();
         self.config = merged;
+        self.sync_budget_from_config();
         self.slash_suggest_cache.borrow_mut().valid = false;
         let was_trusted = self.is_workspace_trusted();
         self.pending_trust = match (&loaded.trust, loaded.project) {
@@ -1901,6 +1902,10 @@ impl AppState {
                     );
                     CommandAction::SendPrompt(arg.to_string())
                 }
+            }
+            "budget" => {
+                self.handle_budget_command(rest);
+                CommandAction::None
             }
             "persistent" => {
                 let arg = rest.trim().to_ascii_lowercase();

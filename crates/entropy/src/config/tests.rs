@@ -2645,3 +2645,59 @@ top_k = 40
         split.sensitive_items
     );
 }
+
+#[test]
+fn untrusted_project_budget_can_only_lower_the_spending_cap() {
+    let dir = std::env::temp_dir().join(format!("entropy-cfg-budget-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(ws.join(".entropy")).unwrap();
+    let global_path = dir.join("global.toml");
+    let trust_path = dir.join("trust.json");
+    std::fs::write(&global_path, "[budget]\nsession_usd = 5.0\n").unwrap();
+    let load = |project: &str| {
+        std::fs::write(ws.join(".entropy/config.toml"), project).unwrap();
+        EntropyConfig::load_from_paths(Some(&global_path), Some(&ws), Some(&trust_path), false)
+    };
+
+    // Lowering is safe and applies without trust.
+    let lowered = load("[budget]\nsession_usd = 2.0\nwarn_at = [0.9]\n");
+    assert_eq!(lowered.trust, WorkspaceTrustStatus::SafeOnly);
+    assert_eq!(lowered.config.budget.effective_session_usd(), Some(2.0));
+    assert_eq!(lowered.config.budget.effective_warn_at(), vec![0.9]);
+
+    // Raising above the global cap requires trust and fails closed to the global cap.
+    let raised = load("[budget]\nsession_usd = 50.0\n");
+    match &raised.trust {
+        WorkspaceTrustStatus::Untrusted { sensitive_items, .. } => assert!(
+            sensitive_items.iter().any(|s| s.contains("budget.session_usd")),
+            "{sensitive_items:?}"
+        ),
+        other => panic!("expected untrusted, got {other:?}"),
+    }
+    assert_eq!(raised.config.budget.effective_session_usd(), Some(5.0));
+    let forced = EntropyConfig::load_from_paths(Some(&global_path), Some(&ws), Some(&trust_path), true);
+    assert_eq!(forced.config.budget.effective_session_usd(), Some(50.0));
+
+    // Disabling (`0`) requires trust.
+    let disabled = load("[budget]\nsession_usd = 0\n");
+    assert!(matches!(disabled.trust, WorkspaceTrustStatus::Untrusted { .. }));
+    assert_eq!(disabled.config.budget.effective_session_usd(), Some(5.0));
+
+    // Undercutting built-in API rates via `[model_pricing]` requires trust; local-only models
+    // without a built-in rate stay safe.
+    let cheap = load(
+        "[model_pricing.\"claude-sonnet-4-5\"]\ninput_per_mtok = 0.0\noutput_per_mtok = 0.0\n\n[model_pricing.\"my-gguf\"]\ninput_per_mtok = 0.01\noutput_per_mtok = 0.01\n",
+    );
+    assert!(matches!(cheap.trust, WorkspaceTrustStatus::Untrusted { .. }));
+    assert!(!cheap.config.model_pricing.contains_key("claude-sonnet-4-5"));
+    assert!(cheap.config.model_pricing.contains_key("my-gguf"));
+
+    // Without a global cap, a project may introduce one (strictly tighter than unlimited).
+    std::fs::write(&global_path, "").unwrap();
+    let introduced = load("[budget]\nsession_usd = 3.0\n");
+    assert_eq!(introduced.trust, WorkspaceTrustStatus::SafeOnly);
+    assert_eq!(introduced.config.budget.effective_session_usd(), Some(3.0));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

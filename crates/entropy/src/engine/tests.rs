@@ -249,6 +249,7 @@ async fn readonly_batch_executes_concurrently_in_deterministic_order() {
         guardian_endpoint: None,
         persistent: false,
         max_steps: 10,
+        spend: None,
     };
 
     run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
@@ -363,6 +364,7 @@ async fn mid_batch_steer_skips_remaining_calls_and_followup_waits_for_empty_call
         guardian_endpoint: None,
         persistent: false,
         max_steps: 10,
+        spend: None,
     };
 
     run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
@@ -556,6 +558,7 @@ async fn recovers_from_server_context_overflow_and_persists_prune_state() {
         guardian_endpoint: None,
         persistent: false,
         max_steps: 5,
+        spend: None,
     };
 
     run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
@@ -630,6 +633,7 @@ async fn headless_mode_auto_allows_safe_commands_declines_prompted_and_blocks_da
         guardian_endpoint: None,
         persistent: false,
         max_steps: 5,
+        spend: None,
     };
 
     run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
@@ -751,6 +755,7 @@ async fn batches_post_edit_check_across_contiguous_edits_and_runs_lifecycle_hook
         guardian_endpoint: None,
         persistent: false,
         max_steps: 5,
+        spend: None,
     };
 
     run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
@@ -922,6 +927,7 @@ async fn auto_compaction_resets_stale_reported_tokens_and_tracks_files() {
         guardian_endpoint: None,
         persistent: false,
         max_steps: 5,
+        spend: None,
     };
 
     run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
@@ -1142,6 +1148,7 @@ async fn recovers_from_truncated_tool_call_across_all_three_wire_formats() {
         guardian_endpoint: None,
         persistent: false,
             max_steps: 6,
+            spend: None,
         };
 
         run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
@@ -1276,6 +1283,7 @@ async fn recovers_from_truncated_mid_text_once_across_wire_formats_and_prunes_ne
         guardian_endpoint: None,
         persistent: false,
             max_steps: 6,
+            spend: None,
         };
 
         run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
@@ -1350,6 +1358,7 @@ async fn recovers_from_truncated_mid_text_once_across_wire_formats_and_prunes_ne
         guardian_endpoint: None,
         persistent: false,
         max_steps: 5,
+        spend: None,
     };
 
     run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
@@ -1441,6 +1450,7 @@ async fn run_turn_replays_safe_tail_calls_and_marks_unsafe_calls_interrupted() {
         guardian_endpoint: None,
         persistent: false,
         max_steps: 4,
+        spend: None,
     };
 
     run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
@@ -1524,6 +1534,7 @@ async fn run_turn_reconciles_historical_dangling_calls_before_new_user_prompt() 
         guardian_endpoint: None,
         persistent: false,
         max_steps: 4,
+        spend: None,
     };
 
     run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
@@ -1664,6 +1675,7 @@ async fn parallel_worktree_subagents_execute_concurrently_and_preserve_order() {
         guardian_endpoint: None,
         persistent: false,
         max_steps: 4,
+        spend: None,
     };
 
     run_turn(
@@ -1783,6 +1795,7 @@ async fn queued_follow_up_on_final_step_completes_without_max_steps_bail() {
         guardian_endpoint: None,
         persistent: false,
         max_steps: 1,
+        spend: None,
     };
 
     run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
@@ -3141,6 +3154,7 @@ async fn main_turn_injects_soft_and_final_step_budget_nudges_and_finishes_cleanl
         guardian_endpoint: None,
         persistent: false,
         max_steps: 6,
+        spend: None,
     };
 
     run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
@@ -5211,6 +5225,104 @@ async fn subagent_run_with_hooks_fires_subagent_stop() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn budget_test_cfg(
+    dir: &std::path::Path,
+    url: String,
+    extra_tools: Vec<Arc<dyn ToolProvider>>,
+    spend: Arc<crate::budget::SpendTracker>,
+) -> TurnConfig {
+    let ws = Workspace::new(
+        &[crate::tools::WorkspaceFolder { path: dir.to_path_buf(), writable: true }],
+        None,
+        true,
+    )
+    .unwrap();
+    let mut cfg = TurnConfig::new(
+        ChatStore::at(dir.join("chats")),
+        ModelEndpoint::new(url, "", "test", 32_768),
+        "sys",
+        ws,
+    );
+    cfg.approvals = ApprovalPolicy::Never;
+    cfg.resource_meter = false;
+    cfg.extra_tools = extra_tools;
+    cfg.max_steps = 10;
+    cfg.with_spend_tracker(Some(spend))
+}
+
+#[tokio::test]
+async fn spending_cap_stops_turn_at_next_step_boundary() {
+    let dir = std::env::temp_dir().join(format!("entropy-budget-step-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    /// Simulates priced spend (e.g. a sub-agent or sibling thread) landing mid-turn.
+    struct SpendingTool(Arc<crate::budget::SpendTracker>);
+    impl ToolProvider for SpendingTool {
+        fn definitions(&self) -> Vec<Value> {
+            vec![]
+        }
+        fn handles(&self, name: &str) -> bool {
+            name == "spend_money"
+        }
+        fn needs_approval(&self, _name: &str, _policy: ApprovalPolicy) -> bool {
+            false
+        }
+        fn run(
+            &self,
+            _name: &str,
+            _arguments: &str,
+            _cancel: watch::Receiver<bool>,
+            _on_output: Option<OutputCallback>,
+        ) -> Pin<Box<dyn Future<Output = String> + Send + '_>> {
+            self.0.record_usd("claude-sonnet-4-5", false, Some(2.0));
+            Box::pin(async { "spent".to_string() })
+        }
+    }
+
+    let step1 = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
+        "{\"index\":0,\"id\":\"s1\",\"function\":{\"name\":\"spend_money\",\"arguments\":\"{}\"}}",
+        "]}}]}\n\ndata: [DONE]\n\n"
+    )
+    .to_string();
+    let step2 = "data: {\"choices\":[{\"delta\":{\"content\":\"Should never run.\"}}]}\n\ndata: [DONE]\n\n".to_string();
+    let (url, captured) = spawn_engine_mock_sse_at("/v1/chat/completions", vec![step1, step2]).await;
+
+    let spend = Arc::new(crate::budget::SpendTracker::new(Some(1.0), &[0.5]));
+    let cfg = budget_test_cfg(
+        &dir,
+        url,
+        vec![Arc::new(SpendingTool(spend.clone()))],
+        spend.clone(),
+    );
+    let mut chat = Chat::new("p1");
+    chat.messages.push(json!({"role": "user", "content": "go"}));
+    cfg.store.save(&mut chat).unwrap();
+
+    let sessions = SessionManager::new();
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    let sink = Arc::new(CollectingSink::new());
+    run_turn(&sessions, sink.clone(), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+        .await
+        .unwrap();
+    sessions.end_turn(&chat.id);
+
+    assert_eq!(captured.lock().unwrap().len(), 1, "second model request must not be sent");
+    assert_eq!(spend.halts(), 1);
+    let notices = sink.notices();
+    assert!(
+        notices.iter().any(|n| n.contains("Stopped: session spending cap reached")),
+        "{notices:?}"
+    );
+    // Transcript stays well-formed: the tool call has its result and nothing dangles after it.
+    let last = chat.messages.last().unwrap();
+    assert_eq!(last["role"], "tool");
+    assert_eq!(last["tool_call_id"], "s1");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn compact_chat_before_summarizes_only_turns_before_selected_user_turn() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -5324,5 +5436,34 @@ async fn compact_chat_before_summarizes_only_turns_before_selected_user_turn() {
     );
 
     server.await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn exhausted_spending_cap_refuses_new_turn_without_model_request() {
+    let dir = std::env::temp_dir().join(format!("entropy-budget-pre-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let step1 = "data: {\"choices\":[{\"delta\":{\"content\":\"nope\"}}]}\n\ndata: [DONE]\n\n".to_string();
+    let (url, captured) = spawn_engine_mock_sse_at("/v1/chat/completions", vec![step1]).await;
+
+    let spend = Arc::new(crate::budget::SpendTracker::new(Some(0.5), &[]));
+    spend.record_usd("gpt-5", false, Some(0.75));
+    let cfg = budget_test_cfg(&dir, url, Vec::new(), spend.clone());
+    let mut chat = Chat::new("p1");
+    chat.messages.push(json!({"role": "user", "content": "hello"}));
+    cfg.store.save(&mut chat).unwrap();
+
+    let sessions = SessionManager::new();
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    let sink = Arc::new(CollectingSink::new());
+    run_turn(&sessions, sink.clone(), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+        .await
+        .unwrap();
+    sessions.end_turn(&chat.id);
+
+    assert!(captured.lock().unwrap().is_empty());
+    assert_eq!(spend.halts(), 1);
+    assert!(sink.notices().iter().any(|n| n.contains("/budget")));
     let _ = std::fs::remove_dir_all(&dir);
 }
