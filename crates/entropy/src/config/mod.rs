@@ -17,7 +17,7 @@ pub use trust::{
 };
 pub use types::{
     ApprovalsReviewer, ClassifierConfig, CompactionConfig, CustomModelPricing, CustomToolConfig,
-    DEFAULT_MAX_CONVERSATION_WIDTH, McpOAuthConfig, McpServerConfig, ModesConfig, OracleConfig,
+    DEFAULT_MAX_CONVERSATION_WIDTH, KeybindingSpec, McpOAuthConfig, McpServerConfig, ModesConfig, OracleConfig,
     ProfileConfig, ResolvedEndpointConfig, SubagentConfig, TerminalConfig, TerminalNotifications,
     WebSearchConfig, WebSearchProviderKind, format_headers_spec, parse_header_entry, parse_headers_spec, validate_profile_name,
 };
@@ -197,6 +197,11 @@ pub struct EntropyConfig {
     /// those symbols directly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macos_option_shortcuts: Option<bool>,
+    /// User-remappable TUI keybindings (`[keybindings]`): named action id -> chord(s), e.g.
+    /// `open_commands_view = ["ctrl+shift+b", "f6"]` or `open_subagents = []` to unbind. Read from
+    /// the user config only: project `.entropy/config.toml` files can never change keybindings.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keybindings: BTreeMap<String, KeybindingSpec>,
     /// Enable non-blocking background update checks against GitHub Releases on interactive TUI
     /// startup (cached for 12 hours; defaults to `true`; also disabled by `ENTROPY_NO_UPDATE_CHECK=1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -335,6 +340,7 @@ impl std::fmt::Debug for EntropyConfig {
             show_files_sidebar,
             model_pricing,
             macos_option_shortcuts,
+            keybindings,
             auto_update_check,
             image_auto_resize,
             image_max_dimension,
@@ -406,6 +412,7 @@ impl std::fmt::Debug for EntropyConfig {
             .field("show_files_sidebar", show_files_sidebar)
             .field("model_pricing", model_pricing)
             .field("macos_option_shortcuts", macos_option_shortcuts)
+            .field("keybindings", keybindings)
             .field("auto_update_check", auto_update_check)
             .field("image_auto_resize", image_auto_resize)
             .field("image_max_dimension", image_max_dimension)
@@ -498,6 +505,7 @@ const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "show_files_sidebar",
     "model_pricing",
     "macos_option_shortcuts",
+    "keybindings",
     "auto_update_check",
     "image_auto_resize",
     "image_max_dimension",
@@ -1500,7 +1508,7 @@ impl EntropyConfig {
                 Ok(Some(raw_bytes)) => {
                     let raw_str = String::from_utf8_lossy(&raw_bytes);
                     match toml::from_str::<Self>(&raw_str) {
-                        Ok(proj) => {
+                        Ok(mut proj) => {
                             validate_config_warnings(
                                 &raw_str,
                                 &proj,
@@ -1508,6 +1516,15 @@ impl EntropyConfig {
                                 &proj_path.display().to_string(),
                                 &mut warnings,
                             );
+                            // Keybindings are a personal, user-level preference: a cloned repo
+                            // must never remap keys, so project `[keybindings]` are always dropped.
+                            if !proj.keybindings.is_empty() {
+                                proj.keybindings.clear();
+                                warnings.push(format!(
+                                    "`[keybindings]` in {} is ignored: keybindings can only be set in the user config (~/.config/entropy/config.toml).",
+                                    proj_path.display()
+                                ));
+                            }
                             let mut split = proj.split_safe_and_sensitive();
                             Self::gate_untrusted_bash_only_collapse(&merged, &mut split);
                             if !split.has_sensitive() {

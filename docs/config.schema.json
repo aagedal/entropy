@@ -189,6 +189,48 @@
       }
     },
     "macos_option_shortcuts": { "type": "boolean" },
+    "keybindings": {
+      "type": "object",
+      "description": "User-remappable TUI keybindings (user ~/.config/entropy/config.toml only; ignored in project .entropy/config.toml). Maps a named action id to one chord or a list of chords, e.g. open_commands_view = [\"ctrl+shift+b\", \"f6\"]; use [] or \"none\" to unbind. Chord syntax: modifiers ctrl, alt (opt/option), shift, super (cmd) joined with + to a key (letter, digit, symbol, enter, tab, esc, space, backspace, delete, insert, up/down/left/right, home/end, pageup/pagedown, f1-f24). Invalid entries keep the default and produce a warning.",
+      "propertyNames": {
+        "enum": [
+          "toggle_plan_mode",
+          "open_provider_picker",
+          "open_model_picker",
+          "toggle_thinking",
+          "toggle_tool_cards",
+          "open_subagents",
+          "open_commands_view",
+          "toggle_sidebar",
+          "open_sessions",
+          "open_threads",
+          "open_transcript_search",
+          "open_history_search",
+          "open_copy_picker",
+          "enter_copy_mode",
+          "copy_last_response",
+          "open_rewind",
+          "open_theme_picker",
+          "open_shortcuts",
+          "stash_draft",
+          "pop_queued_prompt",
+          "jump_prev_user_message",
+          "jump_next_user_message",
+          "open_raw_scrollback",
+          "edit_in_external_editor",
+          "paste_clipboard_image",
+          "open_command_palette",
+          "send_now",
+          "quit"
+        ]
+      },
+      "additionalProperties": {
+        "oneOf": [
+          { "type": "string" },
+          { "type": "array", "items": { "type": "string" } }
+        ]
+      }
+    },
     "auto_update_check": { "type": "boolean" },
     "image_auto_resize": {
       "type": "boolean",
