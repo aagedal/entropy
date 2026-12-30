@@ -71,6 +71,37 @@ fn steering_and_follow_up_deliver_messages_into_running_turn() {
 }
 
 #[test]
+fn discard_queued_follow_ups_drops_pending_follow_ups_but_keeps_steers() {
+    let mgr = SessionManager::new();
+    assert!(!mgr.discard_queued_follow_ups("c1"), "no running turn yet");
+    let (_stop, mut steer_rx, mut follow_up_rx) = mgr.begin_turn("c1", "p1").unwrap();
+    assert!(mgr.steer("c1", json!({"role": "user", "content": "steer"})));
+    assert!(mgr.follow_up("c1", json!({"role": "user", "content": "follow-up"})));
+    assert!(!mgr.follow_ups_discarded("c1"));
+    assert!(mgr.discard_queued_follow_ups("c1"));
+    assert!(mgr.follow_ups_discarded("c1"));
+
+    let drained = mgr.try_finish_or_drain("c1", &mut steer_rx, &mut follow_up_rx);
+    assert_eq!(drained.len(), 1, "only the steer survives: {drained:?}");
+    assert_eq!(drained[0]["content"], "steer");
+    // Nothing left: channels close atomically so later follow-ups are rejected, not lost.
+    assert!(
+        mgr.try_finish_or_drain("c1", &mut steer_rx, &mut follow_up_rx)
+            .is_empty()
+    );
+    assert!(!mgr.follow_up("c1", json!({"role": "user", "content": "late"})));
+    mgr.end_turn("c1");
+
+    // A fresh turn starts with follow-ups enabled again.
+    let (_stop, mut steer_rx, mut follow_up_rx) = mgr.begin_turn("c1", "p1").unwrap();
+    assert!(!mgr.follow_ups_discarded("c1"));
+    assert!(mgr.follow_up("c1", json!({"role": "user", "content": "kept"})));
+    let drained = mgr.try_finish_or_drain("c1", &mut steer_rx, &mut follow_up_rx);
+    assert_eq!(drained.len(), 1);
+    mgr.end_turn("c1");
+}
+
+#[test]
 fn doom_loop_guard_nudges_on_third_identical_call() {
     let mut guard = DoomLoopGuard::default();
     assert!(guard.record("edit", r#"{"path": "a.rs"}"#, "Error: miss").is_none());

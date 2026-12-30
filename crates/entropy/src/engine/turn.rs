@@ -2223,6 +2223,7 @@ async fn run_turn_inner(
             let can_continue_for_queued = next_step < effective_max_steps
                 || follow_up_extensions < MAX_FOLLOW_UP_STEP_EXTENSIONS;
             if can_continue_for_queued
+                && !sessions.follow_ups_discarded(&chat.id)
                 && drain_messages(sessions, sink.as_ref(), &cfg.store, chat, &mut follow_up_rx)
                     .await?
                     > 0
@@ -2437,7 +2438,8 @@ async fn run_turn_inner(
             // Atomically check for steer/follow-up messages that arrived during PostTurn or right
             // before exit; if none arrived, close both channels under the session lock so no
             // concurrent `steer()` / `follow_up()` can return `true` and be silently dropped.
-            let late_messages = sessions.try_finish_or_drain(&mut steer_rx, &mut follow_up_rx);
+            let late_messages =
+                sessions.try_finish_or_drain(&chat.id, &mut steer_rx, &mut follow_up_rx);
             if !late_messages.is_empty() {
                 append_batch_and_save(sessions, sink.as_ref(), &cfg.store, chat, late_messages)
                     .await?;
@@ -2455,7 +2457,8 @@ async fn run_turn_inner(
                 // Follow-up step extensions are exhausted: keep draining until both channels
                 // close atomically under the session lock so no accepted message is lost.
                 loop {
-                    let more = sessions.try_finish_or_drain(&mut steer_rx, &mut follow_up_rx);
+                    let more =
+                        sessions.try_finish_or_drain(&chat.id, &mut steer_rx, &mut follow_up_rx);
                     if more.is_empty() {
                         break;
                     }
@@ -3352,7 +3355,7 @@ async fn run_turn_inner(
     // so any accepted follow-up message is persisted to the chat instead of silently dropped.
     let mut saved_queued = saved_unacted_steers;
     loop {
-        let more = sessions.try_finish_or_drain(&mut steer_rx, &mut follow_up_rx);
+        let more = sessions.try_finish_or_drain(&chat.id, &mut steer_rx, &mut follow_up_rx);
         if more.is_empty() {
             break;
         }
@@ -4158,7 +4161,7 @@ async fn drain_and_close_pending(
     follow_up_rx: &mut mpsc::UnboundedReceiver<Value>,
 ) {
     loop {
-        let more = sessions.try_finish_or_drain(steer_rx, follow_up_rx);
+        let more = sessions.try_finish_or_drain(&chat.id, steer_rx, follow_up_rx);
         if more.is_empty() {
             break;
         }
