@@ -63,7 +63,9 @@ entropy -p "Summarize Cargo.toml" --output jsonl               # Headless script
 - **Instant launch & prompt queueing**: Start typing immediately while backends and MCP servers connect in the background.
 - **Rich terminal UX**: Live-preview `/theme` picker (10 palettes), syntax highlighting, pre-approval unified diffs, mouse selection + `/copy`, inline scrollback (`--inline`), mid-turn steering (`Enter` while busy), and queued follow-ups (`Opt+Enter` / `Alt+Enter`).
 - **Sessions & checkpoints**: Tree-view `/sessions`, full-text `/search`, `/fork`, `/handoff`, `/cd` workspace switching, and persistent per-turn `/undo`, `/redo`, and `/rewind` (`Esc×2`).
-- **Built-in Git & project knowledge**: `/diff`, `/review`, `/commit`, `/push`, `/pr`, plus `AGENTS.md` / `CLAUDE.md`, project memory (`/memory`, `/learn`), `SKILL.md` skills (`/import`), and custom Markdown agents (`/agent`).
+- **Command palette, settings & notifications**: Fuzzy `Ctrl+P` palette over every command and action, a searchable `/settings` screen, grouped tool-activity rows, and terminal notifications/status/progress when a turn needs you (`[terminal]`).
+- **Spending caps**: `[budget] session_usd`, `--max-cost`, or `/budget` stop cloud spend at a limit (local models are free and never capped).
+- **Built-in Git & project knowledge**: `/init`, `/diff`, `/review`, `/commit` (incl. `/commit split` into logical commits), `/push`, `/pr`, plus `AGENTS.md` / `CLAUDE.md`, project memory (`/memory`, `/learn`), `SKILL.md` skills (`/import`), and custom Markdown agents (`/agent`).
 
 > Details: [Terminal UI, Keybindings & Workflows →](docs/tui-and-workflows.md)
 
