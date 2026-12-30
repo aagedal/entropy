@@ -6763,6 +6763,113 @@ mod composer_ergonomics {
         assert!(absorb_withdrawn_follow_ups(&mut cancelled, vec![QueuedTurnItem::steer("s".into())]).is_none());
     }
 
+    fn test_image(i: usize) -> entropy::ImageAttachment {
+        entropy::ImageAttachment {
+            name: format!("img{i}.png"),
+            mime: "image/png".into(),
+            base64: "iVBORw0KGgo=".into(),
+            size_bytes: 8,
+            path: None,
+            dimensions: None,
+            resized_from: None,
+        }
+    }
+
+    #[test]
+    fn send_now_with_only_consumed_follow_ups_leaves_nothing_to_send() {
+        let mut state = test_state();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_stop_rx, _steer_rx, _follow_up_rx) = state
+            .sessions
+            .begin_turn(&state.chat.id, &state.project_id)
+            .unwrap();
+        state.busy = true;
+        assert!(state.queue_follow_up("only follow-up"));
+        // Empty composer, no images: send-now sends just the follow-up.
+        crate::input::handle_key_event(&mut state, key(KeyCode::Char('x'), KeyModifiers::CONTROL), &tx);
+        assert!(state.send_now_armed);
+        assert!(state.queued_prompt.is_some(), "placeholder marks the send-now as pending");
+
+        // The engine consumed the follow-up before it saw the stop.
+        state.apply_event(TuiEvent::Harness {
+            turn_id: 0,
+            event: HarnessEvent::Message {
+                chat: state.chat.id.clone(),
+                message: json!({"role": "user", "content": "only follow-up"}),
+            },
+        });
+        assert!(state.queued_turn_items.is_empty());
+        state.sessions.end_turn(&state.chat.id);
+        finish_active_turn(&mut state);
+        assert!(
+            state.queued_prompt.is_none(),
+            "an empty send-now must be dropped, not flushed as an empty user message"
+        );
+        assert!(state.composer.text.is_empty());
+
+        // Same, but the follow-up is still withdrawn: it is merged and sent.
+        let (_stop_rx, _steer_rx, _follow_up_rx) = state
+            .sessions
+            .begin_turn(&state.chat.id, &state.project_id)
+            .unwrap();
+        state.busy = true;
+        assert!(state.queue_follow_up("withdrawn follow-up"));
+        crate::input::handle_key_event(&mut state, key(KeyCode::Char('x'), KeyModifiers::CONTROL), &tx);
+        state.sessions.end_turn(&state.chat.id);
+        finish_active_turn(&mut state);
+        assert_eq!(state.queued_prompt.as_ref().unwrap().text, "withdrawn follow-up");
+    }
+
+    #[test]
+    fn merge_queued_prompts_keeps_every_image_and_returns_none_when_empty() {
+        assert!(merge_queued_prompts(std::iter::empty()).is_none());
+        let blank = || QueuedPrompt {
+            text: "  ".into(),
+            images: Vec::new(),
+        };
+        assert!(merge_queued_prompts([blank(), blank()]).is_none());
+
+        let max = entropy::MAX_IMAGES_PER_MESSAGE;
+        let part = |text: &str, range: std::ops::Range<usize>| QueuedPrompt {
+            text: text.into(),
+            images: range.map(test_image).collect(),
+        };
+        let merged = merge_queued_prompts([part("a", 0..4), part("b", 4..8), blank()]).unwrap();
+        assert_eq!(merged.text, "a\n\nb");
+        assert_eq!(merged.images.len(), 8);
+        assert!(merged.images.len() > max);
+        assert_eq!(merged.images[7].name, "img7.png");
+    }
+
+    #[test]
+    fn cancelled_send_now_restores_every_withdrawn_image_to_the_composer() {
+        let mut state = test_state();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_stop_rx, _steer_rx, _follow_up_rx) = state
+            .sessions
+            .begin_turn(&state.chat.id, &state.project_id)
+            .unwrap();
+        state.busy = true;
+        for (text, range) in [("first", 0..4), ("second", 4..8)] {
+            state.queued_turn_items.push(QueuedTurnItem::follow_up(
+                text.into(),
+                QueuedPrompt {
+                    text: text.into(),
+                    images: range.map(test_image).collect(),
+                },
+            ));
+        }
+        state.composer.insert_str("draft");
+        crate::input::handle_key_event(&mut state, key(KeyCode::Char('x'), KeyModifiers::CONTROL), &tx);
+        crate::input::handle_key_event(&mut state, key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        assert!(state.queued_prompt.is_none());
+        state.sessions.end_turn(&state.chat.id);
+        finish_active_turn(&mut state);
+        assert_eq!(state.composer.expanded_text(), "first\n\nsecond\n\ndraft");
+        let names: Vec<_> = state.pending_images.iter().map(|i| i.name.clone()).collect();
+        assert_eq!(names, (0..8).map(|i| format!("img{i}.png")).collect::<Vec<_>>());
+    }
+
     #[test]
     fn engine_user_nudges_do_not_pop_queued_follow_ups() {
         let follow_up = |text: &str| {

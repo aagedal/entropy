@@ -4096,6 +4096,9 @@ pub(crate) fn flush_queued_work(state: &mut AppState, tx: &mpsc::UnboundedSender
         let Some(queued) = queued_prompt else {
             continue;
         };
+        if queued.is_empty() {
+            continue;
+        }
         if is_ready {
             if submit_background_user_message(state, &bg_id, queued, tx) {
                 let updated_title = state
@@ -4160,6 +4163,10 @@ fn flush_queued_prompt(state: &mut AppState, tx: &mpsc::UnboundedSender<TuiEvent
     let Some(queued) = state.queued_prompt.take() else {
         return;
     };
+    // A send-now whose follow-ups the engine already consumed has nothing left to send.
+    if queued.is_empty() {
+        return;
+    }
     if state.connection.is_ready() && !state.connection.missing_required_key() {
         if !queued.images.is_empty() {
             let mut merged = queued.images;
@@ -4227,10 +4234,14 @@ fn submit_background_user_message(
         if !bg.pending_images.is_empty() {
             images.append(&mut bg.pending_images);
         }
+        bg.pending_images = split_image_overflow(&mut images);
         let idx = bg.chat.messages.len();
         crate::state::ensure_title_from_prompt(&mut bg.chat, &queued.text);
         let user_msg = build_user_message(&queued.text, &images, None);
         bg.chat.messages.push(user_msg);
+        if let Some(notice) = image_overflow_notice(bg.pending_images.len()) {
+            bg.push_notice(notice, false);
+        }
         (idx, images)
     };
     let checkpoint = Arc::new(CheckpointRecorder::new(turn_message_index, &queued.text));
@@ -4365,7 +4376,8 @@ pub(crate) fn submit_user_message(
     let turn_message_index = state.chat.messages.len();
     let checkpoint = Arc::new(CheckpointRecorder::new(turn_message_index, &text));
 
-    let images = std::mem::take(&mut state.pending_images);
+    let mut images = std::mem::take(&mut state.pending_images);
+    state.pending_images = split_image_overflow(&mut images);
     state.ensure_chat_title_from_prompt(&text);
     let user_msg = build_user_message(&text, &images, None);
     state.chat.messages.push(user_msg);
@@ -4377,8 +4389,31 @@ pub(crate) fn submit_user_message(
             notice.after_message = notice.after_message.min(max_idx);
         }
         state.notices_gen = state.notices_gen.wrapping_add(1);
+        images.append(&mut state.pending_images);
         state.pending_images = images;
+    } else if let Some(notice) = image_overflow_notice(state.pending_images.len()) {
+        state.push_notice(notice, false);
     }
+}
+
+/// Splits off the images beyond `MAX_IMAGES_PER_MESSAGE` (e.g. after "send now" merged several
+/// image-carrying follow-ups) so they stay as composer attachments instead of being dropped.
+fn split_image_overflow(images: &mut Vec<ImageAttachment>) -> Vec<ImageAttachment> {
+    if images.len() > entropy::MAX_IMAGES_PER_MESSAGE {
+        images.split_off(entropy::MAX_IMAGES_PER_MESSAGE)
+    } else {
+        Vec::new()
+    }
+}
+
+fn image_overflow_notice(kept: usize) -> Option<String> {
+    (kept > 0).then(|| {
+        let noun = if kept == 1 { "image" } else { "images" };
+        format!(
+            "Only {} images fit in one message — {kept} more {noun} kept as attachments in the composer for your next message.",
+            entropy::MAX_IMAGES_PER_MESSAGE
+        )
+    })
 }
 
 pub(crate) fn resume_interrupted_turn(state: &mut AppState, tx: &mpsc::UnboundedSender<TuiEvent>) {

@@ -2571,12 +2571,21 @@ impl AppState {
             text: draft_text,
             images: std::mem::take(&mut self.pending_images),
         };
-        self.queued_prompt = Some(super::merge_queued_prompts(
-            self.queued_prompt
-                .take()
-                .into_iter()
-                .chain(std::iter::once(draft)),
-        ));
+        // Kept even when empty (only follow-ups to send): `Some` marks the send-now as pending so
+        // `absorb_withdrawn_follow_ups` merges the withdrawn follow-ups instead of restoring them.
+        // An empty result is dropped there and in `flush_queued_prompt`.
+        self.queued_prompt = Some(
+            super::merge_queued_prompts(
+                self.queued_prompt
+                    .take()
+                    .into_iter()
+                    .chain(std::iter::once(draft)),
+            )
+            .unwrap_or(super::QueuedPrompt {
+                text: String::new(),
+                images: Vec::new(),
+            }),
+        );
         // Withdraw queued follow-ups from the engine so they are not appended on stop; they are
         // merged back into `queued_prompt` when `TurnFinished` arrives (events are FIFO, so any
         // follow-up the engine consumed first has already left `queued_turn_items`).

@@ -566,8 +566,28 @@ impl Keymap {
         key: KeyEvent,
         macos_option_chars: bool,
     ) -> Option<&'static NamedAction> {
-        if let Some(&idx) = self.lookup.get(&KeyChord::from_event(key)) {
+        let chord = KeyChord::from_event(key);
+        if let Some(&idx) = self.lookup.get(&chord) {
             return Some(&NAMED_ACTIONS[idx]);
+        }
+        // Legacy terminals report `Alt+P` with Caps Lock on (or `Alt+Shift+P`) as an uppercase
+        // `Char('P')`, which normalizes to `alt+shift+p`. When nothing is bound to that shifted
+        // chord, resolve it like the unshifted one, as the pre-keymap Alt shortcuts did. Limited
+        // to plain Alt chords so `Ctrl+Shift+<letter>` stays distinct from `Ctrl+<letter>`.
+        if let KeyCode::Char(c) = key.code
+            && c.is_ascii_uppercase()
+            && chord.mods.contains(KeyModifiers::ALT)
+            && !chord
+                .mods
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
+        {
+            let unshifted = KeyChord {
+                code: chord.code,
+                mods: chord.mods - KeyModifiers::SHIFT,
+            };
+            if let Some(&idx) = self.lookup.get(&unshifted) {
+                return Some(&NAMED_ACTIONS[idx]);
+            }
         }
         if macos_option_chars && let Some(alias) = macos_option_alias(key) {
             return self.lookup.get(&alias).map(|&idx| &NAMED_ACTIONS[idx]);
@@ -863,6 +883,68 @@ mod tests {
                 .any(|w| w.contains("shadows the built-in editing key"))
         );
         assert!(map.warnings.iter().any(|w| w.contains("plain character")));
+    }
+
+    #[test]
+    fn uppercase_alt_letters_fall_back_to_the_unshifted_binding() {
+        let map = Keymap::default();
+        // Caps Lock on a legacy terminal: `Char('P')` + ALT, no SHIFT flag.
+        let caps_alt_p = key(KeyCode::Char('P'), KeyModifiers::ALT);
+        assert_eq!(
+            map.lookup(caps_alt_p, false).map(|a| a.id),
+            Some("open_provider_picker")
+        );
+        assert!(map.is_bound(caps_alt_p, "open_provider_picker", false));
+        // Alt+Shift+P with nothing bound to the shifted chord.
+        let alt_shift_p = key(KeyCode::Char('P'), KeyModifiers::ALT | KeyModifiers::SHIFT);
+        assert_eq!(
+            map.lookup(alt_shift_p, false).map(|a| a.id),
+            Some("open_provider_picker")
+        );
+        for (ch, id) in [
+            ('M', "open_model_picker"),
+            ('R', "open_reasoning_picker"),
+            ('C', "open_commands_view"),
+        ] {
+            let found = map
+                .lookup(key(KeyCode::Char(ch), KeyModifiers::ALT), false)
+                .map(|a| a.id);
+            let expected = map
+                .lookup(
+                    key(KeyCode::Char(ch.to_ascii_lowercase()), KeyModifiers::ALT),
+                    false,
+                )
+                .map(|a| a.id);
+            assert!(expected.is_some(), "alt+{ch} unbound ({id}?)");
+            assert_eq!(found, expected, "alt+{ch}");
+        }
+        // An explicit binding on the shifted chord wins over the fallback.
+        let map = keymap(serde_json::json!({ "open_model_picker": "alt+shift+p" }));
+        assert_eq!(
+            map.lookup(alt_shift_p, false).map(|a| a.id),
+            Some("open_model_picker")
+        );
+        assert_eq!(
+            map.lookup(key(KeyCode::Char('p'), KeyModifiers::ALT), false)
+                .map(|a| a.id),
+            Some("open_provider_picker")
+        );
+        // Ctrl+Shift+<letter> stays distinct from Ctrl+<letter>, and plain uppercase is text.
+        let map = Keymap::default();
+        assert!(
+            map.lookup(
+                key(
+                    KeyCode::Char('T'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT
+                ),
+                false
+            )
+            .is_none()
+        );
+        assert!(
+            map.lookup(key(KeyCode::Char('P'), KeyModifiers::NONE), false)
+                .is_none()
+        );
     }
 
     #[test]
