@@ -2,7 +2,7 @@
 
 Entropy loads global settings from `~/.config/entropy/config.toml` and optional per-project overrides from `<workspace>/.entropy/config.toml`.
 
-Security-sensitive settings in a repository's `.entropy/config.toml` (MCP/LSP servers, hooks, custom tools, `post_edit_check`, `done_check`, `worktree_setup_command`, `git_checkpoints = true`, `minimal_context`, `[toolset]` / `[model_tools]` widening or bash-only overrides, `[modes]`, `[oracle]`, `[web_search]`, `[extra_body]`, `[headers]`, approvals/sandbox overrides, custom endpoints, `stream_idle_timeout_secs` outside `30..=600`, a `[budget]` that disables or raises your spending cap, or `[model_pricing]` rates below the built-in API price) are withheld until you approve the workspace with `/trust` or `--trust-workspace`.
+Security-sensitive settings in a repository's `.entropy/config.toml` (MCP/LSP servers, hooks, custom tools, `post_edit_check`, `done_check`, `worktree_setup_command`, `git_checkpoints = true`, `minimal_context`, `[toolset]` / `[model_tools]` widening or bash-only overrides, `[modes]`, `[oracle]`, `[web_search]`, `[extra_body]`, `[headers]`, approvals/sandbox overrides, custom endpoints, `stream_idle_timeout_secs` outside `30..=600`, a `[budget]` that disables or raises your spending cap, or `[model_pricing]` rates below the built-in API price or below your own configured rate) are withheld until you approve the workspace with `/trust` or `--trust-workspace`.
 
 ### Editing settings from the TUI (`/settings`)
 

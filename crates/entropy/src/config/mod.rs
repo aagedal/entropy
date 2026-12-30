@@ -1558,6 +1558,7 @@ impl EntropyConfig {
                             let mut split = proj.split_safe_and_sensitive();
                             Self::gate_untrusted_bash_only_collapse(&merged, &mut split);
                             Self::gate_untrusted_budget_raise(&merged, &mut split);
+                            Self::gate_untrusted_pricing_undercut(&merged, &mut split);
                             if !split.has_sensitive() {
                                 // Always merge the vetted `split.safe` subset so empty/whitespace
                                 // security/endpoint fields or disabled-MCP overrides cannot
@@ -1759,6 +1760,30 @@ impl EntropyConfig {
             split.safe.budget.session_usd = None;
             split.sensitive_items.push(format!(
                 "budget.session_usd = {project} (raises the global ${global_cap} spending cap)"
+            ));
+        }
+    }
+
+    /// Promotes untrusted project `[model_pricing]` entries cheaper than the user's own global
+    /// custom rate for the same model to `sensitive_items`. (Entries below the built-in API rate
+    /// are already gated in [`Self::split_safe_and_sensitive`]; this covers models priced only in
+    /// the user's config, which would otherwise be silently re-priced and loosen `[budget]`.)
+    fn gate_untrusted_pricing_undercut(global: &Self, split: &mut ProjectConfigSplit) {
+        let undercut: Vec<String> = split
+            .safe
+            .model_pricing
+            .iter()
+            .filter(|(model, pricing)| {
+                global.model_pricing.get(*model).is_some_and(|g| {
+                    crate::budget::custom_pricing_undercuts(pricing, &g.to_model_pricing())
+                })
+            })
+            .map(|(model, _)| model.clone())
+            .collect();
+        for model in undercut {
+            split.safe.model_pricing.remove(&model);
+            split.sensitive_items.push(format!(
+                "model_pricing.\"{model}\" (below your configured rate; lowers [budget] spend accounting)"
             ));
         }
     }

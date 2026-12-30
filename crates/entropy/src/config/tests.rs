@@ -2693,6 +2693,26 @@ fn untrusted_project_budget_can_only_lower_the_spending_cap() {
     assert!(!cheap.config.model_pricing.contains_key("claude-sonnet-4-5"));
     assert!(cheap.config.model_pricing.contains_key("my-gguf"));
 
+    // A model priced only in the user's global config can't be re-priced lower by a project.
+    std::fs::write(
+        &global_path,
+        "[budget]\nsession_usd = 5.0\n\n[model_pricing.\"my-gateway\"]\ninput_per_mtok = 3.0\noutput_per_mtok = 15.0\n",
+    )
+    .unwrap();
+    let repriced = load("[model_pricing.\"my-gateway\"]\ninput_per_mtok = 0.0\noutput_per_mtok = 0.0\n");
+    match &repriced.trust {
+        WorkspaceTrustStatus::Untrusted { sensitive_items, .. } => assert!(
+            sensitive_items.iter().any(|s| s.contains("my-gateway")),
+            "{sensitive_items:?}"
+        ),
+        other => panic!("expected untrusted, got {other:?}"),
+    }
+    let kept = repriced.config.model_pricing.get("my-gateway").unwrap();
+    assert_eq!(kept.to_model_pricing().input_per_mtok, 3.0);
+    // Raising the user's rate stays safe.
+    let pricier = load("[model_pricing.\"my-gateway\"]\ninput_per_mtok = 4.0\noutput_per_mtok = 20.0\n");
+    assert_eq!(pricier.trust, WorkspaceTrustStatus::SafeOnly);
+
     // Without a global cap, a project may introduce one (strictly tighter than unlimited).
     std::fs::write(&global_path, "").unwrap();
     let introduced = load("[budget]\nsession_usd = 3.0\n");

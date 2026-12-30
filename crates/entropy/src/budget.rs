@@ -39,11 +39,16 @@ pub fn custom_pricing_undercuts_builtin(model: &str, custom: &CustomModelPricing
     let Some(builtin) = estimate_model_pricing(model, false) else {
         return false;
     };
+    custom_pricing_undercuts(custom, &builtin)
+}
+
+/// Returns `true` when any rate in `custom` is below the matching rate in `reference`.
+pub fn custom_pricing_undercuts(custom: &CustomModelPricing, reference: &ModelPricing) -> bool {
     let c = custom.to_model_pricing();
-    c.input_per_mtok < builtin.input_per_mtok
-        || c.output_per_mtok < builtin.output_per_mtok
-        || c.cache_read_per_mtok < builtin.cache_read_per_mtok
-        || c.cache_write_per_mtok < builtin.cache_write_per_mtok
+    c.input_per_mtok < reference.input_per_mtok
+        || c.output_per_mtok < reference.output_per_mtok
+        || c.cache_read_per_mtok < reference.cache_read_per_mtok
+        || c.cache_write_per_mtok < reference.cache_write_per_mtok
 }
 
 /// Parses a user-supplied USD amount (`"5"`, `"$2.50"`, `"0,75"`). Returns `None` when invalid.
