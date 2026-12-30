@@ -6069,3 +6069,59 @@ fn plan_explicit_args_vim_normal_global_keys_empty_ask_user_custom_and_stats_alt
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+#[test]
+fn budget_command_sets_disables_resets_and_reports_unpriced_calls() {
+    let mut state = test_state();
+    state.config.budget.session_usd = Some(5.0);
+    state.sync_budget_from_config();
+    assert_eq!(state.spend.limit_usd(), Some(5.0));
+
+    state.handle_slash_command("/budget 2.50");
+    assert_eq!(state.spend.limit_usd(), Some(2.5));
+    assert!(state.notices.last().unwrap().text.contains("$2.50"));
+
+    // Config hot-reloads keep the runtime override.
+    state.sync_budget_from_config();
+    assert_eq!(state.spend.limit_usd(), Some(2.5));
+
+    state.handle_slash_command("/budget off");
+    assert_eq!(state.spend.limit_usd(), None);
+
+    state.handle_slash_command("/budget reset");
+    assert_eq!(state.spend.limit_usd(), Some(5.0));
+
+    state.spend.record_usd("mystery-model", false, None);
+    state.handle_slash_command("/budget");
+    let status = &state.notices.last().unwrap().text;
+    assert!(status.contains("$5.00"), "{status}");
+    assert!(status.contains("1 call unpriced"), "{status}");
+    assert!(status.contains("mystery-model"), "{status}");
+
+    state.handle_slash_command("/budget lots");
+    let usage = state.notices.last().unwrap();
+    assert!(usage.is_error && usage.text.contains("Usage: /budget"));
+}
+
+#[test]
+fn exhausted_budget_blocks_prompts_and_footer_shows_spend_over_cap() {
+    let mut state = test_state();
+    // Local endpoint with no spend: the cap is irrelevant and stays out of the footer.
+    state.handle_slash_command("/budget 1");
+    assert!(crate::ui::footer_budget_label(&state).is_none());
+    assert!(state.budget_block_notice().is_none());
+
+    state.spend.record_usd("claude-sonnet-4-5", false, Some(0.6));
+    let (label, level) = crate::ui::footer_budget_label(&state).expect("budget label");
+    assert_eq!(label, "$0.600/$1.00");
+    assert_eq!(level, entropy::BudgetLevel::Warning);
+
+    state.spend.record_usd("claude-sonnet-4-5", false, Some(0.5));
+    let (_, level) = crate::ui::footer_budget_label(&state).unwrap();
+    assert_eq!(level, entropy::BudgetLevel::Exhausted);
+    let notice = state.budget_block_notice().expect("blocked");
+    assert!(notice.contains("/budget"), "{notice}");
+
+    state.handle_slash_command("/budget 5");
+    assert!(state.budget_block_notice().is_none(), "raising the cap unblocks prompts");
+}

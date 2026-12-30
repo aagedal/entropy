@@ -898,6 +898,7 @@ impl AppState {
                 self.cache_warm_in_flight = false;
                 self.last_llm_activity = Some(Instant::now());
                 if let Ok(Some(u)) = result {
+                    self.spend.record_usage(&model, &completions_url, Some(u));
                     let cost = entropy::estimate_cost_usd(
                         &model,
                         &completions_url,

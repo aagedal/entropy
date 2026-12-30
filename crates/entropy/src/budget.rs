@@ -371,6 +371,15 @@ impl SpendTracker {
         inner.halts = inner.halts.saturating_add(1);
         inner.exhausted_announced = true;
         inner.warned = inner.warn_at.len();
+        Self::format_halt_message(&inner)
+    }
+
+    /// User-facing stop message for the current cap state (without counting a halt).
+    pub fn halt_message(&self) -> String {
+        Self::format_halt_message(&self.lock())
+    }
+
+    fn format_halt_message(inner: &Inner) -> String {
         format!(
             "Stopped: session spending cap reached ({} of {}). {RAISE_HINT}",
             format_usd(inner.spent_usd),

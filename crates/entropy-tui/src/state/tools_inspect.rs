@@ -309,6 +309,7 @@ impl AppState {
                 secret_env_vars: Vec::new(),
                 direct_secrets: Vec::new(),
                 max_depth: self.config.subagent.max_depth.unwrap_or(1),
+                spend: None,
             },
             swarm_enabled,
             board: board_enabled.then(|| self.sessions.swarm_board()),

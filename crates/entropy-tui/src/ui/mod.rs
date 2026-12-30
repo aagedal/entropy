@@ -1756,7 +1756,17 @@ fn draw_header(
     if let Some(span) = think_span {
         right.push(span);
     }
-    if let Some(usd) = state.total_session_cost_usd()
+    if let Some((label, level)) = footer_budget_label(state) {
+        let style = match level {
+            entropy::BudgetLevel::Exhausted => {
+                Style::default().fg(c_err()).add_modifier(Modifier::BOLD)
+            }
+            entropy::BudgetLevel::Warning => Style::default().fg(c_warn()),
+            _ => Style::default().fg(c_muted()),
+        };
+        right.push(Span::styled(" · ", Style::default().fg(c_border_subtle())));
+        right.push(Span::styled(label, style));
+    } else if let Some(usd) = state.total_session_cost_usd()
         && usd > 0.0
     {
         right.push(Span::styled(" · ", Style::default().fg(c_border_subtle())));
@@ -1831,6 +1841,20 @@ fn draw_header(
 
 /// Renders a high-resolution fractional block gauge (`▏▎▍▌▋▊▉█` on `░`) giving 8× the visual
 /// granularity of whole-cell meters in the exact same column budget.
+/// Footer `$spent/$cap` budget label and level when a spending cap is set. Hidden on local
+/// endpoints with no priced spend so free local models are never nagged about a cap.
+pub(crate) fn footer_budget_label(state: &AppState) -> Option<(String, entropy::BudgetLevel)> {
+    let snap = state.spend.snapshot();
+    snap.limit_usd?;
+    let local_and_free = snap.spent_usd <= 0.0
+        && !state.connection.is_external_harness()
+        && entropy::models::is_local_url(&state.connection.base_url);
+    if local_and_free {
+        return None;
+    }
+    Some((snap.short_label(), snap.level()))
+}
+
 pub(super) fn context_meter_bar(pct: u64, slots: usize) -> String {
     const PARTIALS: [char; 8] = ['░', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
     let clamped = pct.min(100) as usize;

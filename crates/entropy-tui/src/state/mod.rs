@@ -234,6 +234,11 @@ pub struct AppState {
     pub subagent_usage: TokenUsage,
     /// Cumulative estimated cloud USD cost rolled up from sub-agents in this session.
     pub subagent_cost_usd: Option<f64>,
+    /// Process-wide spending tracker shared by main turns, background threads, sub-agents, and
+    /// external harness turns (`[budget]` / `--max-cost` / `/budget`).
+    pub spend: Arc<entropy::SpendTracker>,
+    /// `/budget` runtime override of the configured cap (`Some(None)` = explicitly off).
+    pub budget_override: Option<Option<f64>>,
     /// Whether session-scoped persistent shell (`cwd`/env persistence) is active.
     pub persistent_shell: bool,
     /// Session-scoped persistent shell runner preserving `cwd`/env across turns.
@@ -418,6 +423,7 @@ impl AppState {
             .to_string();
         let project_id = initial_chat.project.clone();
         let usage_size = connection.context_window;
+        let spend = Arc::new(entropy::SpendTracker::from_config(&config));
         let show_thinking = config.show_thinking.unwrap_or(false);
         let expand_tools = config.expand_tools.unwrap_or(false);
         let post_edit_check = config
@@ -541,6 +547,8 @@ impl AppState {
             session_turns: 0,
             subagent_usage: TokenUsage::default(),
             subagent_cost_usd: None,
+            spend,
+            budget_override: None,
             persistent_shell,
             persistent_runner: None,
             worktree_info: None,
@@ -785,6 +793,112 @@ impl AppState {
         }
     }
 
+    /// Re-applies `[budget]` / `[model_pricing]` from the current config to the shared spending
+    /// tracker (keeping any `/budget` runtime override).
+    pub fn sync_budget_from_config(&mut self) {
+        self.spend.apply_config(&self.config, self.budget_override);
+    }
+
+    /// Multi-line `/budget status` report (cap, spend, remaining, unpriced and local calls).
+    pub fn budget_status_text(&self) -> String {
+        let snap = self.spend.snapshot();
+        let source = match self.budget_override {
+            Some(_) => "set via /budget for this session",
+            None if self.cli_overrides.max_cost_usd.is_some() => "--max-cost",
+            None if snap.limit_usd.is_some() => "[budget] session_usd",
+            None => "not set",
+        };
+        let mut lines = vec![format!("Session budget: {} ({source})", snap.summary())];
+        if snap.limit_usd.is_some() && !snap.warn_at.is_empty() {
+            let pcts: Vec<String> = snap
+                .warn_at
+                .iter()
+                .map(|w| format!("{:.0}%", w * 100.0))
+                .collect();
+            lines.push(format!("Warnings at {}.", pcts.join(", ")));
+        }
+        if snap.local_calls > 0 {
+            lines.push(format!(
+                "{} local request{} (free, not counted).",
+                snap.local_calls,
+                if snap.local_calls == 1 { "" } else { "s" }
+            ));
+        }
+        if snap.halts > 0 {
+            lines.push(format!(
+                "Stopped {} turn{} at the cap.",
+                snap.halts,
+                if snap.halts == 1 { "" } else { "s" }
+            ));
+        }
+        lines.push(
+            "Covers main turns, sub-agents, background threads, and external harness turns since Entropy started. Use `/budget <usd>`, `/budget off`, or `/budget reset`."
+                .into(),
+        );
+        lines.join("\n")
+    }
+
+    /// Handles `/budget [<usd>|off|reset|status]` (runtime-only override; config is unchanged).
+    pub fn handle_budget_command(&mut self, rest: &str) {
+        let arg = rest.trim().to_ascii_lowercase();
+        match arg.as_str() {
+            "" | "status" | "show" => {
+                let text = self.budget_status_text();
+                self.push_notice(text, false);
+            }
+            "off" | "none" | "disable" | "unlimited" => {
+                self.budget_override = Some(None);
+                self.sync_budget_from_config();
+                self.push_notice(
+                    format!(
+                        "Spending cap disabled for this session ({} spent so far).",
+                        entropy::format_usd(self.spend.spent_usd())
+                    ),
+                    false,
+                );
+            }
+            "reset" | "default" | "config" => {
+                self.budget_override = None;
+                self.sync_budget_from_config();
+                let text = self.budget_status_text();
+                self.push_notice(text, false);
+            }
+            other => match entropy::budget::parse_usd(other) {
+                Some(usd) if usd > 0.0 => {
+                    self.budget_override = Some(Some(usd));
+                    self.sync_budget_from_config();
+                    let snap = self.spend.snapshot();
+                    let mut text = format!("Session spending cap set to {}.", snap.short_label());
+                    if snap.is_exhausted() {
+                        text.push_str(" Spend already exceeds it — raise it further to continue.");
+                    }
+                    self.push_notice(text, false);
+                }
+                Some(_) => {
+                    self.budget_override = Some(None);
+                    self.sync_budget_from_config();
+                    self.push_notice("Spending cap disabled for this session.", false);
+                }
+                None => self.push_notice(
+                    "Usage: /budget [<usd>|off|reset|status] — e.g. `/budget 5` caps priced cloud spend at $5.00 for this session.",
+                    true,
+                ),
+            },
+        }
+    }
+
+    /// Returns the refusal notice when the session spending cap is exhausted (new prompts are
+    /// held until the cap is raised or disabled).
+    pub fn budget_block_notice(&self) -> Option<String> {
+        self.spend.is_exhausted().then(|| {
+            format!(
+                "Session spending cap reached ({}). Prompt not sent. {}",
+                self.spend.snapshot().short_label(),
+                entropy::budget::RAISE_HINT
+            )
+        })
+    }
+
     /// Total estimated cloud USD cost across both main turns and sub-agents in this session.
     pub fn total_session_cost_usd(&self) -> Option<f64> {
         match (self.session_metrics.estimated_cost_usd, self.subagent_cost_usd) {
@@ -940,6 +1054,7 @@ impl AppState {
         if let Some(pricing) = rate {
             self.config.model_pricing.insert(key.clone(), pricing);
         }
+        self.spend.set_custom_pricing(self.config.model_pricing.clone());
         if !cfg!(test)
             && let Some(path) = EntropyConfig::global_path()
         {
@@ -1221,6 +1336,7 @@ impl AppState {
             );
         }
         self.config = merged;
+        self.sync_budget_from_config();
         if !self.toolset_user_override {
             self.toolset = next_toolset;
         }
@@ -2476,6 +2592,7 @@ impl AppState {
 
         let reconnect_mcp = !new_config.mcp.is_empty();
         self.config = new_config;
+        self.sync_budget_from_config();
         self.workspace_trust = loaded.trust;
         self.pending_trust = new_pending_trust;
         self.approvals = next_approvals;
