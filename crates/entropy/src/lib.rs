@@ -125,7 +125,7 @@ pub use git::{
 pub use hooks::{
     HookConfig, HookEvent, HookFailurePolicy, HookRunner, PostToolHookResult, PreToolHookOutcome,
     StopHookOutcome, UserPromptHookOutcome, detect_post_edit_check, is_lsp_post_edit_mode,
-    resolve_post_edit_check, resolve_post_edit_check_with_trust,
+    resolve_post_edit_check, resolve_post_edit_check_with_trust, standalone_subagent_hooks,
 };
 pub use import::{
     ImportApplyResult, ImportReport, ImportSource, ImportedMcpServer, ImportedSkill,

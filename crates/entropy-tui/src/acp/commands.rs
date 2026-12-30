@@ -748,11 +748,21 @@ pub(super) async fn try_handle_acp_slash_command(
                     );
             let args = review_target_args;
             let path_rules = sess.config.permissions.path_boundary_rules();
+            // Redaction and `subagent-stop` hooks cover the review sub-agent like `/agent`.
+            let review_hooks = entropy::standalone_subagent_hooks(
+                &sess.config.hooks,
+                Arc::new(
+                    entropy::LocalShellRunner::new(&root).with_stripped_env(
+                        entropy::collect_config_secret_env_vars(&sess.config),
+                    ),
+                ),
+            );
             let sub_caps = entropy::SubagentCapabilities {
                 rules: sess.config.permissions.clone(),
                 secret_env_vars: entropy::collect_config_secret_env_vars(&sess.config),
                 direct_secrets: entropy::collect_config_direct_secrets(&sess.config),
                 spend: Some(sess.spend.clone()),
+                hooks: review_hooks,
                 ..Default::default()
             };
             let sid = session_id.to_string();

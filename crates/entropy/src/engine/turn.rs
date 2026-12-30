@@ -183,6 +183,66 @@ async fn mask_and_offload_tool_output(
     offload_if_large_for_workspace_async(raw, call_id, inline_cap, Some(ws_main)).await
 }
 
+/// `true` when a `post-tool` rewrite (redaction) hook applies to `tool_name`.
+fn has_rewrite_hook(cfg: &TurnConfig, tool_name: &str) -> bool {
+    cfg.hooks
+        .as_ref()
+        .is_some_and(|h| h.has_rewrite_for_tool(tool_name))
+}
+
+/// Inline cap to execute `call` with: offloading is deferred when a rewrite hook applies so the
+/// hook sees the full output and no unredacted temp file is ever written or advertised.
+fn call_exec_inline_cap(cfg: &TurnConfig, call: &ToolCall, inline_cap: usize) -> usize {
+    crate::tools::exec_inline_cap(&call.name, inline_cap, has_rewrite_hook(cfg, &call.name))
+}
+
+/// Runs matching `post-tool` hooks (including rewrite/redaction hooks) over an executed call's
+/// `result` and offloads the redacted text when large. No-op unless a rewrite hook applies (the
+/// call must then have run with [`call_exec_inline_cap`]). Used by paths that otherwise skip
+/// `post-tool` hooks (e.g. crash-recovery replay).
+async fn apply_rewrite_hooks(
+    cfg: &TurnConfig,
+    call: &ToolCall,
+    mut result: String,
+    inline_cap: usize,
+    stopped: &watch::Receiver<bool>,
+) -> String {
+    let Some(hooks) = cfg.hooks.as_ref().filter(|h| h.has_rewrite_for_tool(&call.name)) else {
+        return result;
+    };
+    // Once stopped, run with a fresh channel so the bounded hook timeout decides.
+    let hook_cancel = if *stopped.borrow() {
+        watch::channel(false).1
+    } else {
+        stopped.clone()
+    };
+    let call_path = extract_tool_path(&call.arguments);
+    let outcome = hooks
+        .run_post_tool_with_output(
+            &call.name,
+            call_path.as_deref(),
+            Some(&call.arguments),
+            crate::attachments::tool_result_text(&result),
+            hook_cancel,
+        )
+        .await;
+    if let Some(rewritten) = &outcome.rewritten {
+        crate::attachments::replace_tool_result_text(&mut result, rewritten);
+    }
+    let mut result = crate::tools::offload_tool_output_after_rewrite(
+        result,
+        &call.id,
+        &call.name,
+        inline_cap,
+        Some(cfg.workspace.main().to_path_buf()),
+    )
+    .await;
+    if let Some(diag) = &outcome.notes {
+        crate::attachments::append_tool_result_note(&mut result, diag);
+    }
+    result
+}
+
 async fn flush_pending_post_edit(
     cfg: &TurnConfig,
     pending_edited_paths: &mut Vec<String>,
@@ -238,10 +298,13 @@ fn is_swarm_control_or_bg_subagent(arguments: &str) -> bool {
 
 /// Returns true when a tool call is purely read-only and never requires interactive approval,
 /// making it safe to execute concurrently alongside other read-only calls in the same batch.
-fn is_parallel_readonly_call(call: &ToolCall, cfg: &TurnConfig) -> bool {
+pub(super) fn is_parallel_readonly_call(call: &ToolCall, cfg: &TurnConfig) -> bool {
+    // `has_rewrite_for_tool` also covers `batch` when a redaction hook is scoped to an operation
+    // it can chain (`read`, `grep`, ...); such calls must take the sequential hook-running path.
     if cfg.hooks.as_ref().is_some_and(|h| {
         h.has_event_for_tool(HookEvent::PreTool, &call.name)
             || h.has_event_for_tool(HookEvent::PostTool, &call.name)
+            || h.has_rewrite_for_tool(&call.name)
     }) {
         return false;
     }
@@ -2852,7 +2915,7 @@ async fn run_turn_inner(
                         let sem = sem.clone();
                         let ws_main = cfg.workspace.main().to_path_buf();
                         let masker = secret_masker.clone();
-                        let subagent_hooks = subagent_stop_hooks(&cfg);
+                        let subagent_hooks = subagent_hooks(&cfg);
                         async move {
                             let mut stopped = stopped;
                             match auth {
@@ -3086,13 +3149,13 @@ async fn run_turn_inner(
                                 chat.id.clone(),
                                 call.clone(),
                                 stopped.clone(),
-                                subagent_stop_hooks(&cfg),
+                                subagent_hooks(&cfg),
                             )
                             .await;
                         mask_and_offload_tool_output(
                             raw,
                             call.id.clone(),
-                            inline_cap,
+                            call_exec_inline_cap(&cfg, call, inline_cap),
                             cfg.workspace.main().to_path_buf(),
                             &secret_masker,
                         )
@@ -3132,7 +3195,7 @@ async fn run_turn_inner(
                         mask_and_offload_tool_output(
                             raw,
                             call.id.clone(),
-                            inline_cap,
+                            call_exec_inline_cap(&cfg, call, inline_cap),
                             cfg.workspace.main().to_path_buf(),
                             &secret_masker,
                         )
@@ -3161,7 +3224,7 @@ async fn run_turn_inner(
                                 &call.id,
                                 &call.name,
                                 &call.arguments,
-                                Some(inline_cap),
+                                Some(call_exec_inline_cap(&cfg, call, inline_cap)),
                                 is_edit_call,
                                 stopped.clone(),
                                 Some(emitter.callback()),
@@ -3221,7 +3284,7 @@ async fn run_turn_inner(
                                         .run_bash_unsandboxed_for_call_masked(
                                             &call.id,
                                             &call.arguments,
-                                            Some(inline_cap),
+                                            Some(call_exec_inline_cap(&cfg, call, inline_cap)),
                                             stopped.clone(),
                                             Some(retry_emitter.callback()),
                                             Some(&secret_masker),
@@ -3387,6 +3450,17 @@ async fn run_turn_inner(
                 }
                 if let Some(rewritten) = &outcome.rewritten {
                     crate::attachments::replace_tool_result_text(&mut result, rewritten);
+                }
+                if needs_rewrite {
+                    // The tool ran with offloading deferred; offload only the redacted text.
+                    result = crate::tools::offload_tool_output_after_rewrite(
+                        result,
+                        &call.id,
+                        &call.name,
+                        inline_cap,
+                        Some(cfg.workspace.main().to_path_buf()),
+                    )
+                    .await;
                 }
                 if let Some(diag) = &outcome.notes {
                     crate::attachments::append_tool_result_note(&mut result, diag);
@@ -3906,11 +3980,10 @@ fn relative_persisted_bash_cwd(
     Some(persisted.to_string_lossy().into_owned())
 }
 
-/// Returns the hook runner when `subagent-stop` hooks are configured.
-fn subagent_stop_hooks(cfg: &TurnConfig) -> Option<crate::hooks::HookRunner> {
-    cfg.hooks
-        .clone()
-        .filter(|h| h.has_event(HookEvent::SubagentStop))
+/// Hooks handed to model-spawned sub-agents: the parent's full runner, so `post-tool` rewrite
+/// (redaction) hooks apply to the child's tool results and `subagent-stop` fires when it ends.
+pub(super) fn subagent_hooks(cfg: &TurnConfig) -> Option<crate::hooks::HookRunner> {
+    cfg.hooks.clone().filter(|h| !h.is_empty())
 }
 
 /// Max bytes of tool arguments embedded in `needs-input` hook context.
@@ -4184,6 +4257,25 @@ async fn execute_readonly_call(
     if *stopped.borrow() {
         return (false, NOT_RUN.to_string());
     }
+    let exec_cap = call_exec_inline_cap(cfg, call, inline_cap);
+    let hook_stopped = stopped.clone();
+    let out = execute_readonly_call_raw(cfg, sink, chat_id, call, exec_cap, stopped, secret_masker)
+        .await;
+    (
+        true,
+        apply_rewrite_hooks(cfg, call, out, inline_cap, &hook_stopped).await,
+    )
+}
+
+async fn execute_readonly_call_raw(
+    cfg: &TurnConfig,
+    sink: Arc<dyn EventSink>,
+    chat_id: &str,
+    call: &ToolCall,
+    inline_cap: usize,
+    stopped: watch::Receiver<bool>,
+    secret_masker: Arc<crate::secrets::SecretMasker>,
+) -> String {
     if call.name == "subagent"
         && let Some(sub) = &cfg.subagents
     {
@@ -4192,7 +4284,7 @@ async fn execute_readonly_call(
                 chat_id.to_string(),
                 call.clone(),
                 stopped,
-                subagent_stop_hooks(cfg),
+                subagent_hooks(cfg),
             )
             .await;
         let out = mask_and_offload_tool_output(
@@ -4203,7 +4295,7 @@ async fn execute_readonly_call(
             &secret_masker,
         )
         .await;
-        return (true, out);
+        return out;
     }
     if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(&call.name)) {
         let mut stopped = stopped;
@@ -4233,10 +4325,9 @@ async fn execute_readonly_call(
             &secret_masker,
         )
         .await;
-        return (true, out);
+        return out;
     }
-    let out = cfg
-        .workspace
+    cfg.workspace
         .run_streaming_for_call_masked(
             &call.id,
             &call.name,
@@ -4247,8 +4338,7 @@ async fn execute_readonly_call(
             None,
             Some(&secret_masker),
         )
-        .await;
-    (true, out)
+        .await
 }
 
 
