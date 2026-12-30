@@ -202,7 +202,7 @@ enabled = false          # set true to enable by default
 provider = "duckduckgo"  # duckduckgo | searxng | firecrawl | kagi | brave | tavily | exa
 ```
 
-Additional top-level options: `edit_mode` (`"replace"` | `"hashline"`), `ask_user` (`true`/`false`, defaults to `true` in interactive TUI/RPC sessions), `reasoning_summary` (`"auto"` | `"concise"` | `"detailed"` | `"none"`, alias `"off"`), `verbosity` (`"auto"` | `"low"` | `"medium"` | `"high"`), `[toolset]` & `[model_tools."<model>"]` (custom tool presets and enable/disable lists), `minimal_context` (`true`/`false`, also supported per `[profiles.<name>]`), `resource_meter` (`true`/`false`, defaults to `true` — appends a compact `[ctx: ...]` footer to the final tool result of each step with zero KV-cache impact), `max_bash_timeout_secs` (default `600`, clamped `1..=3600`), `idle_background_secs` (default `15`; `0` disables), `foreground_background_secs` (default `30`; `0` disables early promotion), `persistent_shell` (`true`/`false`), `auto_load_skills` (`true`/`false`, defaults to `false`), `git_checkpoints` (`true`/`false`, defaults to `false`), `worktree_setup_command` (trust-gated one-shot command run in freshly created `--worktree` checkouts) & `worktree_setup_timeout_secs` (default `120`), `done_check` (`"auto"` | `"off"` | shell command), `post_edit_check_timeout_secs` (default `15`), `web_fetch` (`true`/`false`), `[model_pricing."<model>"]` (optional custom/local per-1M token pricing for `/stats`), `show_thinking` (`true`/`false`), `expand_tools` (`true`/`false`), `welcome_animation_loop` (`true`/`false`), `theme` (preset name or custom theme slug), `auto_update_check` (`true`/`false`), `image_auto_resize` (`true`/`false`, defaults to `true`), `image_max_dimension` (max long-edge pixels, defaults to `2048`; set `0` or `image_auto_resize = false` to disable), `macos_option_shortcuts` (`true`/`false`), and `max_conversation_width` (columns; defaults to `120`, set `0` for unbounded full width).
+Additional top-level options: `edit_mode` (`"replace"` | `"hashline"`), `ask_user` (`true`/`false`, defaults to `true` in interactive TUI/RPC sessions), `reasoning_summary` (`"auto"` | `"concise"` | `"detailed"` | `"none"`, alias `"off"`), `verbosity` (`"auto"` | `"low"` | `"medium"` | `"high"`), `[toolset]` & `[model_tools."<model>"]` (custom tool presets and enable/disable lists), `minimal_context` (`true`/`false`, also supported per `[profiles.<name>]`), `resource_meter` (`true`/`false`, defaults to `true` — appends a compact `[ctx: ...]` footer to the final tool result of each step with zero KV-cache impact), `max_bash_timeout_secs` (default `600`, clamped `1..=3600`), `idle_background_secs` (default `15`; `0` disables), `foreground_background_secs` (default `30`; `0` disables early promotion), `persistent_shell` (`true`/`false`), `auto_load_skills` (`true`/`false`, defaults to `false`), `git_checkpoints` (`true`/`false`, defaults to `false`), `worktree_setup_command` (trust-gated one-shot command run in freshly created `--worktree` checkouts) & `worktree_setup_timeout_secs` (default `120`), `done_check` (`"auto"` | `"off"` | shell command), `post_edit_check_timeout_secs` (default `15`), `web_fetch` (`true`/`false`), `[model_pricing."<model>"]` (optional custom/local per-1M token pricing for `/stats`), `show_thinking` (`true`/`false`), `expand_tools` (`true`/`false`), `welcome_animation_loop` (`true`/`false`), `theme` (preset name or custom theme slug), `auto_update_check` (`true`/`false`), `image_auto_resize` (`true`/`false`, defaults to `true`), `image_max_dimension` (max long-edge pixels, defaults to `2048`; set `0` or `image_auto_resize = false` to disable), `macos_option_shortcuts` (`true`/`false`), `[keybindings]` (user config only; see [Keybindings](#keybindings)), and `max_conversation_width` (columns; defaults to `120`, set `0` for unbounded full width).
 
 ---
 
@@ -256,6 +256,27 @@ program_status = true    # OSC 7501 program status reports
 - **Progress** shows `OSC 9;4` indeterminate progress during a turn, "paused" while waiting on you, and "error" after a failed turn. It is cleared when idle, while `$EDITOR` is open, and on exit or panic. It is skipped by default on iTerm2 older than 3.6, which shows `OSC 9;4` as notification popups.
 - **Program status** sends `OSC 7501` reports (`working`, `blocked` with `kind=permission|question`, `done`, `error`, `idle`, and `clear` on exit) for terminals that implement the proposed protocol. It is skipped inside tmux, which drops it.
 - **tmux**: notifications and progress are wrapped in tmux passthrough, which needs `set -g allow-passthrough on`. The bell and title use tmux's own handling.
+
+---
+
+## Keybindings
+
+Remap TUI shortcuts with a `[keybindings]` table in the **user** config (`~/.config/entropy/config.toml`). Keys are action ids, and values are a chord string or a list of chord strings that replaces the action's defaults. `[]` or `"none"` unbinds the action.
+
+```toml
+[keybindings]
+open_commands_view = ["ctrl+shift+b", "f6"]  # instead of Ctrl+B (tmux prefix)
+open_subagents = "alt+a"                     # instead of Ctrl+A (GNU screen prefix)
+send_now = ["ctrl+enter", "f12"]
+toggle_sidebar = []                          # unbind
+```
+
+- Chords join modifiers `ctrl`, `alt` (`opt` / `option` / `meta`), `shift`, and `super` (`cmd`) with `+` to a key: a letter, digit, or symbol, `enter`, `tab`, `esc`, `space`, `backspace`, `delete`, `insert`, `up` / `down` / `left` / `right`, `home` / `end`, `pageup` / `pagedown`, or `f1`–`f24`.
+- If an entry is invalid (unknown id, malformed chord, wrong value type, or a reserved `enter` / `esc` / `ctrl+c` chord), that action keeps its defaults and you get a config warning. Chord conflicts and chords that shadow built-in editing keys also produce warnings. Warnings show at startup, on reload, in `/doctor`, in `/keys`, and as a count on the `/status` **Keybindings** row.
+- `[keybindings]` is **user-level only**. A project `.entropy/config.toml` can't set it, even when the workspace is trusted; Entropy ignores the table and shows a warning.
+- Changes apply as soon as you save from `/config edit` or `[e]` in `/status`.
+
+See [Remapping Keys](tui-and-workflows.md#remapping-keys) for the full list of action ids, their defaults, context rules, and the keys that stay built in.
 
 ---
 
