@@ -8,7 +8,7 @@
 //! (e.g. exotic alias spellings), it falls back to a full pretty re-serialization so the saved
 //! config is never semantically wrong.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use toml_edit::{DocumentMut, Item, TableLike, Value};
@@ -20,11 +20,14 @@ impl EntropyConfig {
     /// back to `path` (`0600`) while preserving comments and formatting of untouched keys.
     ///
     /// Refuses to overwrite an existing file that fails to parse, so a malformed hand-edited
-    /// config is never clobbered.
+    /// config is never clobbered. A symlinked `config.toml` (e.g. into a dotfiles repo) is
+    /// resolved first so the real file is updated instead of the link being replaced.
     pub fn edit_file(
         path: &Path,
         mutate: impl FnOnce(&mut Self) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
+        let resolved = resolve_symlinks(path);
+        let path = resolved.as_path();
         let raw = match std::fs::read_to_string(path) {
             Ok(raw) => Some(raw),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
@@ -47,6 +50,29 @@ impl EntropyConfig {
         crate::fs_util::atomic_write_private(path, content.as_bytes())
             .with_context(|| format!("saving {}", path.display()))
     }
+}
+
+/// Follows `path` through any chain of symlinks to the file that should actually be written
+/// (works for dangling links too, so the link target gets created). Returns `path` unchanged
+/// when it is not a symlink or the chain can't be resolved.
+fn resolve_symlinks(path: &Path) -> PathBuf {
+    let mut cur = path.to_path_buf();
+    // Bounded like the OS' own ELOOP limit so a symlink cycle can't spin forever.
+    for _ in 0..40 {
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => match std::fs::read_link(&cur) {
+                Ok(target) => {
+                    cur = match cur.parent() {
+                        Some(parent) if target.is_relative() => parent.join(target),
+                        _ => target,
+                    };
+                }
+                Err(_) => return path.to_path_buf(),
+            },
+            _ => return cur,
+        }
+    }
+    path.to_path_buf()
 }
 
 /// Renders `after` by applying the `before` → `after` diff onto the original `raw` TOML document,
@@ -433,6 +459,66 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "approvals = [unterminated\n",
             "malformed config must never be clobbered"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edit_file_writes_through_symlinked_config() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-edit-symlink-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dotfiles = dir.join("dotfiles");
+        let config_dir = dir.join("config");
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let real = dotfiles.join("entropy.toml");
+        std::fs::write(&real, "# mine\nvim_composer = false\n").unwrap();
+        let link = config_dir.join("config.toml");
+        std::os::unix::fs::symlink("../dotfiles/entropy.toml", &link).unwrap();
+
+        EntropyConfig::edit_file(&link, |c| {
+            c.vim_composer = Some(true);
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "symlink must survive the edit"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&real).unwrap(),
+            "# mine\nvim_composer = true\n"
+        );
+
+        // A dangling link creates its target instead of replacing the link.
+        let dangling = config_dir.join("dangling.toml");
+        std::os::unix::fs::symlink(dotfiles.join("new.toml"), &dangling).unwrap();
+        EntropyConfig::edit_file(&dangling, |c| {
+            c.vim_composer = Some(true);
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            std::fs::symlink_metadata(&dangling)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            EntropyConfig::load_file(&dotfiles.join("new.toml"))
+                .unwrap()
+                .vim_composer,
+            Some(true)
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
