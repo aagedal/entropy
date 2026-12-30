@@ -266,7 +266,8 @@ pub struct EntropyConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<CustomToolConfig>,
     /// Lifecycle hooks (`[[hooks]]`: `session-start`, `user-prompt`, `pre-tool`, `post-edit`,
-    /// `post-tool`, `pre-compact`, `stop`, `post-turn`).
+    /// `post-tool`, `pre-compact`, `stop`, `post-turn`, `needs-input`, `interrupt`,
+    /// `subagent-stop`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hooks: Vec<HookConfig>,
     /// Declarative scheduled automations (`[[automations]]` in `config.toml`, trust-gated in project configs).

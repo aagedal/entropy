@@ -453,6 +453,27 @@ pub fn encode_tool_image_result(shown: &str, mime: &str, size_bytes: usize, base
     format!("[Image: {shown} ({mime}, {size_bytes} bytes)]{marker}data:{mime};base64,{base64}")
 }
 
+/// Returns the model-visible text portion of a raw tool result (before any image or UI display
+/// envelope), i.e. what a `post-tool` `rewrite` hook receives.
+pub fn tool_result_text(raw_result: &str) -> &str {
+    if let Some((header, _)) = raw_result.split_once(tool_image_marker()) {
+        return header;
+    }
+    split_tool_display(raw_result).0
+}
+
+/// Replaces the model-visible text of a raw tool result with `text` (from a `post-tool`
+/// `rewrite` hook). An encoded image payload is preserved after the new text; a UI display
+/// envelope is dropped so the TUI shows the same rewritten (e.g. redacted) text as the model.
+pub fn replace_tool_result_text(raw_result: &mut String, text: &str) {
+    let img_marker = tool_image_marker();
+    if let Some(idx) = raw_result.find(img_marker) {
+        raw_result.replace_range(..idx, text);
+        return;
+    }
+    *raw_result = text.to_string();
+}
+
 /// Appends diagnostic or steering notes (e.g. `PostTool` hook output, `post_edit_check`, or
 /// doom-loop nudges) to a raw tool result without corrupting encoded image or display envelopes.
 pub fn append_tool_result_note(raw_result: &mut String, note: &str) {
@@ -524,6 +545,31 @@ pub fn build_tool_message(call_id: &str, raw_result: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replace_tool_result_text_keeps_images_and_drops_display_envelope() {
+        let mut raw = encode_tool_image_result("a.png", "image/png", 4, "AAAA");
+        assert_eq!(
+            tool_result_text(&raw),
+            "[Image: a.png (image/png, 4 bytes)]"
+        );
+        replace_tool_result_text(&mut raw, "[redacted header]");
+        let msg = build_tool_message("c", &raw);
+        assert_eq!(msg["content"][0]["text"], "[redacted header]");
+        assert!(
+            msg["content"][1]["image_url"]["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/png")
+        );
+
+        let mut plain = format!("secret llm text{}secret display", tool_display_marker());
+        assert_eq!(tool_result_text(&plain), "secret llm text");
+        replace_tool_result_text(&mut plain, "clean");
+        let msg = build_tool_message("c", &plain);
+        assert_eq!(msg["content"], "clean");
+        assert!(msg.get("entropy_display").is_none());
+    }
 
     #[test]
     fn tool_image_name_ignores_notes_appended_before_the_image_marker() {

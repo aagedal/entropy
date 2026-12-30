@@ -632,6 +632,11 @@ pub async fn run_turn(
     follow_up_rx: mpsc::UnboundedReceiver<Value>,
 ) -> anyhow::Result<()> {
     let bg_flusher = cfg.workspace.bg_git_flusher();
+    let interrupt_hooks = cfg
+        .hooks
+        .clone()
+        .filter(|h| h.has_event(HookEvent::Interrupt));
+    let stopped_probe = stopped.clone();
     let result = Box::pin(run_turn_inner(
         sessions,
         sink,
@@ -643,6 +648,13 @@ pub async fn run_turn(
     ))
     .await;
     bg_flusher.flush_finished().await;
+    if let Some(hooks) = interrupt_hooks
+        && *stopped_probe.borrow()
+        && !sessions.is_deleted(&chat.id)
+    {
+        let ctx = json!({ "chat": chat.id, "reason": "user" });
+        hooks.spawn_notify(HookEvent::Interrupt, None, "user", ctx.to_string());
+    }
     result
 }
 
@@ -2740,6 +2752,7 @@ async fn run_turn_inner(
                         let sem = sem.clone();
                         let ws_main = cfg.workspace.main().to_path_buf();
                         let masker = secret_masker.clone();
+                        let subagent_hooks = subagent_stop_hooks(&cfg);
                         async move {
                             let mut stopped = stopped;
                             match auth {
@@ -2751,7 +2764,14 @@ async fn run_turn_inner(
                                     if *stopped.borrow() {
                                         (false, NOT_RUN.to_string())
                                     } else {
-                                        let raw = sub.run(chat_id, call.clone(), stopped).await;
+                                        let raw = sub
+                                            .run_with_hooks(
+                                                chat_id,
+                                                call.clone(),
+                                                stopped,
+                                                subagent_hooks,
+                                            )
+                                            .await;
                                         let out = mask_and_offload_tool_output(
                                             raw,
                                             call.id.clone(),
@@ -2891,6 +2911,9 @@ async fn run_turn_inner(
                 executed = true;
                 match super::parse_ask_user_questions(&call.arguments) {
                     Ok(questions) => {
+                        if !*stopped.borrow() {
+                            notify_needs_input_question(&cfg, &chat.id, &questions);
+                        }
                         sessions
                             .wait_user_question(sink.as_ref(), &chat.id, questions, &mut stopped)
                             .await
@@ -2958,7 +2981,14 @@ async fn run_turn_inner(
                 {
                     Ok(_) => {
                         executed = true;
-                        let raw = sub.run(chat.id.clone(), call.clone(), stopped.clone()).await;
+                        let raw = sub
+                            .run_with_hooks(
+                                chat.id.clone(),
+                                call.clone(),
+                                stopped.clone(),
+                                subagent_stop_hooks(&cfg),
+                            )
+                            .await;
                         mask_and_offload_tool_output(
                             raw,
                             call.id.clone(),
@@ -3078,6 +3108,9 @@ async fn run_turn_inner(
                                     name: crate::SANDBOX_RETRY_TOOL_NAME.to_string(),
                                     arguments: call.arguments.clone(),
                                 };
+                                if !*stopped.borrow() {
+                                    notify_needs_input_approval(&cfg, &chat.id, &retry_call);
+                                }
                                 if sessions
                                     .wait_approval(sink.as_ref(), &chat.id, &retry_call, &mut stopped)
                                     .await
@@ -3208,20 +3241,42 @@ async fn run_turn_inner(
                 && !*stopped.borrow()
                 && let Some(hooks) = &cfg.hooks
                 && hooks.has_event(HookEvent::PostTool)
-                && let Some(diag) = hooks
-                    .run_post_tool_with_args(
-                        &call.name,
-                        call_path.as_deref(),
-                        Some(&call.arguments),
-                        stopped.clone(),
-                    )
-                    .await
             {
-                // Preserve the raw pre-hook tool output for `DoomLoopGuard` so multi-line
-                // `PostTool` diagnostics never push a failing `bash` exit footer out of the
-                // tail window inspected by `bash_output_has_failure_footer`.
-                pre_post_tool_result = Some(result.clone());
-                crate::attachments::append_tool_result_note(&mut result, &diag);
+                let outcome = if hooks.has_rewrite_for_tool(&call.name) {
+                    hooks
+                        .run_post_tool_with_output(
+                            &call.name,
+                            call_path.as_deref(),
+                            Some(&call.arguments),
+                            crate::attachments::tool_result_text(&result),
+                            stopped.clone(),
+                        )
+                        .await
+                } else {
+                    crate::hooks::PostToolHookResult {
+                        rewritten: None,
+                        notes: hooks
+                            .run_post_tool_with_args(
+                                &call.name,
+                                call_path.as_deref(),
+                                Some(&call.arguments),
+                                stopped.clone(),
+                            )
+                            .await,
+                    }
+                };
+                if outcome.rewritten.is_some() || outcome.notes.is_some() {
+                    // Preserve the raw pre-hook tool output for `DoomLoopGuard` so multi-line
+                    // `PostTool` diagnostics never push a failing `bash` exit footer out of the
+                    // tail window inspected by `bash_output_has_failure_footer`.
+                    pre_post_tool_result = Some(result.clone());
+                }
+                if let Some(rewritten) = &outcome.rewritten {
+                    crate::attachments::replace_tool_result_text(&mut result, rewritten);
+                }
+                if let Some(diag) = &outcome.notes {
+                    crate::attachments::append_tool_result_note(&mut result, diag);
+                }
             }
 
             let is_final = idx + 1 == total_calls && !*stopped.borrow() && pending_steers.is_empty();
@@ -3737,6 +3792,80 @@ fn relative_persisted_bash_cwd(
     Some(persisted.to_string_lossy().into_owned())
 }
 
+/// Returns the hook runner when `subagent-stop` hooks are configured.
+fn subagent_stop_hooks(cfg: &TurnConfig) -> Option<crate::hooks::HookRunner> {
+    cfg.hooks
+        .clone()
+        .filter(|h| h.has_event(HookEvent::SubagentStop))
+}
+
+/// Max bytes of tool arguments embedded in `needs-input` hook context.
+const NEEDS_INPUT_ARGS_BYTES: usize = 4 * 1024;
+
+/// Fires detached `needs-input` hooks for a pending tool approval (never delays the prompt).
+fn notify_needs_input_approval(cfg: &TurnConfig, chat_id: &str, call: &ToolCall) {
+    let Some(hooks) = cfg
+        .hooks
+        .as_ref()
+        .filter(|h| h.has_event(HookEvent::NeedsInput))
+    else {
+        return;
+    };
+    let mut args = call.arguments.as_str();
+    if args.len() > NEEDS_INPUT_ARGS_BYTES {
+        let mut end = NEEDS_INPUT_ARGS_BYTES;
+        while !args.is_char_boundary(end) {
+            end -= 1;
+        }
+        args = &args[..end];
+    }
+    let ctx = json!({
+        "chat": chat_id,
+        "reason": "approval",
+        "tool": call.name,
+        "call_id": call.id,
+        "arguments": args,
+    });
+    hooks.spawn_notify(
+        HookEvent::NeedsInput,
+        Some(&call.name),
+        "approval",
+        ctx.to_string(),
+    );
+}
+
+/// Fires detached `needs-input` hooks for a pending `ask_user` question.
+fn notify_needs_input_question(
+    cfg: &TurnConfig,
+    chat_id: &str,
+    questions: &[super::UserQuestionItem],
+) {
+    let Some(hooks) = cfg
+        .hooks
+        .as_ref()
+        .filter(|h| h.has_event(HookEvent::NeedsInput))
+    else {
+        return;
+    };
+    let texts: Vec<&str> = questions
+        .iter()
+        .take(8)
+        .map(|q| q.question.as_str())
+        .collect();
+    let ctx = json!({
+        "chat": chat_id,
+        "reason": "question",
+        "tool": "ask_user",
+        "questions": texts,
+    });
+    hooks.spawn_notify(
+        HookEvent::NeedsInput,
+        Some("ask_user"),
+        "question",
+        ctx.to_string(),
+    );
+}
+
 async fn authorize_call(
     sessions: &SessionManager,
     sink: &dyn EventSink,
@@ -3896,6 +4025,9 @@ async fn authorize_call(
                 });
                 return Err(HEADLESS_DECLINED.to_string());
             }
+            if !*stopped.borrow() {
+                notify_needs_input_approval(cfg, chat_id, call);
+            }
             if sessions.wait_approval(sink, chat_id, call, stopped).await {
                 Ok(crate::approval::ApprovalOrigin::ExplicitUser)
             } else if *stopped.borrow() {
@@ -3922,7 +4054,14 @@ async fn execute_readonly_call(
     if call.name == "subagent"
         && let Some(sub) = &cfg.subagents
     {
-        let raw = sub.run(chat_id.to_string(), call.clone(), stopped).await;
+        let raw = sub
+            .run_with_hooks(
+                chat_id.to_string(),
+                call.clone(),
+                stopped,
+                subagent_stop_hooks(cfg),
+            )
+            .await;
         let out = mask_and_offload_tool_output(
             raw,
             call.id.clone(),

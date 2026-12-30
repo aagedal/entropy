@@ -113,9 +113,9 @@ pub use git::{
     list_git_worktrees, parse_git_worktree_porcelain, run_worktree_setup_command,
 };
 pub use hooks::{
-    HookConfig, HookEvent, HookRunner, PreToolHookOutcome, StopHookOutcome, UserPromptHookOutcome,
-    detect_post_edit_check, is_lsp_post_edit_mode, resolve_post_edit_check,
-    resolve_post_edit_check_with_trust,
+    HookConfig, HookEvent, HookFailurePolicy, HookRunner, PostToolHookResult, PreToolHookOutcome,
+    StopHookOutcome, UserPromptHookOutcome, detect_post_edit_check, is_lsp_post_edit_mode,
+    resolve_post_edit_check, resolve_post_edit_check_with_trust,
 };
 pub use import::{
     ImportApplyResult, ImportReport, ImportSource, ImportedMcpServer, ImportedSkill,

@@ -43,6 +43,7 @@ pub use process::{
     DEFAULT_TIMEOUT, ForegroundOutcome, HEADLESS_IDLE_BACKGROUND_SECS, LocalShellRunner,
     MAX_CONFIGURABLE_TIMEOUT, MAX_TIMEOUT, OUTPUT_HEAD, OUTPUT_TAIL, OutputCallback,
     PersistentShellRunner, ToolProvider, kill_process_group, run_process, run_process_streaming,
+    run_process_with_stdin,
 };
 pub use web::{
     DEFAULT_WEB_FETCH_MAX_CHARS, HARD_WEB_FETCH_MAX_CHARS, WebFetchProvider, html_to_markdown,

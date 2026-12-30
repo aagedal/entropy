@@ -577,13 +577,25 @@
               "post-tool",
               "pre-compact",
               "stop",
-              "post-turn"
+              "post-turn",
+              "needs-input",
+              "interrupt",
+              "subagent-stop"
             ]
           },
           "command": { "type": "string" },
           "tools": { "type": "array", "items": { "type": "string" } },
           "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 120 },
-          "enabled": { "type": "boolean" }
+          "enabled": { "type": "boolean" },
+          "rewrite": {
+            "type": "boolean",
+            "description": "post-tool only: pipe the tool result to the hook's stdin and replace it with the hook's output (exit 0)."
+          },
+          "on_failure": {
+            "type": "string",
+            "enum": ["keep", "block"],
+            "description": "rewrite hooks only: on failure keep the original result plus a diagnostic note (default), or replace it with a [withheld: ...] notice."
+          }
         }
       }
     },

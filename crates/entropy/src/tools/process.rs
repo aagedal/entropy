@@ -3235,10 +3235,41 @@ pub(crate) fn spawn_tokio_command(
 
 /// Like [`run_process`], additionally streaming decoded stdout/stderr chunks to `on_output` live.
 pub async fn run_process_streaming(
+    std_command: std::process::Command,
+    timeout: Duration,
+    cancel: watch::Receiver<bool>,
+    on_output: Option<OutputCallback>,
+) -> Result<CommandOutput, String> {
+    run_process_inner(std_command, timeout, cancel, on_output, None).await
+}
+
+/// Like [`run_process`], but feeds `stdin_data` to the child's stdin (then closes it) instead of
+/// attaching `/dev/null`. Used by output-rewriting lifecycle hooks; a child that exits without
+/// reading its input is not an error.
+pub async fn run_process_with_stdin(
+    std_command: std::process::Command,
+    timeout: Duration,
+    cancel: watch::Receiver<bool>,
+    stdin_data: Vec<u8>,
+) -> Result<CommandOutput, String> {
+    run_process_inner(std_command, timeout, cancel, None, Some(stdin_data)).await
+}
+
+/// Aborts a spawned helper task when the owning future completes or is dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn run_process_inner(
     mut std_command: std::process::Command,
     timeout: Duration,
     mut cancel: watch::Receiver<bool>,
     on_output: Option<OutputCallback>,
+    stdin_data: Option<Vec<u8>>,
 ) -> Result<CommandOutput, String> {
     if *cancel.borrow() {
         return Err("the user stopped the command".to_string());
@@ -3249,7 +3280,11 @@ pub async fn run_process_streaming(
 
     let mut tokio_cmd = tokio::process::Command::from(std_command);
     tokio_cmd
-        .stdin(std::process::Stdio::null())
+        .stdin(if stdin_data.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
@@ -3258,6 +3293,17 @@ pub async fn run_process_streaming(
 
     let mut stdout = child.stdout.take().expect("piped");
     let mut stderr = child.stderr.take().expect("piped");
+    // Write stdin on a separate task so a child that fills its stdout pipe before draining
+    // stdin can never deadlock against the output reader loop below. Dropping the handle
+    // closes the pipe (EOF); broken-pipe errors from children that ignore stdin are expected.
+    let _stdin_task = match (stdin_data, child.stdin.take()) {
+        (Some(data), Some(mut pipe)) => Some(AbortOnDrop(tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt as _;
+            let _ = pipe.write_all(&data).await;
+            let _ = pipe.shutdown().await;
+        }))),
+        _ => None,
+    };
     let pid = child.id();
 
     let mut capture = HeadTailBuffer::default();

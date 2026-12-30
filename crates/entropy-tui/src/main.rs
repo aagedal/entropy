@@ -2056,6 +2056,8 @@ pub(crate) fn build_turn_config_with_host(
                     ],
                     timeout_secs: Some(120),
                     enabled: true,
+                    rewrite: false,
+                    on_failure: entropy::HookFailurePolicy::Keep,
                 });
             }
         }
