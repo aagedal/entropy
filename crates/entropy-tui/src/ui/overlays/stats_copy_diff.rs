@@ -245,7 +245,7 @@ pub(super) fn draw_stats_overlay(
                 .saturating_sub(tok_str.len() + 7)
                 .max(6);
             let name = truncate_display(
-                &sanitize_terminal_text(&m.record.model),
+                &sanitize_terminal_text(&m.record.display_label()),
                 name_budget,
             );
             let pad = name_budget.saturating_sub(name.width());
@@ -340,7 +340,7 @@ pub(super) fn draw_stats_overlay(
 
     if !r.provider.is_empty() {
         lines.push(row_kv(
-            "Endpoint",
+            if r.harness.is_empty() { "Endpoint" } else { "Harness" },
             sanitize_terminal_text(&r.provider),
             c_surface_fg(),
         ));
@@ -421,6 +421,7 @@ pub(super) fn draw_stats_overlay(
     let src_badge = match m.pricing_source {
         entropy::PricingSource::Custom => ("custom", c_accent_alt()),
         entropy::PricingSource::BuiltInApi => ("built-in API", c_accent()),
+        entropy::PricingSource::Reported => ("reported by harness", c_ok()),
         entropy::PricingSource::Unpriced => {
             if r.is_local {
                 ("local · optional", c_muted())
@@ -484,6 +485,10 @@ pub(super) fn draw_stats_overlay(
             "  Press [c] to edit or clear custom $/1M rate.",
             Style::default().fg(c_muted()),
         )));
+    } else if let (entropy::PricingSource::Reported, Some(usd)) =
+        (m.pricing_source, m.estimated_cost_usd)
+    {
+        lines.push(row_kv("  Cost", entropy::format_usd(usd), c_ok()));
     } else if r.is_local {
         lines.push(row_kv("  Est. cost", "$0.00 (local)".into(), c_muted()));
         lines.push(Line::from(Span::styled(

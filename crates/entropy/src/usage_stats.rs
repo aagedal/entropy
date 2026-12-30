@@ -15,7 +15,9 @@ use serde_json::json;
 
 use crate::chat::ChatStore;
 use crate::config::CustomModelPricing;
-use crate::models::{ModelPricing, UsageTokens, estimate_model_pricing, is_local_url};
+use crate::models::{
+    ExternalHarnessKind, ModelPricing, UsageTokens, estimate_model_pricing, is_local_url,
+};
 
 const LEDGER_VERSION: u32 = 1;
 const LEGACY_UNKNOWN_MODEL: &str = "(earlier sessions)";
@@ -54,6 +56,17 @@ pub struct ModelUsageRecord {
     pub long_context: UsageTokens,
     #[serde(default)]
     pub llm_ms: u64,
+    /// External CLI harness that served this usage (e.g. `"Claude Code"`, `"Codex"`, or an ACP
+    /// agent's name). Empty for Entropy's built-in engine and sub-agents.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub harness: String,
+    /// Cost the harness itself reported (Claude Code `total_cost_usd`, ACP cost deltas).
+    /// Authoritative for the tokens in [`Self::reported_usage`]; preferred over pricing estimates.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub reported_cost_usd: f64,
+    /// Part of the token totals above whose cost is covered by [`Self::reported_cost_usd`].
+    #[serde(default, skip_serializing_if = "UsageTokens::is_zero")]
+    pub reported_usage: UsageTokens,
     #[serde(default)]
     pub first_used_at: u64,
     #[serde(default)]
@@ -89,6 +102,15 @@ impl ModelUsageRecord {
         }
     }
 
+    /// Label for list rows: the model, suffixed with the harness that served it (if any).
+    pub fn display_label(&self) -> String {
+        if self.harness.is_empty() {
+            self.model.clone()
+        } else {
+            format!("{} · {}", self.model, self.harness)
+        }
+    }
+
     pub fn avg_tokens_per_sec(&self) -> Option<f64> {
         if self.llm_ms > 0 && self.completion_tokens > 0 {
             Some(self.completion_tokens as f64 / (self.llm_ms as f64 / 1_000.0))
@@ -120,6 +142,40 @@ impl UsageDelta {
     pub fn is_empty(&self) -> bool {
         self.prompt_tokens == 0 && self.completion_tokens == 0 && self.steps == 0
     }
+}
+
+/// Usage from one completed external CLI harness turn (Claude Code, Codex, ACP agents).
+///
+/// Kept apart from [`UsageDelta`] so harness rows get their own ledger entries (the same model
+/// used through Claude Code and through the API are shown separately) and can carry the
+/// harness-reported cost.
+#[derive(Debug, Clone, Default)]
+pub struct HarnessUsageDelta {
+    pub usage: UsageDelta,
+    /// Display label of the harness (`"Claude Code"`, `"Codex"`, ACP agent name).
+    pub harness: String,
+    /// Cost reported by the harness for this turn, when it reports one.
+    pub reported_cost_usd: Option<f64>,
+}
+
+impl HarnessUsageDelta {
+    /// `true` when the turn carried no token usage at all (nothing worth recording).
+    pub fn is_empty(&self) -> bool {
+        let u = &self.usage;
+        u.prompt_tokens == 0
+            && u.completion_tokens == 0
+            && u.cached_tokens == 0
+            && u.cache_write_tokens == 0
+    }
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
+/// Ledger key for a harness row: distinct from the plain model key used by the built-in engine.
+fn harness_ledger_key(model_key: &str, harness: &str) -> String {
+    format!("{model_key} [{harness}]")
 }
 
 /// On-disk JSON ledger of cumulative per-model token usage.
@@ -158,6 +214,7 @@ impl UsageLedger {
                     model: src.model.clone(),
                     is_local: src.is_local,
                     provider: src.provider.clone(),
+                    harness: src.harness.clone(),
                     first_used_at: src.first_used_at,
                     last_used_at: src.last_used_at,
                     ..Default::default()
@@ -174,7 +231,10 @@ impl UsageLedger {
             entry.cache_write_tokens = entry
                 .cache_write_tokens
                 .saturating_add(src.cache_write_tokens);
+            entry.long_context = entry.long_context.saturating_add(src.long_context);
             entry.llm_ms = entry.llm_ms.saturating_add(src.llm_ms);
+            entry.reported_cost_usd += src.reported_cost_usd;
+            entry.reported_usage = entry.reported_usage.saturating_add(src.reported_usage);
             if src.first_used_at > 0
                 && (entry.first_used_at == 0 || src.first_used_at < entry.first_used_at)
             {
@@ -194,19 +254,72 @@ impl UsageLedger {
         let model_key = normalize_model_key(&delta.model);
         let is_local = !delta.endpoint_url.trim().is_empty() && is_local_url(&delta.endpoint_url);
         let provider = infer_provider_label(&delta.endpoint_url, is_local);
+        let entry = self.entry_for(model_key.clone(), &model_key, "", is_local, &provider, now_unix);
+        Self::apply(entry, delta, is_local, provider, now_unix);
+    }
 
-        let entry = self
-            .models
-            .entry(model_key.clone())
-            .or_insert_with(|| ModelUsageRecord {
-                model: model_key.clone(),
-                is_local,
-                provider: provider.clone(),
-                first_used_at: now_unix,
-                last_used_at: now_unix,
-                ..Default::default()
+    /// Applies one completed external harness turn. Harness turns have no HTTP endpoint, so the
+    /// provider column shows the harness label, and a reported cost is kept alongside the tokens
+    /// it covers.
+    pub fn record_harness(&mut self, delta: &HarnessUsageDelta, now_unix: u64) {
+        if delta.is_empty() {
+            return;
+        }
+        let usage = &delta.usage;
+        let model_key = normalize_model_key(&usage.model);
+        let harness = match delta.harness.trim() {
+            "" => "external harness".to_string(),
+            h => h.to_string(),
+        };
+        let key = harness_ledger_key(&model_key, &harness);
+        let entry = self.entry_for(key, &model_key, &harness, false, &harness, now_unix);
+        if let Some(cost) = delta
+            .reported_cost_usd
+            .filter(|c| c.is_finite() && *c >= 0.0)
+        {
+            entry.reported_cost_usd += cost;
+            entry.reported_usage = entry.reported_usage.saturating_add(UsageTokens {
+                prompt_tokens: usage.prompt_tokens,
+                completion_tokens: usage.completion_tokens,
+                cached_tokens: usage.cached_tokens,
+                cache_write_tokens: usage.cache_write_tokens,
             });
+        }
+        // Harness turns always count as one step so token-less-but-cached turns aren't dropped.
+        let usage = UsageDelta {
+            steps: usage.steps.max(1),
+            ..usage.clone()
+        };
+        Self::apply(entry, &usage, false, harness, now_unix);
+    }
 
+    fn entry_for(
+        &mut self,
+        key: String,
+        model: &str,
+        harness: &str,
+        is_local: bool,
+        provider: &str,
+        now_unix: u64,
+    ) -> &mut ModelUsageRecord {
+        self.models.entry(key).or_insert_with(|| ModelUsageRecord {
+            model: model.to_string(),
+            is_local,
+            provider: provider.to_string(),
+            harness: harness.to_string(),
+            first_used_at: now_unix,
+            last_used_at: now_unix,
+            ..Default::default()
+        })
+    }
+
+    fn apply(
+        entry: &mut ModelUsageRecord,
+        delta: &UsageDelta,
+        is_local: bool,
+        provider: String,
+        now_unix: u64,
+    ) {
         if !delta.endpoint_url.trim().is_empty() {
             entry.is_local = is_local;
         }
@@ -249,6 +362,8 @@ pub enum PricingSource {
     BuiltInApi,
     /// No rate available (e.g. local model without an optional custom cost, or unknown cloud model).
     Unpriced,
+    /// Cost reported by the external harness itself (Claude Code, ACP agents).
+    Reported,
 }
 
 impl PricingSource {
@@ -257,6 +372,7 @@ impl PricingSource {
             Self::Custom => "custom",
             Self::BuiltInApi => "built-in API",
             Self::Unpriced => "unpriced",
+            Self::Reported => "reported",
         }
     }
 }
@@ -337,9 +453,24 @@ impl UsageStatsSummary {
 
         let denom = summary.total_tokens.max(1) as f64;
         for rec in raw_records {
-            let (pricing_source, pricing) = resolve_model_pricing(&rec, custom_pricing);
-            let estimated_cost_usd =
-                pricing.map(|p| p.cost_usd_split(rec.usage_tokens(), rec.long_context));
+            let (mut pricing_source, mut pricing) = resolve_model_pricing(&rec, custom_pricing);
+            let estimated_cost_usd = if rec.reported_usage.is_zero() {
+                pricing.map(|p| p.cost_usd_split(rec.usage_tokens(), rec.long_context))
+            } else {
+                // The harness-reported cost is authoritative for the tokens it covers; only
+                // tokens from turns without a reported cost fall back to the pricing table.
+                let rest = rec.usage_tokens().saturating_sub(rec.reported_usage);
+                let rest_cost = if rest.is_zero() {
+                    None
+                } else {
+                    pricing.map(|p| p.cost_usd_split(rest, UsageTokens::default()))
+                };
+                if rest_cost.is_none() {
+                    pricing_source = PricingSource::Reported;
+                    pricing = None;
+                }
+                Some(rec.reported_cost_usd + rest_cost.unwrap_or(0.0))
+            };
             if let Some(usd) = estimated_cost_usd {
                 summary.has_any_priced_model = true;
                 summary.total_cost_usd += usd;
@@ -529,7 +660,7 @@ impl StatsExportFormat {
 /// Formats a [`UsageStatsSummary`] as RFC-4180 CSV with one header row and one row per model.
 pub fn format_stats_csv(summary: &UsageStatsSummary) -> String {
     let mut out = String::from(
-        "model,endpoint_type,provider,sessions,turns,steps,tool_calls,prompt_tokens,uncached_prompt_tokens,cached_tokens,cache_write_tokens,completion_tokens,total_tokens,llm_ms,avg_tok_per_sec,pricing_source,input_per_mtok_usd,output_per_mtok_usd,estimated_cost_usd,first_used_utc,last_used_utc\n",
+        "model,endpoint_type,provider,sessions,turns,steps,tool_calls,prompt_tokens,uncached_prompt_tokens,cached_tokens,cache_write_tokens,completion_tokens,total_tokens,llm_ms,avg_tok_per_sec,pricing_source,input_per_mtok_usd,output_per_mtok_usd,estimated_cost_usd,first_used_utc,last_used_utc,harness\n",
     );
     for m in &summary.models {
         let r = &m.record;
@@ -582,6 +713,7 @@ pub fn format_stats_csv(summary: &UsageStatsSummary) -> String {
             cost,
             first_utc,
             last_utc,
+            csv_escape(&r.harness),
         ];
         out.push_str(&row.join(","));
         out.push('\n');
@@ -601,6 +733,7 @@ pub fn format_stats_json(summary: &UsageStatsSummary) -> anyhow::Result<String> 
                 "model": r.model,
                 "endpoint_type": if r.is_local { "local" } else { "api" },
                 "provider": r.provider,
+                "harness": (!r.harness.is_empty()).then_some(&r.harness),
                 "sessions": r.sessions,
                 "turns": r.turns,
                 "steps": r.steps,
@@ -636,6 +769,7 @@ pub fn format_stats_json(summary: &UsageStatsSummary) -> anyhow::Result<String> 
                     "cache_write_tokens": r.long_context.cache_write_tokens,
                 })),
                 "estimated_cost_usd": m.estimated_cost_usd,
+                "reported_cost_usd": (!r.reported_usage.is_zero()).then_some(r.reported_cost_usd),
                 "first_used_utc": (r.first_used_at > 0).then(|| format_unix_utc(r.first_used_at)),
                 "last_used_utc": (r.last_used_at > 0).then(|| format_unix_utc(r.last_used_at)),
             })
@@ -762,11 +896,34 @@ impl UsageStore {
         if delta.is_empty() {
             return Ok(());
         }
+        self.update(|ledger| ledger.record(delta, now_unix_secs()))
+    }
+
+    /// Atomically loads, applies one external harness turn, and saves the updated ledger.
+    pub fn record_harness(&self, delta: &HarnessUsageDelta) -> anyhow::Result<()> {
+        if delta.is_empty() {
+            return Ok(());
+        }
+        self.update(|ledger| ledger.record_harness(delta, now_unix_secs()))
+    }
+
+    /// Async wrapper around [`Self::record_harness`] (file I/O runs on the blocking pool).
+    pub async fn record_harness_async(&self, delta: HarnessUsageDelta) -> anyhow::Result<()> {
+        if delta.is_empty() {
+            return Ok(());
+        }
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.record_harness(&delta))
+            .await
+            .context("usage stats record task panicked")?
+    }
+
+    fn update(&self, apply: impl FnOnce(&mut UsageLedger)) -> anyhow::Result<()> {
         let gate = usage_write_gate(&self.path);
         let _guard = gate.lock().unwrap_or_else(|e| e.into_inner());
         let _flock = self.acquire_file_lock()?;
         let mut ledger = self.load_unlocked()?;
-        ledger.record(delta, now_unix_secs());
+        apply(&mut ledger);
         self.save_unlocked(&ledger)
     }
 
@@ -857,6 +1014,8 @@ fn backfill_from_chat_store(store: &ChatStore, before_unix: Option<u64>) -> Usag
         #[serde(default)]
         subagent: Option<crate::chat::SubagentMeta>,
         #[serde(default)]
+        external_session: Option<crate::chat::ExternalSessionMeta>,
+        #[serde(default)]
         session_prompt_tokens: u64,
         #[serde(default)]
         session_completion_tokens: u64,
@@ -935,6 +1094,26 @@ fn backfill_from_chat_store(store: &ChatStore, before_unix: Option<u64>) -> Usag
                     };
                     ledger.record(&delta, ts);
                 }
+            } else if let Some(ext) = chat.external_session.filter(|_| {
+                chat.session_prompt_tokens > 0 || chat.session_completion_tokens > 0
+            }) {
+                // External harness chat: attribute to the harness instead of guessing local/API
+                // from the cost (Codex never reports one, which used to read as "local").
+                let delta = HarnessUsageDelta {
+                    usage: UsageDelta {
+                        chat_id: chat.id,
+                        model: LEGACY_UNKNOWN_MODEL.to_string(),
+                        turns: 1,
+                        steps: 1,
+                        prompt_tokens: chat.session_prompt_tokens,
+                        completion_tokens: chat.session_completion_tokens,
+                        ..Default::default()
+                    },
+                    harness: harness_label(ext.kind, ext.provider.as_deref()),
+                    reported_cost_usd: (chat.session_cost_usd > 0.0)
+                        .then_some(chat.session_cost_usd),
+                };
+                ledger.record_harness(&delta, ts);
             } else if chat.session_prompt_tokens > 0 || chat.session_completion_tokens > 0 {
                 let delta = UsageDelta {
                     chat_id: chat.id,
@@ -959,6 +1138,19 @@ fn backfill_from_chat_store(store: &ChatStore, before_unix: Option<u64>) -> Usag
         }
     }
     ledger
+}
+
+/// Display label for an external harness in `/stats` (`"Claude Code"`, `"Codex"`, or the ACP
+/// agent's name when known).
+pub fn harness_label(kind: ExternalHarnessKind, acp_agent: Option<&str>) -> String {
+    match kind {
+        ExternalHarnessKind::ClaudeCode => "Claude Code".to_string(),
+        ExternalHarnessKind::Codex => "Codex".to_string(),
+        ExternalHarnessKind::Acp => acp_agent
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| "ACP agent".to_string(), str::to_string),
+    }
 }
 
 fn normalize_model_key(raw: &str) -> String {
@@ -1255,5 +1447,170 @@ mod tests {
         let usd = summary.models[0].estimated_cost_usd.unwrap();
         // 3 x (100k*2 + 10k*12)/1M = 0.96, plus (250k*4 + 10k*18)/1M = 1.18.
         assert!((usd - 2.14).abs() < 1e-9, "{usd}");
+    }
+
+    fn harness_delta(harness: &str, prompt: u64, cost: Option<f64>) -> HarnessUsageDelta {
+        HarnessUsageDelta {
+            usage: UsageDelta {
+                chat_id: "h1".into(),
+                model: "claude-sonnet-4-5".into(),
+                turns: 1,
+                steps: 1,
+                tool_calls: 2,
+                prompt_tokens: prompt,
+                completion_tokens: 10_000,
+                llm_ms: 5_000,
+                ..Default::default()
+            },
+            harness: harness.into(),
+            reported_cost_usd: cost,
+        }
+    }
+
+    #[test]
+    fn harness_usage_gets_its_own_row_and_prefers_reported_cost() {
+        let mut ledger = UsageLedger::default();
+        ledger.record(
+            &UsageDelta {
+                chat_id: "api".into(),
+                model: "claude-sonnet-4-5".into(),
+                endpoint_url: "https://api.anthropic.com/v1/messages".into(),
+                turns: 1,
+                steps: 1,
+                prompt_tokens: 1_000,
+                completion_tokens: 100,
+                ..Default::default()
+            },
+            10,
+        );
+        ledger.record_harness(&harness_delta("Claude Code", 100_000, Some(0.75)), 20);
+        ledger.record_harness(&harness_delta("Claude Code", 50_000, Some(0.25)), 30);
+        // No usage at all: nothing recorded.
+        ledger.record_harness(
+            &HarnessUsageDelta {
+                harness: "Claude Code".into(),
+                reported_cost_usd: Some(0.0),
+                ..Default::default()
+            },
+            40,
+        );
+        assert_eq!(ledger.models.len(), 2, "API and harness use of one model stay separate");
+
+        let rec = &ledger.models["claude-sonnet-4-5 [Claude Code]"];
+        assert_eq!(rec.model, "claude-sonnet-4-5");
+        assert_eq!(rec.provider, "Claude Code");
+        assert_eq!(rec.harness, "Claude Code");
+        assert_eq!(rec.display_label(), "claude-sonnet-4-5 · Claude Code");
+        assert!(!rec.is_local);
+        assert_eq!((rec.sessions, rec.turns, rec.tool_calls), (1, 2, 4));
+        assert_eq!((rec.prompt_tokens, rec.completion_tokens, rec.llm_ms), (150_000, 20_000, 10_000));
+        assert!((rec.reported_cost_usd - 1.0).abs() < 1e-12);
+        assert_eq!(rec.reported_usage, rec.usage_tokens());
+        assert_eq!(ledger.models["claude-sonnet-4-5"].provider, "anthropic");
+
+        let summary = UsageStatsSummary::build(&ledger, &BTreeMap::new());
+        let harness_row = summary
+            .models
+            .iter()
+            .find(|m| !m.record.harness.is_empty())
+            .unwrap();
+        assert_eq!(harness_row.pricing_source, PricingSource::Reported);
+        assert_eq!(harness_row.pricing, None);
+        assert!((harness_row.estimated_cost_usd.unwrap() - 1.0).abs() < 1e-12);
+        let api_row = summary.models.iter().find(|m| m.record.harness.is_empty()).unwrap();
+        assert_eq!(api_row.pricing_source, PricingSource::BuiltInApi);
+        let expected_total = 1.0 + api_row.estimated_cost_usd.unwrap();
+        assert!((summary.total_cost_usd - expected_total).abs() < 1e-9);
+        assert!((summary.api_cost_usd - expected_total).abs() < 1e-9);
+
+        // Exports name the harness and the reported cost.
+        let csv = format_stats_csv(&summary);
+        assert!(csv.lines().next().unwrap().ends_with(",harness"));
+        assert!(csv.contains("claude-sonnet-4-5,api,Claude Code,"));
+        assert!(csv.contains(",reported,"));
+        let json: serde_json::Value =
+            serde_json::from_str(&format_stats_json(&summary).unwrap()).unwrap();
+        let row = json["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["harness"] == "Claude Code")
+            .unwrap();
+        assert_eq!(row["pricing_source"], "reported");
+        assert_eq!(row["reported_cost_usd"], 1.0);
+    }
+
+    #[test]
+    fn harness_turns_without_reported_cost_fall_back_to_pricing_for_the_rest() {
+        let mut ledger = UsageLedger::default();
+        // One turn with a reported cost, one without (e.g. an ACP agent that skipped `cost`).
+        ledger.record_harness(&harness_delta("opencode", 100_000, Some(0.5)), 1);
+        ledger.record_harness(&harness_delta("opencode", 100_000, None), 2);
+        let rec = &ledger.models["claude-sonnet-4-5 [opencode]"];
+        assert_eq!(rec.provider, "opencode");
+        assert_eq!(rec.reported_usage.prompt_tokens, 100_000);
+
+        let summary = UsageStatsSummary::build(&ledger, &BTreeMap::new());
+        let m = &summary.models[0];
+        assert_eq!(m.pricing_source, PricingSource::BuiltInApi);
+        let pricing = m.pricing.unwrap();
+        let rest = pricing.cost_usd_split(
+            UsageTokens { prompt_tokens: 100_000, completion_tokens: 10_000, ..Default::default() },
+            UsageTokens::default(),
+        );
+        assert!((m.estimated_cost_usd.unwrap() - (0.5 + rest)).abs() < 1e-9);
+
+        // Codex reports no cost at all: plain pricing-table estimate for the model.
+        let mut codex = UsageLedger::default();
+        codex.record_harness(&harness_delta("Codex", 100_000, None), 1);
+        let summary = UsageStatsSummary::build(&codex, &BTreeMap::new());
+        assert_eq!(summary.models[0].pricing_source, PricingSource::BuiltInApi);
+        assert_eq!(summary.models[0].record.provider, "Codex");
+    }
+
+    #[test]
+    fn ledgers_without_harness_fields_still_load_and_engine_rows_serialize_unchanged() {
+        let old = r#"{"version":1,"backfilled":true,"models":{"gpt-5":{"model":"gpt-5",
+            "provider":"openai","turns":3,"prompt_tokens":10,"completion_tokens":5}}}"#;
+        let ledger: UsageLedger = serde_json::from_str(old).unwrap();
+        let rec = &ledger.models["gpt-5"];
+        assert!(rec.harness.is_empty());
+        assert_eq!(rec.reported_cost_usd, 0.0);
+        assert!(rec.reported_usage.is_zero());
+        let out = serde_json::to_string(&ledger).unwrap();
+        assert!(!out.contains("harness") && !out.contains("reported"), "{out}");
+    }
+
+    #[test]
+    fn backfill_attributes_harness_chats_to_the_harness_not_local() {
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-usage-backfill-harness-{}-{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let proj = dir.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let chat = |id: &str, kind: &str, cost: f64| {
+            json!({
+                "id": id, "created": 100, "updated": 100,
+                "external_session": {"kind": kind, "session_id": "s"},
+                "session_prompt_tokens": 1_000, "session_completion_tokens": 100,
+                "session_cost_usd": cost, "messages": [],
+            })
+            .to_string()
+        };
+        std::fs::write(proj.join("a.json"), chat("a", "codex", 0.0)).unwrap();
+        std::fs::write(proj.join("b.json"), chat("b", "claude-code", 0.2)).unwrap();
+
+        let ledger = backfill_from_chat_store(&ChatStore::at(&dir), None);
+        let codex = &ledger.models[&format!("{LEGACY_UNKNOWN_MODEL} [Codex]")];
+        assert!(!codex.is_local);
+        assert_eq!(codex.provider, "Codex");
+        assert!(codex.reported_usage.is_zero());
+        let claude = &ledger.models[&format!("{LEGACY_UNKNOWN_MODEL} [Claude Code]")];
+        assert!((claude.reported_cost_usd - 0.2).abs() < 1e-12);
+        assert_eq!(ledger.models.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

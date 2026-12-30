@@ -29,6 +29,9 @@ All notable changes to Entropy are documented in this file.
 - Models with a long-context price tier now compact just below it (for example about 258k on OpenAI models with larger windows). Set `max_tokens` in `[compaction]` or `[model_compaction]` to go past it.
 - Built-in prices for those models were updated to current list prices, so cost estimates for them change.
 
+### Fixes
+- `/stats` now includes turns run through Claude Code, Codex and ACP harnesses, with the cost the harness reports.
+
 ## [0.21.0] - 2026-12-30
 
 ### Remote SSH Workspaces, AI Guardian Approvals, Automations & Shared MCP Broker

@@ -23,7 +23,7 @@ use super::{
     BoundedLineReader, DEFAULT_EXTERNAL_CONTEXT_WINDOW, ExternalToolInfo, ExternalToolSource,
     ExternalTurnRequest, HARNESS_CANCEL_GRACE, HARNESS_RPC_TIMEOUT, MAX_HARNESS_LINE_BYTES,
     build_harness_command, emit_assistant_text, emit_assistant_tool_call, emit_tool_result,
-    emit_turn_metrics, format_stderr_tail, normalize_external_tool_call, persist_external_chat,
+    emit_turn_metrics, format_stderr_tail, harness_usage_model, HarnessTurnUsage, normalize_external_tool_call, persist_external_chat,
     request_external_approval, spawn_stderr_collector,
 };
 
@@ -678,6 +678,23 @@ impl AcpClientProcess {
         Ok(sid)
     }
 
+    /// `/stats` label for this agent: its advertised `agentInfo` title/name, else the configured
+    /// provider/profile id, else the command name.
+    fn agent_label(&self, req: &ExternalTurnRequest) -> String {
+        let advertised = self.init_result["agentInfo"]["title"]
+            .as_str()
+            .or_else(|| self.init_result["agentInfo"]["name"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let command = Path::new(&req.spec.command)
+            .file_stem()
+            .and_then(|s| s.to_str());
+        entropy::harness_label(
+            ExternalHarnessKind::Acp,
+            advertised.or(req.provider_id.as_deref()).or(command),
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run_turn(
         &mut self,
@@ -1206,17 +1223,30 @@ impl AcpClientProcess {
         if let Some(c) = session_cost {
             self.last_session_cost = Some((session_id.clone(), c));
         }
+        let chat_id = chat.id.clone();
+        let session_model = parse_acp_session_models(&self.session_result).1;
+        let agent = self.agent_label(req);
         emit_turn_metrics(
             sink,
-            &chat.id,
-            started.elapsed().as_millis() as u64,
-            tool_calls_count,
-            get("inputTokens"),
-            get("outputTokens").saturating_add(get("thoughtTokens")),
-            get("cachedReadTokens"),
-            get("cachedWriteTokens"),
-            turn_cost,
-        );
+            &req.store,
+            &chat_id,
+            HarnessTurnUsage {
+                model: harness_usage_model(
+                    self.applied_model.as_deref().or(session_model.as_deref()),
+                    req.model.as_deref(),
+                    &agent,
+                ),
+                harness: agent,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                tool_calls: tool_calls_count,
+                prompt_tokens: get("inputTokens"),
+                completion_tokens: get("outputTokens").saturating_add(get("thoughtTokens")),
+                cached_tokens: get("cachedReadTokens"),
+                cache_write_tokens: get("cachedWriteTokens"),
+                reported_cost_usd: turn_cost,
+            },
+        )
+        .await;
         persist_external_chat(
             &req.store,
             chat,
