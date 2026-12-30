@@ -188,6 +188,9 @@ pub struct AppState {
     /// Monotonic generation bumped whenever `notices` is pushed, cleared, or modified.
     pub notices_gen: u64,
     pub busy: bool,
+    /// Whether the foreground chat's most recent turn ended with an error (terminal attention
+    /// signals report it as `error` until seen).
+    pub last_turn_failed: bool,
     pub active_turn_id: u64,
     /// Tracks whether the active turn invoked any non-read-only tool (used to skip unnecessary
     /// post-turn full workspace file re-indexing on pure Q&A / read-only turns).
@@ -512,6 +515,7 @@ impl AppState {
             notices,
             notices_gen: 0,
             busy: false,
+            last_turn_failed: false,
             active_turn_id: 0,
             turn_may_have_mutated_files: false,
             last_turn_may_have_mutated_files: false,

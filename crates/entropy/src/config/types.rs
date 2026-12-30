@@ -446,6 +446,101 @@ impl ClassifierConfig {
     }
 }
 
+/// How the interactive TUI raises desktop notifications (`[terminal] notifications`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalNotifications {
+    /// Pick a method from terminal detection (`TERM_PROGRAM`, …), falling back to the bell.
+    Auto,
+    /// iTerm2-style `OSC 9` notification (iTerm2, WezTerm, Ghostty, kitty, …).
+    Osc9,
+    /// rxvt/foot-style `OSC 777;notify` notification.
+    Osc777,
+    /// Plain terminal bell (`BEL`).
+    Bell,
+    /// No notifications.
+    Off,
+}
+
+impl TerminalNotifications {
+    /// Parses a config value (`"auto"`, `"osc9"`, `"osc777"`, `"bell"`, `"off"`; case-insensitive).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "osc9" => Some(Self::Osc9),
+            "osc777" => Some(Self::Osc777),
+            "bell" => Some(Self::Bell),
+            "off" | "none" | "false" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
+/// Terminal attention signals emitted by the interactive TUI (`[terminal]` in `config.toml`):
+/// desktop notifications, window title, `OSC 9;4` progress, and `OSC 7501` program status.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalConfig {
+    /// `"auto"` (default), `"osc9"`, `"osc777"`, `"bell"`, or `"off"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notifications: Option<String>,
+    /// Reflect turn status and project name in the terminal window/tab title (default `true`,
+    /// `false` in accessible mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<bool>,
+    /// Emit `OSC 9;4` taskbar/tab progress while a turn runs (default `true`, `false` in
+    /// accessible mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<bool>,
+    /// Emit `OSC 7501` program status reports (working / blocked / done / error; default `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_status: Option<bool>,
+}
+
+impl TerminalConfig {
+    pub fn is_empty(&self) -> bool {
+        self.notifications.is_none()
+            && self.title.is_none()
+            && self.progress.is_none()
+            && self.program_status.is_none()
+    }
+
+    pub fn merge(&mut self, other: TerminalConfig) {
+        if other.notifications.is_some() {
+            self.notifications = other.notifications;
+        }
+        if other.title.is_some() {
+            self.title = other.title;
+        }
+        if other.progress.is_some() {
+            self.progress = other.progress;
+        }
+        if other.program_status.is_some() {
+            self.program_status = other.program_status;
+        }
+    }
+
+    /// Effective notification method (`Auto` when unset; invalid values fall back to `Auto`).
+    pub fn notifications_method(&self) -> TerminalNotifications {
+        self.notifications
+            .as_deref()
+            .and_then(TerminalNotifications::parse)
+            .unwrap_or(TerminalNotifications::Auto)
+    }
+
+    /// Whether the window title should be managed (`accessible` flips the default to `false`).
+    pub fn title_enabled(&self, accessible: bool) -> bool {
+        self.title.unwrap_or(!accessible)
+    }
+
+    /// Whether `OSC 9;4` progress should be emitted (`accessible` flips the default to `false`).
+    pub fn progress_enabled(&self, accessible: bool) -> bool {
+        self.progress.unwrap_or(!accessible)
+    }
+
+    pub fn program_status_enabled(&self) -> bool {
+        self.program_status.unwrap_or(true)
+    }
+}
+
 /// Context compaction settings (`[compaction]` in `config.toml`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactionConfig {

@@ -145,6 +145,30 @@
       "enum": ["auto", "on", "off"],
       "description": "Accessible / screen-reader TUI mode (disables decorative animations and spinners)."
     },
+    "terminal": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Terminal attention signals emitted by the interactive TUI.",
+      "properties": {
+        "notifications": {
+          "type": "string",
+          "enum": ["auto", "osc9", "osc777", "bell", "off"],
+          "description": "Desktop notification method when a turn finishes or input is needed while the terminal is unfocused ('auto' detects the terminal, falling back to the bell)."
+        },
+        "title": {
+          "type": "boolean",
+          "description": "Reflect turn status and project name in the terminal window/tab title (default true; false in accessible mode)."
+        },
+        "progress": {
+          "type": "boolean",
+          "description": "Emit OSC 9;4 tab/taskbar progress while a turn runs (default true; false in accessible mode)."
+        },
+        "program_status": {
+          "type": "boolean",
+          "description": "Emit OSC 7501 program status reports (working / blocked / done / error; default true)."
+        }
+      }
+    },
     "show_files_sidebar": {
       "type": "boolean",
       "default": false,

@@ -69,6 +69,7 @@ impl<W: io::Write> TerminalSuspendOps for CrosstermSuspendOps<'_, W> {
     }
 
     fn suspend_modes(&mut self, inline_mode: bool) -> io::Result<()> {
+        crate::term_status::suspend_reset(self.0.backend_mut());
         let _ = execute!(self.0.backend_mut(), DisableFocusChange);
         if inline_mode {
             execute!(self.0.backend_mut(), DisableBracketedPaste)?;

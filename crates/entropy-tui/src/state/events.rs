@@ -2101,6 +2101,7 @@ impl AppState {
                     if used_subagent {
                         self.load_persisted_subagents();
                     }
+                    self.last_turn_failed = error.is_some();
                     if let Some(err) = error {
                         self.push_notice(err, true);
                     }
