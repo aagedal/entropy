@@ -158,9 +158,10 @@ impl RequestOverrides {
 /// - [`ReasoningEffort::Low`] / [`ReasoningEffort::Medium`] / [`ReasoningEffort::High`] /
 ///   [`ReasoningEffort::XHigh`] configure native thinking budgets across OpenAI Completions,
 ///   Anthropic Messages, Google GenAI, and OpenAI Responses (including `llama.cpp` chat templates).
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
+///
+/// Deserialization accepts every spelling [`ReasoningEffort::parse`] does (case-insensitive,
+/// e.g. `max`, `none`, `minimal`, `default`), including as map keys (`sampling_by_effort`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReasoningEffort {
     #[default]
@@ -169,13 +170,29 @@ pub enum ReasoningEffort {
     Low,
     Medium,
     High,
-    #[serde(
-        rename = "xhigh",
-        alias = "x-high",
-        alias = "extra-high",
-        alias = "extra_high"
-    )]
+    #[serde(rename = "xhigh")]
     XHigh,
+}
+
+impl<'de> Deserialize<'de> for ReasoningEffort {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = ReasoningEffort;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a reasoning effort (auto, off, low, medium, high, xhigh)")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                ReasoningEffort::parse(v).ok_or_else(|| {
+                    E::invalid_value(
+                        serde::de::Unexpected::Str(v),
+                        &"one of auto, off, low, medium, high, xhigh",
+                    )
+                })
+            }
+        }
+        deserializer.deserialize_str(Visitor)
+    }
 }
 
 impl ReasoningEffort {
