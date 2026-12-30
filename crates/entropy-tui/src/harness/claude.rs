@@ -21,8 +21,8 @@ use tokio::sync::{mpsc, watch};
 use super::{
     BoundedLineReader, DEFAULT_EXTERNAL_CONTEXT_WINDOW, ExternalHarnessRuntime, ExternalToolInfo,
     ExternalToolSource, ExternalTurnRequest, MAX_HARNESS_LINE_BYTES, build_harness_command,
-    emit_assistant_text, emit_assistant_tool_calls, emit_tool_result, emit_turn_metrics,
-    format_stderr_tail, normalize_external_tool_call, persist_external_chat,
+    HarnessTurnUsage, emit_assistant_text, emit_assistant_tool_calls, emit_tool_result,
+    emit_turn_metrics, format_stderr_tail, harness_usage_model, normalize_external_tool_call, persist_external_chat,
     request_external_approval, spawn_stderr_collector,
 };
 
@@ -882,17 +882,24 @@ pub(crate) async fn run_claude_turn(
             estimated: false,
         });
     }
+    let chat_id = chat.id.clone();
     emit_turn_metrics(
         sink,
-        &chat.id,
-        started.elapsed().as_millis() as u64,
-        tool_calls_count,
-        prompt_tokens,
-        completion_tokens,
-        cached_tokens,
-        cache_write_tokens,
-        total_cost_usd,
-    );
+        &req.store,
+        &chat_id,
+        HarnessTurnUsage {
+            harness: entropy::harness_label(ExternalHarnessKind::ClaudeCode, None),
+            model: harness_usage_model(init_model.as_deref(), req.model.as_deref(), "claude-code"),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            tool_calls: tool_calls_count,
+            prompt_tokens,
+            completion_tokens,
+            cached_tokens,
+            cache_write_tokens,
+            reported_cost_usd: total_cost_usd,
+        },
+    )
+    .await;
     persist_external_chat(
         &req.store,
         chat,

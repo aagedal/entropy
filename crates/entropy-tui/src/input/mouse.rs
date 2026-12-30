@@ -127,8 +127,10 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
             summary,
             selected,
             cost_prompt,
+            tab,
+            ..
         } => {
-            if cost_prompt.is_none() {
+            if cost_prompt.is_none() && *tab == crate::state::StatsTab::Models {
                 let len = summary.models.len();
                 if up {
                     *selected = selected.saturating_sub(1);

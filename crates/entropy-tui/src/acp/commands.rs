@@ -71,9 +71,20 @@ pub(super) async fn emit_available_commands(
     .await;
 }
 
+/// Error returned when `/init` is used while file edits are off.
+pub(super) const ACP_INIT_EDITS_DISABLED: &str =
+    "`/init` writes AGENTS.md and is disabled when file edits are off (`--no-edits` or `plan` mode)";
+
 /// Expands `/init [focus]` into the focused `AGENTS.md` generation prompt (a normal agent turn).
-/// Plan mode / `--no-edits` refusal happens earlier in [`try_handle_acp_slash_command`].
-pub(super) fn expand_acp_init_prompt(trimmed: &str, cwd: &std::path::Path) -> Option<String> {
+///
+/// Returns `None` when `trimmed` is not `/init`, and `Some(Err(_))` when it is but file edits are
+/// off (`edits_allowed == false`: plan mode or `--no-edits`). The refusal lives here as well as in
+/// [`try_handle_acp_slash_command`] because that handler is skipped for prompts with images.
+pub(super) fn expand_acp_init_prompt(
+    trimmed: &str,
+    cwd: &std::path::Path,
+    edits_allowed: bool,
+) -> Option<Result<String, &'static str>> {
     let without = trimmed.strip_prefix('/')?;
     let (cmd, rest) = match without.split_once(char::is_whitespace) {
         Some((c, r)) => (c.trim(), r.trim()),
@@ -82,11 +93,14 @@ pub(super) fn expand_acp_init_prompt(trimmed: &str, cwd: &std::path::Path) -> Op
     if !cmd.eq_ignore_ascii_case("init") {
         return None;
     }
+    if !edits_allowed {
+        return Some(Err(ACP_INIT_EDITS_DISABLED));
+    }
     let existing = entropy::workflows::existing_instruction_files(cwd);
-    Some(entropy::workflows::init_agents_md_prompt(
+    Some(Ok(entropy::workflows::init_agents_md_prompt(
         &existing,
         (!rest.is_empty()).then_some(rest),
-    ))
+    )))
 }
 
 /// Expands a `/skill_name [args]` invocation into its full prompt if `trimmed` matches a
@@ -276,6 +290,12 @@ pub(super) async fn try_handle_acp_slash_command(
                 write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" })).await;
                 return true;
             }
+            if sess.spend.is_exhausted() {
+                let text = sess.spend.halt_message();
+                emit_text_chunk(writer, session_id, "agent_message_chunk", &text).await;
+                write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" })).await;
+                return true;
+            }
             let prompt_seq = next_acp_prompt_seq();
             let cancelled = Arc::new(AtomicBool::new(false));
             let (cancel_tx, mut cancel_rx) = watch::channel(false);
@@ -286,6 +306,7 @@ pub(super) async fn try_handle_acp_slash_command(
             });
             let endpoint = sess.connection.endpoint_for_config(&sess.config);
             let masker = crate::build_secret_masker(&sess.config, &endpoint);
+            let spend = sess.spend.clone();
             let chat_snapshot = sess.chat.clone();
             let writer_side = writer.clone();
             let sid = session_id.to_string();
@@ -321,7 +342,10 @@ pub(super) async fn try_handle_acp_slash_command(
                     req_id: Some(req_id.clone()),
                 };
                 let res = tokio::select! {
-                    r = entropy::side_chat_reply_with_masker(&endpoint, &chat_snapshot, &[], &q, Some(&masker)) => Some(r),
+                    r = entropy::side_chat_reply_with_usage(&endpoint, &chat_snapshot, &[], &q, Some(&masker)) => Some(r.map(|(answer, usage)| {
+                        spend.record_usage(&endpoint.model, &endpoint.completions_url, Some(usage));
+                        answer
+                    })),
                     _ = async {
                         while !*cancel_rx.borrow() {
                             if cancel_rx.changed().await.is_err() {
@@ -403,7 +427,7 @@ pub(super) async fn try_handle_acp_slash_command(
                     writer,
                     Some(req_id),
                     JSONRPC_INVALID_PARAMS,
-                    "`/init` writes AGENTS.md and is disabled when file edits are off (`--no-edits` or `plan` mode)",
+                    ACP_INIT_EDITS_DISABLED,
                 )
                 .await;
                 return true;
@@ -724,11 +748,21 @@ pub(super) async fn try_handle_acp_slash_command(
                     );
             let args = review_target_args;
             let path_rules = sess.config.permissions.path_boundary_rules();
+            // Redaction and `subagent-stop` hooks cover the review sub-agent like `/agent`.
+            let review_hooks = entropy::standalone_subagent_hooks(
+                &sess.config.hooks,
+                Arc::new(
+                    entropy::LocalShellRunner::new(&root).with_stripped_env(
+                        entropy::collect_config_secret_env_vars(&sess.config),
+                    ),
+                ),
+            );
             let sub_caps = entropy::SubagentCapabilities {
                 rules: sess.config.permissions.clone(),
                 secret_env_vars: entropy::collect_config_secret_env_vars(&sess.config),
                 direct_secrets: entropy::collect_config_direct_secrets(&sess.config),
                 spend: Some(sess.spend.clone()),
+                hooks: review_hooks,
                 ..Default::default()
             };
             let sid = session_id.to_string();

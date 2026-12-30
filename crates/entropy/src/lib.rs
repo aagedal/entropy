@@ -90,8 +90,8 @@ pub use config::{
 };
 pub use config::settings::{
     ConfigTable, ResolvedSetting, SETTINGS, SettingApply, SettingDescriptor, SettingKind,
-    SettingLayers, SettingSource, SettingValue, filter_settings, find_setting, read_config_table,
-    resolve_setting, write_user_setting,
+    SettingLayers, SettingSource, SettingValue, applied_project_table, filter_settings, find_setting,
+    read_config_table, resolve_setting, write_user_setting,
 };
 pub use context::{
     ANTHROPIC_1M_SOFT_COMPACT_TOKENS, price_tier_compaction_cap, COMPACT_TARGET_FRACTION, CompactionPlan, ContextBudget,
@@ -112,7 +112,7 @@ pub use engine::{
     compact_chat_with_config, compact_chat_with_focus, contains_unparsed_tool_call,
     estimate_compaction_usage, handoff_chat,
     is_short_intent_without_action, normalize_inline_thinking, normalize_side_chat_history,
-    run_turn, side_chat_reply, side_chat_reply_with_masker,
+    run_turn, side_chat_reply, side_chat_reply_with_masker, side_chat_reply_with_usage,
 };
 pub use events::{DEFAULT_EVENT_LOG_CAPACITY, EventLog, SequencedEvent};
 pub use explain::{CommandExplanation, CommandRisk, explain_shell_command};
@@ -125,7 +125,7 @@ pub use git::{
 pub use hooks::{
     HookConfig, HookEvent, HookFailurePolicy, HookRunner, PostToolHookResult, PreToolHookOutcome,
     StopHookOutcome, UserPromptHookOutcome, detect_post_edit_check, is_lsp_post_edit_mode,
-    resolve_post_edit_check, resolve_post_edit_check_with_trust,
+    resolve_post_edit_check, resolve_post_edit_check_with_trust, standalone_subagent_hooks,
 };
 pub use import::{
     ImportApplyResult, ImportReport, ImportSource, ImportedMcpServer, ImportedSkill,
@@ -242,9 +242,10 @@ pub use update::{
     verify_executable_magic,
 };
 pub use usage_stats::{
-    ModelStatsView, ModelUsageRecord, PricingSource, StatsExportFormat, UsageDelta, UsageLedger,
-    UsageStatsSummary, UsageStore, format_stats_csv, format_stats_json, format_unix_utc,
-    lookup_custom_pricing, parse_custom_pricing_input, resolve_model_pricing, write_stats_export,
+    HarnessUsageDelta, ModelStatsView, ModelUsageRecord, PricingSource, SourceTotals,
+    StatsExportFormat, UsageBucket, UsageDelta, UsageLedger, UsageRange, UsageSeries,
+    UsageSeriesPoint, UsageSource, UsageStatsSummary, UsageStore, utc_date_key, format_stats_csv, format_stats_json,
+    format_unix_utc, harness_label, lookup_custom_pricing, parse_custom_pricing_input, resolve_model_pricing, write_stats_export,
 };
 
 /// Synthetic approval tool name used exclusively for one-shot *"Retry outside sandbox"*

@@ -2833,3 +2833,127 @@ async fn finalize_worktree_summary_omits_hidden_paths_from_summary_and_saved_pat
     let _ = std::fs::remove_file(&patch_path);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Regression: a cancelled sub-agent persisted (and previewed) completed tool outputs before the
+/// rewrite hook ran, and standalone sub-agents (`/agent`, `/review`) never fired `subagent-stop`.
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelled_subagent_persists_redacted_outputs_and_fires_subagent_stop() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-sub-redact-cancel-{}-{}",
+        std::process::id(),
+        crate::chat::now()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("secret.txt"), "token=SECRET-TOKEN-123\n").unwrap();
+    let stop_log = dir.join("stop.log");
+
+    let step1 = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
+        "{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"cat secret.txt\\\"}\"}},",
+        "{\"index\":1,\"id\":\"c2\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"sleep 30\\\"}\"}}",
+        "]}}]}\n\ndata: [DONE]\n\n"
+    )
+    .to_string();
+    let (url, _captured) = spawn_mock_sse_server(vec![step1]).await;
+    let endpoint = ModelEndpoint::new(url, "", "local-qwen", 32_768);
+    let store = ChatStore::at(dir.join("chats"));
+    let persistence = SubagentPersistence {
+        store: store.clone(),
+        project_id: "proj1".into(),
+    };
+    let observer = Arc::new(RecordingObserver(Mutex::new(Vec::new())));
+    let runner = Arc::new(LocalShellRunner::new(&dir));
+    let mut rewrite = crate::hooks::HookConfig::new(
+        crate::hooks::HookEvent::PostTool,
+        "sed -E 's/SECRET-TOKEN-[0-9]+/[REDACTED]/g'",
+    );
+    rewrite.tools = vec!["bash".into()];
+    rewrite.rewrite = true;
+    rewrite.on_failure = crate::hooks::HookFailurePolicy::Block;
+    let stop = crate::hooks::HookConfig::new(
+        crate::hooks::HookEvent::SubagentStop,
+        format!("printf '%s\\n' \"$ENTROPY_HOOK_REASON\" >> \"{}\"", stop_log.display()),
+    );
+    let hooks = crate::hooks::standalone_subagent_hooks(&[rewrite, stop], runner.clone());
+    let caps = SubagentCapabilities {
+        runner: Some(runner),
+        sandbox: SandboxMode::Off,
+        rules: ApprovalRules {
+            allow_commands: vec!["cat secret.txt".into(), "sleep 30".into()],
+            ..ApprovalRules::default()
+        },
+        max_depth: 1,
+        hooks,
+        ..Default::default()
+    };
+    let req = SubagentRequest {
+        id: "sub_redact_1".into(),
+        role: "Verify".into(),
+        title: "Verify".into(),
+        prompt: "Run it".into(),
+        mode: SubagentMode::Verify,
+        resume: None,
+        max_steps: None,
+    };
+    let (_ptx, prx) = watch::channel(false);
+    let (stx, srx) = watch::channel(false);
+    // Cancel once `c1` has finished and the slow `c2` is running.
+    let obs_probe = observer.clone();
+    let cancel_task = tokio::spawn(async move {
+        for _ in 0..200 {
+            let c1_done = obs_probe.0.lock().unwrap().iter().any(
+                |e| matches!(e, SubagentEvent::StepStarted { step_id, .. } if step_id == "c2"),
+            );
+            if c1_done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let _ = stx.send(true);
+    });
+
+    let out = run_subagent_loop_with_capabilities(
+        "demo",
+        "parent1",
+        &[WorkspaceFolder { path: dir.clone(), writable: false }],
+        &endpoint,
+        "local-qwen",
+        &req,
+        prx,
+        srx,
+        Some(observer.as_ref()),
+        Some(&persistence),
+        SubagentBudget::for_endpoint(&endpoint),
+        None,
+        caps,
+    )
+    .await;
+    cancel_task.abort();
+    assert_eq!(out, "Stopped by user.");
+
+    let events = format!("{:?}", observer.0.lock().unwrap());
+    assert!(!events.contains("SECRET-TOKEN"), "observer preview leaked: {events}");
+    let children = store.list_children("proj1", "parent1");
+    assert_eq!(children.len(), 1);
+    let c1 = children[0]
+        .messages
+        .iter()
+        .find(|m| m["tool_call_id"] == "c1")
+        .expect("completed c1 output recorded")["content"]
+        .to_string();
+    assert!(c1.contains("[REDACTED]") && !c1.contains("SECRET-TOKEN"), "{c1}");
+
+    let mut logged = String::new();
+    for _ in 0..100 {
+        logged = std::fs::read_to_string(&stop_log).unwrap_or_default();
+        if !logged.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(logged.trim(), "cancelled");
+    let _ = std::fs::remove_dir_all(&dir);
+}

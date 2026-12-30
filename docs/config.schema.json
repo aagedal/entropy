@@ -46,12 +46,12 @@
     },
     "reasoning_effort": {
       "type": "string",
-      "enum": ["auto", "off", "low", "medium", "high", "xhigh", "x-high", "extra-high", "extra_high"],
+      "enum": ["auto", "off", "low", "medium", "high", "xhigh", "x-high", "extra-high", "extra_high", "max", "default", "none", "false", "0", "disabled", "min", "minimal", "med", "normal"],
       "description": "Model reasoning / thinking effort budget."
     },
     "first_step_effort": {
       "type": "string",
-      "enum": ["auto", "off", "low", "medium", "high", "xhigh", "x-high", "extra-high", "extra_high"],
+      "enum": ["auto", "off", "low", "medium", "high", "xhigh", "x-high", "extra-high", "extra_high", "max", "default", "none", "false", "0", "disabled", "min", "minimal", "med", "normal"],
       "description": "Optional reasoning effort override used only on the first inference request of a turn."
     },
     "reasoning_summary": {
@@ -458,7 +458,7 @@
         "context_window": { "type": "integer", "minimum": 1 },
         "reasoning_effort": {
           "type": "string",
-          "enum": ["auto", "off", "low", "medium", "high", "xhigh", "x-high", "extra-high", "extra_high"]
+          "enum": ["auto", "off", "low", "medium", "high", "xhigh", "x-high", "extra-high", "extra_high", "max", "default", "none", "false", "0", "disabled", "min", "minimal", "med", "normal"]
         },
         "max_steps": { "type": "integer", "minimum": 1 },
         "max_tokens": { "type": "integer", "minimum": 0 },
@@ -479,7 +479,7 @@
         "model": { "type": "string" },
         "reasoning_effort": {
           "type": "string",
-          "enum": ["auto", "off", "low", "medium", "high", "xhigh", "x-high", "extra-high", "extra_high"]
+          "enum": ["auto", "off", "low", "medium", "high", "xhigh", "x-high", "extra-high", "extra_high", "max", "default", "none", "false", "0", "disabled", "min", "minimal", "med", "normal"]
         },
         "max_steps": { "type": "integer", "minimum": 1 },
         "tool_enabled": {
@@ -498,7 +498,7 @@
         "model": { "type": "string" },
         "reasoning_effort": {
           "type": "string",
-          "enum": ["auto", "off", "low", "medium", "high", "xhigh", "x-high", "extra-high", "extra_high"]
+          "enum": ["auto", "off", "low", "medium", "high", "xhigh", "x-high", "extra-high", "extra_high", "max", "default", "none", "false", "0", "disabled", "min", "minimal", "med", "normal"]
         }
       }
     },
@@ -528,11 +528,11 @@
           "context_window": { "type": "integer", "minimum": 1 },
           "reasoning_effort": {
             "type": "string",
-            "enum": ["auto", "off", "low", "medium", "high", "xhigh", "x-high", "extra-high", "extra_high"]
+            "enum": ["auto", "off", "low", "medium", "high", "xhigh", "x-high", "extra-high", "extra_high", "max", "default", "none", "false", "0", "disabled", "min", "minimal", "med", "normal"]
           },
           "first_step_effort": {
             "type": "string",
-            "enum": ["auto", "off", "low", "medium", "high", "xhigh", "x-high", "extra-high", "extra_high"]
+            "enum": ["auto", "off", "low", "medium", "high", "xhigh", "x-high", "extra-high", "extra_high", "max", "default", "none", "false", "0", "disabled", "min", "minimal", "med", "normal"]
           },
           "reasoning_summary": {
             "type": "string",
@@ -551,7 +551,7 @@
             "type": "object",
             "description": "Per-reasoning-effort sampling overrides applied when a request's effective effort (including first_step_effort) matches the key.",
             "propertyNames": {
-              "enum": ["auto", "off", "low", "medium", "high", "xhigh", "x-high", "extra-high", "extra_high"]
+              "enum": ["auto", "off", "low", "medium", "high", "xhigh", "x-high", "extra-high", "extra_high", "max", "default", "none", "false", "0", "disabled", "min", "minimal", "med", "normal"]
             },
             "additionalProperties": {
               "type": "object",

@@ -4260,9 +4260,13 @@ fn stats_overlay_navigates_models_edits_local_cost_and_exports_csv_json() {
             summary,
             selected,
             cost_prompt,
+            tab,
+            range,
         }) => {
             assert_eq!(*selected, 0);
             assert!(cost_prompt.is_none());
+            assert_eq!(*tab, crate::state::StatsTab::Overview, "Overview is the default tab");
+            assert_eq!(*range, entropy::UsageRange::Week);
             assert_eq!(summary.total_models, 2);
             assert_eq!(summary.models[0].record.model, "qwen3-coder:30b");
             assert_eq!(summary.models[1].record.model, "claude-sonnet-4-5");
@@ -4272,14 +4276,48 @@ fn stats_overlay_navigates_models_edits_local_cost_and_exports_csv_json() {
         other => panic!("expected Overlay::Stats, got {other:?}"),
     }
 
-    // 2. Arrow Down / Up switches selected model.
+    // 2. Overview: d/w/m and ←/→ pick the graph range; ↓ doesn't move the hidden selection.
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let key = |state: &mut AppState, code: KeyCode, mods: KeyModifiers| {
+        crate::input::handle_key_event(state, KeyEvent::new(code, mods), &tx);
+    };
+    let tab_range = |state: &AppState| match &state.overlay {
+        Some(Overlay::Stats { tab, range, .. }) => (*tab, *range),
+        other => panic!("expected Overlay::Stats, got {other:?}"),
+    };
+    use crate::state::StatsTab;
+    use entropy::UsageRange;
+    key(&mut state, KeyCode::Char('d'), KeyModifiers::NONE);
+    assert_eq!(tab_range(&state), (StatsTab::Overview, UsageRange::Day));
+    key(&mut state, KeyCode::Char('m'), KeyModifiers::NONE);
+    assert_eq!(tab_range(&state).1, UsageRange::Month);
+    key(&mut state, KeyCode::Right, KeyModifiers::NONE);
+    assert_eq!(tab_range(&state).1, UsageRange::Day);
+    key(&mut state, KeyCode::Left, KeyModifiers::NONE);
+    assert_eq!(tab_range(&state).1, UsageRange::Month);
+    key(&mut state, KeyCode::Down, KeyModifiers::NONE);
+    assert!(matches!(state.overlay, Some(Overlay::Stats { selected: 0, .. })));
+    // Tab / Shift+Tab / 1 / 2 switch tabs.
+    key(&mut state, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(tab_range(&state).0, StatsTab::Models);
+    key(&mut state, KeyCode::BackTab, KeyModifiers::SHIFT);
+    assert_eq!(tab_range(&state).0, StatsTab::Overview);
+    key(&mut state, KeyCode::Char('2'), KeyModifiers::NONE);
+    assert_eq!(tab_range(&state).0, StatsTab::Models);
+    // Range keys are ignored on the Models tab.
+    key(&mut state, KeyCode::Char('w'), KeyModifiers::NONE);
+    assert_eq!(tab_range(&state), (StatsTab::Models, UsageRange::Month));
+    key(&mut state, KeyCode::Char('1'), KeyModifiers::NONE);
+    assert_eq!(tab_range(&state).0, StatsTab::Overview);
+    key(&mut state, KeyCode::Char('2'), KeyModifiers::NONE);
+
+    // 3. Models tab: Arrow Down / Up switches selected model.
     crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx);
     assert!(matches!(state.overlay, Some(Overlay::Stats { selected: 1, .. })));
     crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &tx);
     assert!(matches!(state.overlay, Some(Overlay::Stats { selected: 0, .. })));
 
-    // 3. Press `c` on the local model, enter `0.05 / 0.20`, press Enter -> updates local cost!
+    // 4. Press `c` on the local model, enter `0.05 / 0.20`, press Enter -> updates local cost!
     crate::input::handle_key_event(
         &mut state,
         KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
@@ -4321,7 +4359,7 @@ fn stats_overlay_navigates_models_edits_local_cost_and_exports_csv_json() {
         other => panic!("expected updated Overlay::Stats, got {other:?}"),
     }
 
-    // 4. Esc inside cost prompt only cancels the prompt; Esc again closes Stats.
+    // 5. Esc inside cost prompt only cancels the prompt; Esc again closes Stats.
     crate::input::handle_key_event(
         &mut state,
         KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
@@ -4338,7 +4376,7 @@ fn stats_overlay_navigates_models_edits_local_cost_and_exports_csv_json() {
     crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
     assert!(state.overlay.is_none());
 
-    // 5. `/stats csv <path>` and `/stats json <path>` export real files.
+    // 6. `/stats csv <path>` and `/stats json <path>` export real files.
     let csv_path = state.workspace_root.join("out-stats.csv");
     let json_path = state.workspace_root.join("out-stats.json");
     state.handle_slash_command(&format!("/stats csv {}", csv_path.display()));
@@ -6062,6 +6100,8 @@ fn plan_explicit_args_vim_normal_global_keys_empty_ask_user_custom_and_stats_alt
             input: "0.05 ".into(),
             error: None,
         }),
+        tab: crate::state::StatsTab::Models,
+        range: entropy::UsageRange::Week,
     });
     crate::input::handle_key_event(
         &mut state,
@@ -6145,6 +6185,130 @@ fn commit_split_parsing_keeps_literal_messages() {
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
 
+fn test_split_snapshot() -> entropy::git::WorkingTreeSnapshot {
+    entropy::git::WorkingTreeSnapshot {
+        head: None,
+        tree: "t".into(),
+        commit: "c".into(),
+        left_untracked: Vec::new(),
+    }
+}
+
+#[test]
+fn commit_split_is_tracked_across_thread_parking_and_blocks_a_second_split() {
+    let mut state = test_state();
+    let id_a = state.chat.id.clone();
+    let turn_a = state.allocate_turn_id();
+    state.busy = true;
+    state.commit_split_pending = Some(CommitSplitPending {
+        chat_id: id_a.clone(),
+        turn_id: turn_a,
+        workspace_seq: state.workspace_seq,
+        root: state.workspace_root.clone(),
+        snapshot: test_split_snapshot(),
+    });
+    // Park thread A (its split turn keeps running) and work in a new foreground thread.
+    state.open_new_thread(true);
+    assert_ne!(state.chat.id, id_a);
+    assert!(!state.busy);
+    // A second split anywhere is refused while A's is running.
+    assert_eq!(state.commit_split_in_progress().as_deref(), Some(id_a.as_str()));
+
+    // A's TurnFinished arrives while parked: verification is armed for A, not lost.
+    state.apply_event(TuiEvent::TurnFinished {
+        project_id: state.project_id.clone(),
+        chat_id: id_a.clone(),
+        turn_id: turn_a,
+        error: None,
+        checkpoint: None,
+        chat: None,
+    });
+    assert!(state.commit_split_pending.is_none());
+    assert_eq!(
+        state.commit_split_verify.as_ref().map(|p| p.chat_id.as_str()),
+        Some(id_a.as_str())
+    );
+    // Still in progress until verification has been spawned and reported back.
+    let verify = state.commit_split_verify.take().unwrap();
+    state.commit_split_verifying = Some(verify.chat_id.clone());
+    assert_eq!(state.commit_split_in_progress().as_deref(), Some(id_a.as_str()));
+    state.apply_event(TuiEvent::CommitSplitVerified {
+        chat_id: id_a.clone(),
+        message: "verified".into(),
+        is_error: false,
+    });
+    assert!(state.commit_split_verifying.is_none());
+    assert_eq!(state.commit_split_in_progress(), None);
+    let bg = state.background_threads.get(&id_a).unwrap();
+    assert!(bg.unread);
+    assert_eq!(bg.notices.last().unwrap().text, "verified");
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn stale_commit_split_pending_does_not_block_forever() {
+    let mut state = test_state();
+    state.commit_split_pending = Some(CommitSplitPending {
+        chat_id: "closed-thread".into(),
+        turn_id: 3,
+        workspace_seq: state.workspace_seq,
+        root: state.workspace_root.clone(),
+        snapshot: test_split_snapshot(),
+    });
+    assert_eq!(state.commit_split_in_progress(), None);
+    assert!(state.commit_split_pending.is_none());
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn commit_split_snapshot_event_arms_launch_only_for_the_same_thread() {
+    let mut state = test_state();
+    let id_a = state.chat.id.clone();
+    let root = state.workspace_root.clone();
+    state.commit_split_starting = Some(id_a.clone());
+    state.apply_event(TuiEvent::CommitSplitSnapshotted {
+        seq: state.workspace_seq,
+        chat_id: id_a.clone(),
+        root: root.clone(),
+        focus: Some("docs first".into()),
+        result: Ok(Box::new(test_split_snapshot())),
+    });
+    assert!(state.commit_split_starting.is_none());
+    let launch = state.commit_split_launch.take().expect("launch armed");
+    assert_eq!(launch.chat_id, id_a);
+    assert_eq!(launch.focus.as_deref(), Some("docs first"));
+
+    // Errors are reported and nothing is armed.
+    state.commit_split_starting = Some(id_a.clone());
+    state.apply_event(TuiEvent::CommitSplitSnapshotted {
+        seq: state.workspace_seq,
+        chat_id: id_a.clone(),
+        root: root.clone(),
+        focus: None,
+        result: Err("No uncommitted changes to split.".into()),
+    });
+    assert!(state.commit_split_starting.is_none());
+    assert!(state.commit_split_launch.is_none());
+    assert!(state.notices.last().unwrap().is_error);
+
+    // Thread switched while snapshotting: not launched, reported in the original thread.
+    state.chat.messages.push(json!({"role": "user", "content": "hi"}));
+    state.commit_split_starting = Some(id_a.clone());
+    state.open_new_thread(true);
+    state.apply_event(TuiEvent::CommitSplitSnapshotted {
+        seq: state.workspace_seq,
+        chat_id: id_a.clone(),
+        root,
+        focus: None,
+        result: Ok(Box::new(test_split_snapshot())),
+    });
+    assert!(state.commit_split_launch.is_none());
+    assert!(state.commit_split_starting.is_none());
+    let bg = state.background_threads.get(&id_a).unwrap();
+    assert!(bg.notices.last().unwrap().text.contains("was not started"));
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
 #[test]
 fn commit_split_turn_finish_arms_verification_only_for_its_turn() {
     let mut state = test_state();
@@ -6153,11 +6317,7 @@ fn commit_split_turn_finish_arms_verification_only_for_its_turn() {
         turn_id: 42,
         workspace_seq: state.workspace_seq,
         root: state.workspace_root.clone(),
-        snapshot: entropy::git::WorkingTreeSnapshot {
-            head: None,
-            tree: "t".into(),
-            commit: "c".into(),
-        },
+        snapshot: test_split_snapshot(),
     };
     state.commit_split_pending = Some(pending);
     state.apply_event(TuiEvent::TurnFinished {
@@ -6761,6 +6921,113 @@ mod composer_ergonomics {
         assert_eq!(leftover.text, "a");
         assert!(cancelled.is_none());
         assert!(absorb_withdrawn_follow_ups(&mut cancelled, vec![QueuedTurnItem::steer("s".into())]).is_none());
+    }
+
+    fn test_image(i: usize) -> entropy::ImageAttachment {
+        entropy::ImageAttachment {
+            name: format!("img{i}.png"),
+            mime: "image/png".into(),
+            base64: "iVBORw0KGgo=".into(),
+            size_bytes: 8,
+            path: None,
+            dimensions: None,
+            resized_from: None,
+        }
+    }
+
+    #[test]
+    fn send_now_with_only_consumed_follow_ups_leaves_nothing_to_send() {
+        let mut state = test_state();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_stop_rx, _steer_rx, _follow_up_rx) = state
+            .sessions
+            .begin_turn(&state.chat.id, &state.project_id)
+            .unwrap();
+        state.busy = true;
+        assert!(state.queue_follow_up("only follow-up"));
+        // Empty composer, no images: send-now sends just the follow-up.
+        crate::input::handle_key_event(&mut state, key(KeyCode::Char('x'), KeyModifiers::CONTROL), &tx);
+        assert!(state.send_now_armed);
+        assert!(state.queued_prompt.is_some(), "placeholder marks the send-now as pending");
+
+        // The engine consumed the follow-up before it saw the stop.
+        state.apply_event(TuiEvent::Harness {
+            turn_id: 0,
+            event: HarnessEvent::Message {
+                chat: state.chat.id.clone(),
+                message: json!({"role": "user", "content": "only follow-up"}),
+            },
+        });
+        assert!(state.queued_turn_items.is_empty());
+        state.sessions.end_turn(&state.chat.id);
+        finish_active_turn(&mut state);
+        assert!(
+            state.queued_prompt.is_none(),
+            "an empty send-now must be dropped, not flushed as an empty user message"
+        );
+        assert!(state.composer.text.is_empty());
+
+        // Same, but the follow-up is still withdrawn: it is merged and sent.
+        let (_stop_rx, _steer_rx, _follow_up_rx) = state
+            .sessions
+            .begin_turn(&state.chat.id, &state.project_id)
+            .unwrap();
+        state.busy = true;
+        assert!(state.queue_follow_up("withdrawn follow-up"));
+        crate::input::handle_key_event(&mut state, key(KeyCode::Char('x'), KeyModifiers::CONTROL), &tx);
+        state.sessions.end_turn(&state.chat.id);
+        finish_active_turn(&mut state);
+        assert_eq!(state.queued_prompt.as_ref().unwrap().text, "withdrawn follow-up");
+    }
+
+    #[test]
+    fn merge_queued_prompts_keeps_every_image_and_returns_none_when_empty() {
+        assert!(merge_queued_prompts(std::iter::empty()).is_none());
+        let blank = || QueuedPrompt {
+            text: "  ".into(),
+            images: Vec::new(),
+        };
+        assert!(merge_queued_prompts([blank(), blank()]).is_none());
+
+        let max = entropy::MAX_IMAGES_PER_MESSAGE;
+        let part = |text: &str, range: std::ops::Range<usize>| QueuedPrompt {
+            text: text.into(),
+            images: range.map(test_image).collect(),
+        };
+        let merged = merge_queued_prompts([part("a", 0..4), part("b", 4..8), blank()]).unwrap();
+        assert_eq!(merged.text, "a\n\nb");
+        assert_eq!(merged.images.len(), 8);
+        assert!(merged.images.len() > max);
+        assert_eq!(merged.images[7].name, "img7.png");
+    }
+
+    #[test]
+    fn cancelled_send_now_restores_every_withdrawn_image_to_the_composer() {
+        let mut state = test_state();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_stop_rx, _steer_rx, _follow_up_rx) = state
+            .sessions
+            .begin_turn(&state.chat.id, &state.project_id)
+            .unwrap();
+        state.busy = true;
+        for (text, range) in [("first", 0..4), ("second", 4..8)] {
+            state.queued_turn_items.push(QueuedTurnItem::follow_up(
+                text.into(),
+                QueuedPrompt {
+                    text: text.into(),
+                    images: range.map(test_image).collect(),
+                },
+            ));
+        }
+        state.composer.insert_str("draft");
+        crate::input::handle_key_event(&mut state, key(KeyCode::Char('x'), KeyModifiers::CONTROL), &tx);
+        crate::input::handle_key_event(&mut state, key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        assert!(state.queued_prompt.is_none());
+        state.sessions.end_turn(&state.chat.id);
+        finish_active_turn(&mut state);
+        assert_eq!(state.composer.expanded_text(), "first\n\nsecond\n\ndraft");
+        let names: Vec<_> = state.pending_images.iter().map(|i| i.name.clone()).collect();
+        assert_eq!(names, (0..8).map(|i| format!("img{i}.png")).collect::<Vec<_>>());
     }
 
     #[test]

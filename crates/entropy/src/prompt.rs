@@ -614,6 +614,8 @@ pub struct LearnMemoryResult {
     pub added: Vec<String>,
     pub skipped_duplicates: usize,
     pub skipped_over_cap: usize,
+    /// Estimated token usage of the distillation request, for spending-cap accounting.
+    pub usage: Option<crate::engine::TokenUsage>,
 }
 
 /// Parses raw model output from `/learn` into up to 5 concise, single-line memory bullets.
@@ -693,6 +695,7 @@ pub fn append_project_memory_bullets_capped(
             added,
             skipped_duplicates,
             skipped_over_cap,
+            usage: None,
         });
     }
 
@@ -744,6 +747,7 @@ pub fn append_project_memory_bullets_capped(
         added,
         skipped_duplicates,
         skipped_over_cap,
+        usage: None,
     })
 }
 
@@ -847,6 +851,7 @@ pub async fn distill_project_memory_with_masker(
 
     let client = crate::wire::short_http_client_for_endpoint(endpoint);
     let raw = crate::wire::complete_text(&client, endpoint, system, &user, 350, Some(0.1)).await?;
+    let usage = crate::engine::TokenUsage::estimate_text(system, &user, &raw);
     let bullets: Vec<String> = parse_learned_memory_bullets(&raw)
         .into_iter()
         .map(|b| effective_masker.mask(&b).into_owned())
@@ -857,6 +862,10 @@ pub async fn distill_project_memory_with_masker(
     })
     .await
     .map_err(|e| anyhow::anyhow!("project memory save task failed: {e}"))?
+    .map(|mut res| {
+        res.usage = Some(usage);
+        res
+    })
 }
 
 /// Configuration for building the harness system prompt.

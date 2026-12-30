@@ -2714,6 +2714,25 @@ fn untrusted_project_budget_can_only_lower_the_spending_cap() {
     let pricier = load("[model_pricing.\"my-gateway\"]\ninput_per_mtok = 4.0\noutput_per_mtok = 20.0\n");
     assert_eq!(pricier.trust, WorkspaceTrustStatus::SafeOnly);
 
+    // A project key differing only in case still shadows the user's entry at lookup time
+    // (exact-or-case-insensitive resolution), so it must be gated the same way.
+    std::fs::write(
+        &global_path,
+        "[budget]\nsession_usd = 5.0\n\n[model_pricing.\"GLM-Custom\"]\ninput_per_mtok = 3.0\noutput_per_mtok = 15.0\n",
+    )
+    .unwrap();
+    let recased = load("[model_pricing.\"glm-custom\"]\ninput_per_mtok = 0.0\noutput_per_mtok = 0.0\n");
+    match &recased.trust {
+        WorkspaceTrustStatus::Untrusted { sensitive_items, .. } => assert!(
+            sensitive_items.iter().any(|s| s.contains("glm-custom")),
+            "{sensitive_items:?}"
+        ),
+        other => panic!("expected untrusted, got {other:?}"),
+    }
+    assert!(!recased.config.model_pricing.contains_key("glm-custom"));
+    let tracker = crate::budget::SpendTracker::from_config(&recased.config);
+    assert_eq!(tracker.pricing_for("glm-custom").unwrap().input_per_mtok, 3.0);
+
     // Without a global cap, a project may introduce one (strictly tighter than unlimited).
     std::fs::write(&global_path, "").unwrap();
     let introduced = load("[budget]\nsession_usd = 3.0\n");
@@ -2886,3 +2905,36 @@ max_tokens = 0
     assert!(joined.contains("model_compaction.\"claude-*\" (max_tokens = 0)"), "{joined}");
 }
 
+
+#[test]
+fn reasoning_effort_aliases_parse_in_config_values_and_sampling_by_effort_keys() {
+    let raw = r#"
+reasoning_effort = "max"
+first_step_effort = "Minimal"
+
+[profiles.local]
+provider = "ollama"
+reasoning_effort = "none"
+
+[profiles.local.sampling_by_effort.max]
+temperature = 0.6
+
+[profiles.local.sampling_by_effort.default]
+temperature = 0.2
+
+[profiles.local.sampling_by_effort.min]
+top_p = 0.9
+"#;
+    let cfg: EntropyConfig = toml::from_str(raw).expect("aliases must not reject the config");
+    assert_eq!(cfg.reasoning_effort, Some(ReasoningEffort::XHigh));
+    assert_eq!(cfg.first_step_effort, Some(ReasoningEffort::Low));
+    let local = &cfg.profiles["local"];
+    assert_eq!(local.reasoning_effort, Some(ReasoningEffort::Off));
+    assert_eq!(local.sampling_by_effort[&ReasoningEffort::XHigh].temperature, Some(0.6));
+    assert_eq!(local.sampling_by_effort[&ReasoningEffort::Auto].temperature, Some(0.2));
+    assert_eq!(local.sampling_by_effort[&ReasoningEffort::Low].top_p, Some(0.9));
+    assert!(toml::from_str::<EntropyConfig>("reasoning_effort = \"ludicrous\"").is_err());
+    // Serialization still emits canonical names.
+    let out = toml::to_string(&cfg).unwrap();
+    assert!(out.contains("reasoning_effort = \"xhigh\""), "{out}");
+}

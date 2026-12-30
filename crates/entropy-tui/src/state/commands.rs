@@ -259,6 +259,10 @@ impl AppState {
         let prev_sandbox_paths = self.config.sandbox_writable_paths.clone();
         let had_config_approvals = self.config.approval_policy().is_some();
         let had_config_sandbox = self.config.sandbox_mode().is_some();
+        // Like approvals/sandbox: a key removed from config restores the built-in default
+        // instead of leaving the previous config value live for the rest of the session.
+        let had_config_show_thinking = self.config.show_thinking.is_some();
+        let prev_config_effort = self.connection.config_reasoning_effort(&self.config);
         let prev_base_approvals = if self.minimal_context {
             self.saved_approvals_before_minimal
                 .unwrap_or(self.approvals)
@@ -303,8 +307,10 @@ impl AppState {
             merged.sandbox = Some(sandbox_applied.config_value().to_string());
         }
 
-        if let Some(show) = merged.show_thinking {
-            self.show_thinking = show;
+        match merged.show_thinking {
+            Some(show) => self.show_thinking = show,
+            None if had_config_show_thinking => self.show_thinking = false,
+            None => {}
         }
         if merged.transcript_verbosity.is_some() || merged.expand_tools.is_some() {
             let verbosity = super::TranscriptVerbosity::from_config(
@@ -352,6 +358,12 @@ impl AppState {
             self.cli_overrides.think.is_none(),
             false,
         );
+        if self.cli_overrides.think.is_none()
+            && prev_config_effort.is_some()
+            && self.connection.config_reasoning_effort(&merged).is_none()
+        {
+            self.connection.reasoning_effort = ReasoningEffort::default();
+        }
 
         let active_model =
             (!self.connection.model.trim().is_empty()).then_some(self.connection.model.as_str());

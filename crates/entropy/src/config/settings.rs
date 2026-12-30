@@ -81,6 +81,18 @@ impl SettingDescriptor {
         self.lookup(table).and_then(SettingValue::from_toml)
     }
 
+    /// Canonical form of a raw file value as the typed config reads it (e.g. `"x-high"` →
+    /// `"xhigh"`, provider `"ddg"` → `"duckduckgo"`), so values from hand-edited files compare
+    /// equal to the re-serialized effective config. Values the typed config rejects are kept.
+    pub fn normalize(&self, value: SettingValue) -> SettingValue {
+        EntropyConfig::default()
+            .with_setting(self.key, Some(&value))
+            .ok()
+            .and_then(|cfg| cfg.to_toml_table().ok())
+            .and_then(|t| self.value_in(&t))
+            .unwrap_or(value)
+    }
+
     /// Typed built-in default (`None` when the default is "unset", e.g. `post_edit_check`).
     pub fn default_value(&self) -> Option<SettingValue> {
         self.parse_input(self.default).ok()
@@ -263,6 +275,9 @@ pub struct SettingLayers<'a> {
     pub user: Option<&'a toml::Table>,
     /// Parsed project config file.
     pub project: Option<&'a toml::Table>,
+    /// The part of the project config that was actually merged: all of it when the workspace is
+    /// trusted, only the safe subset while untrusted (`None` = nothing applied).
+    pub project_applied: Option<&'a toml::Table>,
     /// Serialized effective merged config (after trust gating and CLI overrides).
     pub effective: Option<&'a toml::Table>,
 }
@@ -275,11 +290,25 @@ pub fn resolve_setting(
     cli_override: bool,
     session: Option<SettingValue>,
 ) -> ResolvedSetting {
-    let user = layers.user.and_then(|t| desc.value_in(t));
-    let project = layers.project.and_then(|t| desc.value_in(t));
+    // Raw file spellings are normalized through the typed config so aliases compare equal to
+    // the re-serialized effective value.
+    let user = layers
+        .user
+        .and_then(|t| desc.value_in(t))
+        .map(|v| desc.normalize(v));
+    let project = layers
+        .project
+        .and_then(|t| desc.value_in(t))
+        .map(|v| desc.normalize(v));
     let config_value = layers.effective.and_then(|t| desc.value_in(t));
-    let project_applied = project.is_some() && project == config_value;
-    let project_withheld = project.is_some() && !project_applied && !cli_override;
+    // Trust decides whether the project value was merged, not whether it happens to equal the
+    // effective value (an untrusted value equal to the user's must still read as withheld).
+    let project_merged = project.is_some()
+        && layers
+            .project_applied
+            .is_some_and(|t| desc.lookup(t).is_some());
+    let project_applied = project_merged && project == config_value;
+    let project_withheld = project.is_some() && !project_merged && !cli_override;
     let config_effective = config_value.clone().or_else(|| desc.default_value());
 
     let (value, source) = if cli_override {
@@ -308,6 +337,22 @@ pub fn resolve_setting(
 
 /// A parsed `config.toml` layer (see [`SettingLayers`]).
 pub type ConfigTable = toml::Table;
+
+/// The part of a raw project config table the loader actually merges (for
+/// [`SettingLayers::project_applied`]): all of it when `sensitive_withheld` is false, otherwise
+/// only the [`EntropyConfig::split_safe_and_sensitive`] safe subset. `None` when the table isn't a
+/// valid config (the loader ignores such a project file entirely).
+pub fn applied_project_table(
+    project: &ConfigTable,
+    sensitive_withheld: bool,
+) -> Option<ConfigTable> {
+    let cfg: EntropyConfig = toml::Value::Table(project.clone()).try_into().ok()?;
+    if sensitive_withheld {
+        cfg.split_safe_and_sensitive().safe.to_toml_table().ok()
+    } else {
+        cfg.to_toml_table().ok()
+    }
+}
 
 /// Reads and parses a config file as a raw table (`Ok(None)` when the file doesn't exist).
 pub fn read_config_table(path: &Path) -> Result<Option<ConfigTable>, String> {
@@ -1115,6 +1160,7 @@ mod tests {
             SettingLayers {
                 user: None,
                 project: None,
+                project_applied: None,
                 effective: Some(&empty),
             },
             false,
@@ -1127,6 +1173,7 @@ mod tests {
             SettingLayers {
                 user: Some(&user),
                 project: None,
+                project_applied: None,
                 effective: Some(&effective_user),
             },
             false,
@@ -1140,6 +1187,7 @@ mod tests {
             SettingLayers {
                 user: Some(&user),
                 project: Some(&project),
+                project_applied: Some(&project),
                 effective: Some(&effective_project),
             },
             false,
@@ -1154,6 +1202,7 @@ mod tests {
             SettingLayers {
                 user: Some(&user),
                 project: Some(&project),
+                project_applied: None,
                 effective: Some(&effective_user),
             },
             false,
@@ -1168,6 +1217,7 @@ mod tests {
             SettingLayers {
                 user: Some(&user),
                 project: None,
+                project_applied: None,
                 effective: Some(&effective_user),
             },
             false,
@@ -1181,12 +1231,77 @@ mod tests {
             SettingLayers {
                 user: None,
                 project: None,
+                project_applied: None,
                 effective: Some(&empty),
             },
             true,
             Some(SettingValue::Bool(true)),
         );
         assert_eq!(r.source, SettingSource::Cli);
+
+        // Untrusted project value that happens to equal the user's value: still withheld and
+        // attributed to the user file, not the project.
+        let same: toml::Table = toml::from_str("vim_composer = true").unwrap();
+        let r = resolve_setting(
+            d,
+            SettingLayers {
+                user: Some(&user),
+                project: Some(&same),
+                project_applied: None,
+                effective: Some(&effective_user),
+            },
+            false,
+            None,
+        );
+        assert_eq!(r.source, SettingSource::User);
+        assert!(r.project_withheld);
+    }
+
+    #[test]
+    fn applied_project_table_withholds_sensitive_keys_until_trusted() {
+        let project: toml::Table =
+            toml::from_str("approvals = \"never\"\nvim_composer = true").unwrap();
+        let untrusted = applied_project_table(&project, true).unwrap();
+        assert!(find_setting("approvals").unwrap().lookup(&untrusted).is_none());
+        assert!(find_setting("vim_composer").unwrap().lookup(&untrusted).is_some());
+        let trusted = applied_project_table(&project, false).unwrap();
+        assert!(find_setting("approvals").unwrap().lookup(&trusted).is_some());
+    }
+
+    #[test]
+    fn resolve_setting_normalizes_alias_spellings_in_files() {
+        let d = find_setting("reasoning_effort").unwrap();
+        let user: toml::Table = toml::from_str("reasoning_effort = \"x-high\"").unwrap();
+        let effective = EntropyConfig::default()
+            .with_setting(d.key, d.value_in(&user).as_ref())
+            .unwrap()
+            .to_toml_table()
+            .unwrap();
+        let layers = SettingLayers {
+            user: Some(&user),
+            effective: Some(&effective),
+            ..SettingLayers::default()
+        };
+        let r = resolve_setting(d, layers, false, Some(SettingValue::Str("xhigh".into())));
+        assert_eq!(r.source, SettingSource::User);
+        assert_eq!(r.user, Some(SettingValue::Str("xhigh".into())));
+
+        let d = find_setting("web_search.provider").unwrap();
+        let project: toml::Table = toml::from_str("[web_search]\nprovider = \"ddg\"").unwrap();
+        let effective = EntropyConfig::default()
+            .with_setting(d.key, d.value_in(&project).as_ref())
+            .unwrap()
+            .to_toml_table()
+            .unwrap();
+        let layers = SettingLayers {
+            project: Some(&project),
+            project_applied: Some(&project),
+            effective: Some(&effective),
+            ..SettingLayers::default()
+        };
+        let r = resolve_setting(d, layers, false, None);
+        assert_eq!(r.source, SettingSource::Project);
+        assert!(!r.project_withheld);
     }
 
     #[test]

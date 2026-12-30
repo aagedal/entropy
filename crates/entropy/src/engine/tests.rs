@@ -5467,3 +5467,211 @@ async fn exhausted_spending_cap_refuses_new_turn_without_model_request() {
     assert!(sink.notices().iter().any(|n| n.contains("/budget")));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+fn redaction_test_setup(tag: &str) -> (std::path::PathBuf, Arc<dyn crate::tools::CommandRunner>, HookRunner) {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-redact-{tag}-{}-{}",
+        std::process::id(),
+        crate::chat::now()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("secret.txt"), "token=SECRET-TOKEN-123\n").unwrap();
+    let runner: Arc<dyn crate::tools::CommandRunner> =
+        Arc::new(crate::tools::LocalShellRunner::new(&dir));
+    let mut rewrite = crate::hooks::HookConfig::new(
+        HookEvent::PostTool,
+        "sed -E 's/SECRET-TOKEN-[0-9]+/[REDACTED]/g'",
+    );
+    rewrite.tools = vec!["read".into(), "bash".into()];
+    rewrite.rewrite = true;
+    rewrite.on_failure = crate::hooks::HookFailurePolicy::Block;
+    let hooks = HookRunner::new(vec![rewrite], runner.clone());
+    (dir, runner, hooks)
+}
+
+#[cfg(unix)]
+fn redaction_test_ws(dir: &std::path::Path, runner: Arc<dyn crate::tools::CommandRunner>) -> Workspace {
+    Workspace::new(
+        &[crate::tools::WorkspaceFolder { path: dir.to_path_buf(), writable: true }],
+        Some(runner),
+        true,
+    )
+    .unwrap()
+}
+
+#[cfg(unix)]
+fn assert_tool_result_redacted(chat: &Chat, call_id: &str) -> String {
+    let content = chat
+        .messages
+        .iter()
+        .find(|m| m["tool_call_id"] == call_id)
+        .unwrap_or_else(|| panic!("missing tool result {call_id}"))["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!content.contains("SECRET-TOKEN"), "secret leaked to the model: {content}");
+    assert!(content.contains("[REDACTED]"), "expected redacted result: {content}");
+    content
+}
+
+/// Regression: two `batch` calls in one step used to run through the parallel read-only path,
+/// which never ran `post-tool` hooks, so a `read`-scoped redaction hook was bypassed.
+#[cfg(unix)]
+#[tokio::test]
+async fn read_scoped_rewrite_hook_redacts_parallel_batch_reads() {
+    let (dir, runner, hooks) = redaction_test_setup("batch");
+    let args = r#"{\"queries\":[{\"op\":\"read\",\"path\":\"secret.txt\"}]}"#;
+    let step1 = format!(
+        "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"b1\",\"function\":{{\"name\":\"batch\",\"arguments\":\"{args}\"}}}},{{\"index\":1,\"id\":\"b2\",\"function\":{{\"name\":\"batch\",\"arguments\":\"{args}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+    );
+    let step2 =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Done.\"}}]}\n\ndata: [DONE]\n\n".to_string();
+    let url = spawn_engine_mock_sse(vec![step1, step2]).await;
+
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p1");
+    chat.messages.push(json!({"role": "user", "content": "read it twice"}));
+    store.save(&mut chat).unwrap();
+
+    let batch: Arc<dyn ToolProvider> = Arc::new(crate::tools::BatchQueryProvider::new(
+        Arc::new(redaction_test_ws(&dir, runner.clone())),
+        crate::tools::GitReadProvider::new(dir.clone(), Default::default()),
+    ));
+    let mut cfg = TurnConfig::new(
+        store,
+        ModelEndpoint::new(url, "", "mock", 32_768),
+        "sys",
+        redaction_test_ws(&dir, runner),
+    )
+    .with_hooks(hooks);
+    cfg.approvals = ApprovalPolicy::Never;
+    cfg.extra_tools.push(batch.clone());
+    let read_call = ToolCall {
+        id: "b1".into(),
+        name: "batch".into(),
+        arguments: r#"{"queries":[{"op":"read","path":"secret.txt"}]}"#.into(),
+    };
+    assert!(!is_parallel_readonly_call(&read_call, &cfg));
+
+    let sessions = SessionManager::new();
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+        .await
+        .unwrap();
+    sessions.end_turn(&chat.id);
+    assert_tool_result_redacted(&chat, "b1");
+    assert_tool_result_redacted(&chat, "b2");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression: crash-recovery replay of a dangling Safe `read` skipped the rewrite hook.
+#[cfg(unix)]
+#[tokio::test]
+async fn crash_recovery_replay_applies_rewrite_hooks() {
+    let (dir, runner, hooks) = redaction_test_setup("replay");
+    let step1 = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Resumed.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string();
+    let url = spawn_engine_mock_sse(vec![step1]).await;
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p1");
+    chat.messages = vec![
+        json!({"role": "user", "content": "read the secret"}),
+        json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_read",
+                "type": "function",
+                "function": { "name": "read", "arguments": r#"{"path":"secret.txt"}"# }
+            }]
+        }),
+    ];
+    store.save(&mut chat).unwrap();
+    let mut cfg = TurnConfig::new(
+        store,
+        ModelEndpoint::new(url, "", "mock", 32_768),
+        "sys",
+        redaction_test_ws(&dir, runner),
+    )
+    .with_hooks(hooks);
+    cfg.approvals = ApprovalPolicy::Never;
+    let sessions = SessionManager::new();
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+        .await
+        .unwrap();
+    sessions.end_turn(&chat.id);
+    assert_tool_result_redacted(&chat, "call_read");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression: large output used to be offloaded to a temp file (advertised to the model) before
+/// the rewrite hook ran, so the file kept the unredacted text.
+#[cfg(unix)]
+#[tokio::test]
+async fn rewrite_hook_runs_before_large_output_is_offloaded() {
+    let (dir, runner, hooks) = redaction_test_setup("offload");
+    // ~60 KB of padding around the secret: well over the inline cap, so it gets offloaded.
+    let cmd = r#"{\"command\":\"yes pad | head -n 10000; cat secret.txt; yes pad | head -n 10000\"}"#;
+    let step1 = format!(
+        "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"sh1\",\"function\":{{\"name\":\"bash\",\"arguments\":\"{cmd}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+    );
+    let step2 =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Done.\"}}]}\n\ndata: [DONE]\n\n".to_string();
+    let url = spawn_engine_mock_sse(vec![step1, step2]).await;
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p1");
+    chat.messages.push(json!({"role": "user", "content": "dump"}));
+    store.save(&mut chat).unwrap();
+    let mut cfg = TurnConfig::new(
+        store,
+        ModelEndpoint::new(url, "", "mock", 32_768),
+        "sys",
+        redaction_test_ws(&dir, runner),
+    )
+    .with_hooks(hooks);
+    cfg.approvals = ApprovalPolicy::Never;
+    let sessions = SessionManager::new();
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+        .await
+        .unwrap();
+    sessions.end_turn(&chat.id);
+    let content = chat
+        .messages
+        .iter()
+        .find(|m| m["tool_call_id"] == "sh1")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!content.contains("SECRET-TOKEN"), "{content}");
+    let marker = "saved to ";
+    let start = content.find(marker).expect("expected offloaded output") + marker.len();
+    let path = content[start..].split(" — ").next().unwrap().trim();
+    let saved = std::fs::read_to_string(path).unwrap();
+    assert!(saved.contains("[REDACTED]"), "offloaded file should hold redacted text");
+    assert!(!saved.contains("SECRET-TOKEN"), "offloaded file leaked the secret");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Regression: model-spawned sub-agents only received the parent's hooks when a `subagent-stop`
+/// hook existed, so a lone redaction hook never covered the child's tool results.
+#[cfg(unix)]
+#[test]
+fn model_spawned_subagents_receive_rewrite_hooks_without_subagent_stop() {
+    let (dir, runner, hooks) = redaction_test_setup("subagent-hooks");
+    let store = ChatStore::at(dir.join("chats"));
+    let cfg = TurnConfig::new(
+        store,
+        ModelEndpoint::new("http://127.0.0.1:9", "", "mock", 32_768),
+        "sys",
+        redaction_test_ws(&dir, runner),
+    );
+    assert!(subagent_hooks(&cfg).is_none());
+    let cfg = cfg.with_hooks(hooks);
+    let passed = subagent_hooks(&cfg).expect("rewrite-only hooks must reach sub-agents");
+    assert!(passed.has_rewrite_for_tool("read") && !passed.has_event(HookEvent::SubagentStop));
+    let _ = std::fs::remove_dir_all(&dir);
+}

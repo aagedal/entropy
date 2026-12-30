@@ -83,21 +83,51 @@ pub fn commit_split_prompt(snapshot: &WorkingTreeSnapshot, focus: Option<&str>) 
         Some(head) => format!("git log --oneline {}..HEAD", &head[..head.len().min(12)]),
         None => "git log --oneline".to_string(),
     };
+    let left = &snapshot.left_untracked;
+    let finish = if left.is_empty() {
+        "Finish when `git status --short` is empty".to_string()
+    } else {
+        "Finish when `git status --short` lists only the files under \"Leave untracked\" (as `??`)"
+            .to_string()
+    };
     let mut out = format!(
         "Split the current uncommitted changes in this Git repository into a series of small, logical commits.\n\n\
-         Entropy saved a snapshot of the whole working tree (tracked and untracked files) as commit `{snap}` {base}. When you finish, HEAD's tree is compared with that snapshot, so every current change must end up committed exactly as it is now.\n\n\
+         Entropy saved a snapshot of the working tree (tracked files and untracked files, except those listed under \"Leave untracked\") as commit `{snap}` {base}. When you finish, HEAD's tree is compared with that snapshot, so every other current change must end up committed exactly as it is now.\n\n\
          ## Steps\n\
-         1. Inspect: `git status --short`, `git diff HEAD --stat`, `git diff HEAD`, and read untracked files. Check `git log --oneline -10` for the repository's commit message style.\n\
+         1. Inspect: `git status --short`, `git diff HEAD --stat`, `git diff HEAD`, and read the untracked files that are not under \"Leave untracked\". Check `git log --oneline -10` for the repository's commit message style.\n\
          2. Plan: group changes into one commit per logical change (feature, fix, refactor, tests, docs, formatting). Order them so each commit makes sense on its own. State the plan briefly before committing.\n\
          3. Commit each group non-interactively:\n\
          \x20  - Whole files: `git add -- <paths>` then `git commit -m \"<subject>\"` (add `-m \"<body>\"` when useful).\n\
          \x20  - Part of a file: write a patch containing only the wanted hunks (start from `git diff -- <path>` and remove the other hunks) and stage it with `git apply --cached <patch-file>`; confirm with `git diff --cached` before committing. Put patch files outside the repository (e.g. under the system temp dir) so they are not committed.\n\
+         \x20  - Changes that are already staged go into the next commit; check `git diff --cached` before each commit.\n\
          \x20  - Interactive commands (`git add -p`, `git add -i`, `git commit` without `-m`, editors) are unavailable here.\n\
          4. Only stage and commit. Leave file contents exactly as they are, and avoid `git stash`, `git reset`, `git checkout -- <path>`, `git restore`, `--amend`, and rebasing, so no work can be lost. If a commit hook fails or modifies files, stop and report it.\n\
-         5. If some changes do not split cleanly, commit them together in a final commit rather than leaving them uncommitted.\n\
-         6. Finish when `git status --short` is empty, then list the commits you created (`{range}`).",
+         5. If some changes do not split cleanly, commit them together in a final commit rather than leaving them uncommitted. If another untracked file looks like a secret, credentials, or generated junk, leave it uncommitted and say so instead (verification will report it as uncommitted).\n\
+         6. {finish}, then list the commits you created (`{range}`) and any files you left untracked.",
         snap = &snapshot.commit[..snapshot.commit.len().min(12)],
     );
+    if !left.is_empty() {
+        use crate::git::LeftUntrackedReason;
+        out.push_str(
+            "\n\n## Leave untracked\n\
+             These files are not in the snapshot. Do not read, stage, commit, edit, or delete them; leave them untracked and mention them in your final summary.",
+        );
+        if left
+            .iter()
+            .any(|f| f.reason == LeftUntrackedReason::RemovedFromIndex)
+        {
+            out.push_str(
+                " Files marked \"removed from the index\" were already staged for removal with `git rm --cached`; commit that removal (do not `git add` them again).",
+            );
+        }
+        const MAX_LISTED: usize = 50;
+        for f in left.iter().take(MAX_LISTED) {
+            out.push_str(&format!("\n- `{}` ({})", f.path, f.reason.label()));
+        }
+        if left.len() > MAX_LISTED {
+            out.push_str(&format!("\n- … and {} more", left.len() - MAX_LISTED));
+        }
+    }
     if let Some(focus) = focus.map(str::trim).filter(|f| !f.is_empty()) {
         out.push_str("\n\n## User guidance\n");
         out.push_str(focus);
@@ -206,11 +236,20 @@ pub fn chat_title_digest(chat: &Chat, max_chars: usize) -> String {
 
 /// Asks `endpoint` (tool-free, short completion) for a concise session title from a
 /// [`chat_title_digest`]. The caller is responsible for masking secrets in `digest`.
-pub async fn suggest_chat_title(endpoint: &ModelEndpoint, digest: &str) -> anyhow::Result<String> {
+///
+/// Also returns an estimate of the request's token usage (the text API reports none) so callers
+/// can charge it against the session spending cap.
+pub async fn suggest_chat_title(
+    endpoint: &ModelEndpoint,
+    digest: &str,
+) -> anyhow::Result<(String, crate::TokenUsage)> {
     let system = "Write a short, specific title (3-7 words, max 60 characters) for this coding session. Use sentence case, no quotes, no trailing period, no markdown. Return only the title.";
     let client = crate::wire::short_http_client_for_endpoint(endpoint);
     let raw = crate::wire::complete_text(&client, endpoint, system, digest, 48, Some(0.2)).await?;
-    sanitize_chat_title(&raw).ok_or_else(|| anyhow::anyhow!("The model returned an empty title."))
+    let usage = crate::TokenUsage::estimate_text(system, digest, &raw);
+    let title =
+        sanitize_chat_title(&raw).ok_or_else(|| anyhow::anyhow!("The model returned an empty title."))?;
+    Ok((title, usage))
 }
 
 #[cfg(test)]
@@ -254,6 +293,7 @@ mod tests {
             head: Some("0123456789abcdef0123".into()),
             tree: "t".repeat(40),
             commit: "fedcba9876543210fedc".into(),
+            left_untracked: Vec::new(),
         };
         let p = commit_split_prompt(&snap, Some("keep docs separate"));
         assert!(p.contains("`fedcba987654`"));
@@ -262,8 +302,34 @@ mod tests {
         assert!(p.contains("git log --oneline 0123456789ab..HEAD"));
         assert!(p.ends_with("## User guidance\nkeep docs separate"));
 
-        let unborn = WorkingTreeSnapshot { head: None, ..snap };
+        assert!(p.contains("`git status --short` is empty"));
+        assert!(!p.contains("## Leave untracked\n"));
+
+        let unborn = WorkingTreeSnapshot { head: None, ..snap.clone() };
         assert!(commit_split_prompt(&unborn, None).contains("unborn branch"));
+
+        let with_left = WorkingTreeSnapshot {
+            left_untracked: vec![
+                crate::git::LeftUntrackedFile {
+                    path: ".env".into(),
+                    reason: crate::git::LeftUntrackedReason::LikelySecret,
+                    len: 3,
+                    modified_ns: None,
+                },
+                crate::git::LeftUntrackedFile {
+                    path: "old.txt".into(),
+                    reason: crate::git::LeftUntrackedReason::RemovedFromIndex,
+                    len: 3,
+                    modified_ns: None,
+                },
+            ],
+            ..snap
+        };
+        let p = commit_split_prompt(&with_left, None);
+        assert!(p.contains("## Leave untracked\n"), "{p}");
+        assert!(p.contains("- `.env` (likely secret)"), "{p}");
+        assert!(p.contains("commit that removal"), "{p}");
+        assert!(p.contains("lists only the files under"), "{p}");
     }
 
     #[test]

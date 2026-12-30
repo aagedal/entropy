@@ -4735,3 +4735,170 @@ fn max_cost_flag_parses_usd_and_overrides_config_budget() {
     overrides.apply(&mut cfg);
     assert_eq!(cfg.budget.effective_session_usd(), None, "--max-cost 0 disables the cap");
 }
+
+#[tokio::test]
+async fn flush_drops_empty_send_now_prompt_and_keeps_image_overflow_in_composer() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-send-now-flush-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ready_conn = Connection {
+        base_url: "http://127.0.0.1:1/v1".into(),
+        api_key: String::new(),
+        model: "qwen3-coder".into(),
+        context_window: 65_536,
+        available_models: vec![entropy::ModelInfo::new("qwen3-coder", Some(65_536))],
+        source_label: "Local".into(),
+        profile: None,
+        provider: Some("llama-server".into()),
+        wire: entropy::WireProtocol::OpenAiCompletions,
+        reasoning_effort: ReasoningEffort::Auto,
+        first_step_effort: None,
+        reasoning_summary: entropy::ReasoningSummary::Auto,
+        cache_warming: entropy::CacheWarmingMode::Off,
+        stream_idle_timeout_secs: None,
+        request_overrides: entropy::RequestOverrides::default(),
+        cli_headers: Default::default(),
+        api_key_env: None,
+        reachable: true,
+        connecting: false,
+        auto_detected: false,
+        startup_warning: None,
+        external_harness: None,
+    };
+    let mut state = AppState::new(
+        dir.clone(),
+        ChatStore::at(dir.join("chats")),
+        ready_conn,
+        EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        Chat::new("p-send-now"),
+    );
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    // A send-now whose only follow-up the engine already consumed leaves an empty placeholder:
+    // flushing it must not start an empty turn (or sweep up the user's draft attachments).
+    let img = |i: usize| entropy::ImageAttachment {
+        name: format!("shot{i}.png"),
+        mime: "image/png".into(),
+        base64: "iVBORw0KGgo=".into(),
+        size_bytes: 8,
+        path: None,
+        dimensions: None,
+        resized_from: None,
+    };
+    state.pending_images.push(img(99));
+    state.queued_prompt = Some(QueuedPrompt {
+        text: "  ".into(),
+        images: Vec::new(),
+    });
+    flush_queued_work(&mut state, &tx);
+    assert!(state.queued_prompt.is_none());
+    assert!(!state.busy, "an empty send-now must not start a turn");
+    assert!(state.chat.messages.is_empty());
+    assert_eq!(state.pending_images.len(), 1);
+    state.pending_images.clear();
+
+    // Merged follow-ups carrying more than MAX_IMAGES_PER_MESSAGE images: the first six are sent,
+    // the rest stay as composer attachments with a notice instead of being silently dropped.
+    let max = entropy::MAX_IMAGES_PER_MESSAGE;
+    state.queued_prompt = Some(QueuedPrompt {
+        text: "look at these".into(),
+        images: (0..max + 2).map(img).collect(),
+    });
+    flush_queued_work(&mut state, &tx);
+    assert!(state.busy, "queued prompt should launch a turn");
+    let sent = state.chat.messages.last().expect("user message appended");
+    let sent_images = sent["content"]
+        .as_array()
+        .expect("multimodal content")
+        .iter()
+        .filter(|part| part["type"] != "text")
+        .count();
+    assert_eq!(sent_images, max);
+    let kept: Vec<_> = state.pending_images.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(kept, [format!("shot{max}.png"), format!("shot{}.png", max + 1)]);
+    let notice = state.notices.last().expect("overflow notice");
+    assert!(!notice.is_error && notice.text.contains("2 more images"), "{}", notice.text);
+
+    state.sessions.stop(&state.chat.id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn queued_work_waits_for_commit_split_verification() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-split-verify-hold-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = ChatStore::at(dir.join("chats"));
+    // Not reachable, so a flushed prompt is restored to the composer instead of starting a turn.
+    let conn = Connection {
+        base_url: "http://127.0.0.1:1/v1".into(),
+        api_key: String::new(),
+        model: "qwen3-coder".into(),
+        context_window: 65_536,
+        available_models: vec![entropy::ModelInfo::new("qwen3-coder", Some(65_536))],
+        source_label: "Local".into(),
+        profile: None,
+        provider: Some("llama-server".into()),
+        wire: entropy::WireProtocol::OpenAiCompletions,
+        reasoning_effort: ReasoningEffort::Auto,
+        first_step_effort: None,
+        reasoning_summary: entropy::ReasoningSummary::Auto,
+        cache_warming: entropy::CacheWarmingMode::Off,
+        stream_idle_timeout_secs: None,
+        request_overrides: entropy::RequestOverrides::default(),
+        cli_headers: Default::default(),
+        api_key_env: None,
+        reachable: false,
+        connecting: false,
+        auto_detected: false,
+        startup_warning: None,
+        external_harness: None,
+    };
+    let mut state = AppState::new(
+        dir.clone(),
+        store,
+        conn,
+        EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        Chat::new("psplit"),
+    );
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let chat_id = state.chat.id.clone();
+    state.queued_prompt = Some(QueuedPrompt {
+        text: "now refactor the parser".into(),
+        images: Vec::new(),
+    });
+    state.commit_split_verifying = Some(chat_id.clone());
+    flush_queued_work(&mut state, &tx);
+    assert!(
+        state.queued_prompt.is_some(),
+        "queued follow-up must wait until /commit split verification finishes"
+    );
+
+    state.apply_event(TuiEvent::CommitSplitVerified {
+        chat_id,
+        message: "verified".into(),
+        is_error: false,
+    });
+    assert!(state.commit_split_verifying.is_none());
+    flush_queued_work(&mut state, &tx);
+    assert!(state.queued_prompt.is_none(), "released after verification");
+    let _ = std::fs::remove_dir_all(&dir);
+}

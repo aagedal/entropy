@@ -755,6 +755,47 @@ impl AppState {
                 }
                 self.push_notice(message, is_error);
             }
+            TuiEvent::CommitSplitSnapshotted {
+                seq,
+                chat_id,
+                root,
+                focus,
+                result,
+            } => {
+                if self.commit_split_starting.as_deref() == Some(chat_id.as_str()) {
+                    self.commit_split_starting = None;
+                }
+                match result {
+                    Err(e) => {
+                        self.push_notice_to_chat(&chat_id, format!("`/commit split`: {e}"), true);
+                    }
+                    Ok(_) if seq != self.workspace_seq || chat_id != self.chat.id => {
+                        self.push_notice_to_chat(
+                            &chat_id,
+                            "`/commit split` was not started because you switched thread or workspace while the snapshot was taken; nothing was changed. Run it again.",
+                            true,
+                        );
+                    }
+                    Ok(snapshot) => {
+                        self.commit_split_launch = Some(super::CommitSplitLaunch {
+                            chat_id,
+                            root,
+                            focus,
+                            snapshot: *snapshot,
+                        });
+                    }
+                }
+            }
+            TuiEvent::CommitSplitVerified {
+                chat_id,
+                message,
+                is_error,
+            } => {
+                if self.commit_split_verifying.as_deref() == Some(chat_id.as_str()) {
+                    self.commit_split_verifying = None;
+                }
+                self.push_notice_to_chat(&chat_id, message, is_error);
+            }
             TuiEvent::PatchApplied {
                 workspace_seq,
                 chat_id,
@@ -1157,11 +1198,8 @@ impl AppState {
                                         existing.text.push_str("\n\n");
                                     }
                                     existing.text.push_str(trimmed);
-                                    for img in std::mem::take(&mut bg.pending_images) {
-                                        if existing.images.len() < entropy::MAX_IMAGES_PER_MESSAGE {
-                                            existing.images.push(img);
-                                        }
-                                    }
+                                    // The send path keeps images past the per-message limit in the composer.
+                                    existing.images.extend(std::mem::take(&mut bg.pending_images));
                                 } else {
                                     let images = std::mem::take(&mut bg.pending_images);
                                     bg.queued_prompt = Some(super::QueuedPrompt {
@@ -1195,11 +1233,8 @@ impl AppState {
                                 existing.text.push_str("\n\n");
                             }
                             existing.text.push_str(trimmed);
-                            for img in std::mem::take(&mut self.pending_images) {
-                                if existing.images.len() < entropy::MAX_IMAGES_PER_MESSAGE {
-                                    existing.images.push(img);
-                                }
-                            }
+                            // The send path keeps images past the per-message limit in the composer.
+                            existing.images.extend(std::mem::take(&mut self.pending_images));
                             self.set_toast(format!("Queued MCP prompt /{label}"));
                         } else {
                             let images = std::mem::take(&mut self.pending_images);
@@ -2571,12 +2606,21 @@ impl AppState {
             text: draft_text,
             images: std::mem::take(&mut self.pending_images),
         };
-        self.queued_prompt = Some(super::merge_queued_prompts(
-            self.queued_prompt
-                .take()
-                .into_iter()
-                .chain(std::iter::once(draft)),
-        ));
+        // Kept even when empty (only follow-ups to send): `Some` marks the send-now as pending so
+        // `absorb_withdrawn_follow_ups` merges the withdrawn follow-ups instead of restoring them.
+        // An empty result is dropped there and in `flush_queued_prompt`.
+        self.queued_prompt = Some(
+            super::merge_queued_prompts(
+                self.queued_prompt
+                    .take()
+                    .into_iter()
+                    .chain(std::iter::once(draft)),
+            )
+            .unwrap_or(super::QueuedPrompt {
+                text: String::new(),
+                images: Vec::new(),
+            }),
+        );
         // Withdraw queued follow-ups from the engine so they are not appended on stop; they are
         // merged back into `queued_prompt` when `TurnFinished` arrives (events are FIFO, so any
         // follow-up the engine consumed first has already left `queued_turn_items`).

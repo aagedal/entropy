@@ -506,9 +506,7 @@ impl HookRunner {
             if *cancel.borrow() {
                 // Fail closed: if a not-yet-run redaction hook would have blocked on failure,
                 // never hand the unredacted output back just because the turn was stopped.
-                if self.hooks[idx..].iter().any(|h| {
-                    h.on_failure == HookFailurePolicy::Block && h.matches_rewrite(tool_name)
-                }) {
+                if self.blocking_rewrite_pending(idx, tool_name) {
                     rewritten = Some(withheld_notice("turn stopped"));
                 }
                 break;
@@ -545,8 +543,9 @@ impl HookRunner {
                 )
                 .await;
             if *cancel.borrow() {
-                // Fail closed on cancellation for blocking policies; otherwise keep as-is.
-                if hook.on_failure == HookFailurePolicy::Block {
+                // Fail closed on cancellation: this hook or any later blocking redaction hook
+                // (which will now never run) must not let the unredacted output through.
+                if self.blocking_rewrite_pending(idx, tool_name) {
                     rewritten = Some(withheld_notice("turn stopped"));
                 }
                 break;
@@ -579,6 +578,14 @@ impl HookRunner {
             rewritten,
             notes: (!notes.is_empty()).then(|| notes.join("\n")),
         }
+    }
+
+    /// `true` when a `rewrite = true` hook with `on_failure = "block"` at or after `from`
+    /// matches `tool_name` (used to fail closed when the run is cancelled mid-chain).
+    fn blocking_rewrite_pending(&self, from: usize, tool_name: &str) -> bool {
+        self.hooks[from..]
+            .iter()
+            .any(|h| h.on_failure == HookFailurePolicy::Block && h.matches_rewrite(tool_name))
     }
 
     /// Returns `true` when an enabled `rewrite = true` `post-tool` hook matches `tool_name`.
@@ -1209,6 +1216,21 @@ fn withheld_notice(summary: &str) -> String {
     format!("[withheld: post-tool rewrite hook failed ({summary})]")
 }
 
+/// Hook runner for a sub-agent launched outside a model turn (`/agent`, `/review`): keeps the
+/// `post-tool` rewrite (redaction) hooks, so the child's tool results are redacted like the
+/// parent's, and the `subagent-stop` hooks. Returns `None` when neither is configured.
+pub fn standalone_subagent_hooks(
+    hooks: &[HookConfig],
+    runner: Arc<dyn CommandRunner>,
+) -> Option<HookRunner> {
+    let kept: Vec<HookConfig> = hooks
+        .iter()
+        .filter(|h| h.enabled && (h.rewrite || h.event == HookEvent::SubagentStop))
+        .cloned()
+        .collect();
+    (!kept.is_empty()).then(|| HookRunner::new(kept, runner))
+}
+
 /// Builds the bounded JSON context passed to `subagent-stop` hooks.
 pub fn subagent_stop_context(
     id: &str,
@@ -1822,6 +1844,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     fn unique_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "entropy-hooks-{tag}-{}-{}",
@@ -1835,6 +1858,7 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)]
     fn rewrite_hook(command: &str, on_failure: HookFailurePolicy) -> HookConfig {
         let mut h = HookConfig::new(HookEvent::PostTool, command);
         h.rewrite = true;
@@ -1928,6 +1952,36 @@ mod tests {
             .run_post_tool_with_output("read", None, None, "SECRET", rx.clone())
             .await;
         assert_eq!(out.rewritten, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rewrite_hook_cancelled_mid_chain_honours_later_block_hook() {
+        let dir = unique_dir("rewrite-mid-cancel");
+        let runner: Arc<dyn CommandRunner> = Arc::new(LocalShellRunner::new(&dir));
+        let (tx, rx) = watch::channel(false);
+        // A slow `keep` hook gets cancelled; the later `block` redactor never runs, so the raw
+        // output must be withheld rather than returned.
+        let hr = HookRunner::new(
+            vec![
+                rewrite_hook("sleep 5; cat", HookFailurePolicy::Keep),
+                rewrite_hook("cat", HookFailurePolicy::Block),
+            ],
+            runner,
+        );
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = tx.send(true);
+        });
+        let out = hr
+            .run_post_tool_with_output("read", None, None, "SECRET", rx)
+            .await;
+        let withheld = out.rewritten.unwrap();
+        assert!(
+            withheld.starts_with("[withheld:") && !withheld.contains("SECRET"),
+            "{withheld}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

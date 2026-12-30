@@ -1253,32 +1253,83 @@ pub(crate) async fn request_external_approval(
         .await
 }
 
-/// Helper to emit final [`HarnessEvent::Metrics`] after an external turn completes.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_turn_metrics(
+/// Usage totals for one completed external harness turn, reported by each driver.
+pub(crate) struct HarnessTurnUsage {
+    /// Display label of the harness for `/stats` (see [`entropy::harness_label`]).
+    pub harness: String,
+    /// Model that served the turn (see [`harness_usage_model`]).
+    pub model: String,
+    pub elapsed_ms: u64,
+    pub tool_calls: usize,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cached_tokens: u64,
+    pub cache_write_tokens: u64,
+    /// Cost reported by the harness itself (authoritative when present).
+    pub reported_cost_usd: Option<f64>,
+}
+
+/// Picks the model to attribute harness usage to: the model the harness reported, else the one
+/// Entropy configured, else `fallback` (the harness name). Ignores blanks and `"default"`.
+pub(crate) fn harness_usage_model(
+    reported: Option<&str>,
+    configured: Option<&str>,
+    fallback: &str,
+) -> String {
+    [reported, configured]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
+        .unwrap_or(fallback)
+        .to_string()
+}
+
+/// Emits final [`HarnessEvent::Metrics`] after an external turn completes and records the turn
+/// in the persistent usage ledger behind `/stats` (skipped when the turn reported no usage).
+pub(crate) async fn emit_turn_metrics(
     sink: &Arc<dyn EventSink>,
+    store: &ChatStore,
     chat_id: &str,
-    elapsed_ms: u64,
-    tool_calls: usize,
-    prompt_tokens: u64,
-    completion_tokens: u64,
-    cached_tokens: u64,
-    cache_write_tokens: u64,
-    estimated_cost_usd: Option<f64>,
+    usage: HarnessTurnUsage,
 ) {
     sink.emit(HarnessEvent::Metrics {
         chat: chat_id.to_string(),
         metrics: TurnMetrics {
             steps: 1,
-            tool_calls,
-            elapsed_ms,
-            llm_ms: elapsed_ms,
+            tool_calls: usage.tool_calls,
+            elapsed_ms: usage.elapsed_ms,
+            llm_ms: usage.elapsed_ms,
             tool_ms: 0,
-            prompt_tokens,
-            completion_tokens,
-            cached_tokens,
-            cache_write_tokens,
-            estimated_cost_usd,
+            prompt_tokens: usage.prompt_tokens,
+            completion_tokens: usage.completion_tokens,
+            cached_tokens: usage.cached_tokens,
+            cache_write_tokens: usage.cache_write_tokens,
+            estimated_cost_usd: usage.reported_cost_usd,
         },
     });
+    let delta = entropy::HarnessUsageDelta {
+        usage: entropy::UsageDelta {
+            chat_id: chat_id.to_string(),
+            model: usage.model,
+            turns: 1,
+            steps: 1,
+            tool_calls: usage.tool_calls as u64,
+            prompt_tokens: usage.prompt_tokens,
+            completion_tokens: usage.completion_tokens,
+            cached_tokens: usage.cached_tokens,
+            cache_write_tokens: usage.cache_write_tokens,
+            llm_ms: usage.elapsed_ms,
+            ..Default::default()
+        },
+        harness: usage.harness,
+        reported_cost_usd: usage.reported_cost_usd,
+    };
+    if delta.is_empty() {
+        return;
+    }
+    // Best-effort like the built-in engine's ledger write: stats must never fail a turn.
+    let _ = entropy::UsageStore::for_chat_store(store)
+        .record_harness_async(delta)
+        .await;
 }
