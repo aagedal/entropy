@@ -114,10 +114,17 @@ impl AppState {
             entropy::read_config_table(&EntropyConfig::project_path(&self.workspace_root))
                 .ok()
                 .flatten();
+        // What the loader actually merged from the project file: everything once trusted, only
+        // the safe split while sensitive keys are withheld (a project file that fails to parse
+        // as typed config is ignored entirely).
+        let project_applied = project
+            .as_ref()
+            .and_then(|t| entropy::applied_project_table(t, self.workspace_trust.is_untrusted()));
         let effective = self.config.to_toml_table().ok();
         let layers = SettingLayers {
             user: user.as_ref(),
             project: project.as_ref(),
+            project_applied: project_applied.as_ref(),
             effective: effective.as_ref(),
         };
         st.rows = SETTINGS
@@ -264,13 +271,17 @@ impl AppState {
                     Some("`.entropy/config.toml` still overrides it in this workspace".to_string())
                 }
                 SettingSource::Cli => Some("a CLI flag overrides it for this run".to_string()),
-                SettingSource::Session if value.is_some() && row.value != value => Some(format!(
+                SettingSource::Session
+                    if row.value != value.clone().or_else(|| desc.default_value()) =>
+                {
+                    Some(format!(
                     "this session still uses `{}` (active profile or mode)",
                     row.value
                         .as_ref()
                         .map(SettingValue::display)
                         .unwrap_or_else(|| desc.default.to_string())
-                )),
+                    ))
+                }
                 _ => None,
             };
             if let Some(note) = note {
@@ -428,6 +439,54 @@ mod tests {
                 .contains("approvals")
         );
         assert_eq!(st.rows[idx].user, None);
+    }
+
+    #[test]
+    fn reset_restores_defaults_for_show_thinking_and_reasoning_effort() {
+        let mut state = super::super::tests::test_state();
+        let (path, mut st) = settings_state(
+            &mut state,
+            "show_thinking = true\nreasoning_effort = \"high\"\n",
+        );
+        assert!(state.show_thinking);
+        assert_eq!(
+            state.connection.reasoning_effort,
+            entropy::ReasoningEffort::High
+        );
+
+        select(&mut st, "show_thinking");
+        state.reset_selected_setting(&mut st);
+        assert!(!state.show_thinking, "reset must apply the default live");
+
+        let idx = select(&mut st, "reasoning_effort");
+        state.reset_selected_setting(&mut st);
+        assert_eq!(
+            state.connection.reasoning_effort,
+            entropy::ReasoningEffort::Auto
+        );
+        assert_eq!(st.rows[idx].source, SettingSource::Default);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    }
+
+    #[test]
+    fn reset_reasoning_effort_keeps_cli_override() {
+        let mut state = super::super::tests::test_state();
+        state.cli_overrides.think = Some(entropy::ReasoningEffort::Low);
+        state.connection.reasoning_effort = entropy::ReasoningEffort::Low;
+        let (_path, mut st) = settings_state(&mut state, "reasoning_effort = \"high\"\n");
+        assert_eq!(
+            state.connection.reasoning_effort,
+            entropy::ReasoningEffort::Low
+        );
+        let idx = select(&mut st, "reasoning_effort");
+        state.reset_selected_setting(&mut st);
+        assert_eq!(
+            state.connection.reasoning_effort,
+            entropy::ReasoningEffort::Low
+        );
+        assert_eq!(st.rows[idx].source, SettingSource::Cli);
+        let (msg, _) = st.status.clone().unwrap();
+        assert!(msg.contains("CLI flag"), "{msg}");
     }
 
     #[test]

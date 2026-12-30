@@ -2905,3 +2905,36 @@ max_tokens = 0
     assert!(joined.contains("model_compaction.\"claude-*\" (max_tokens = 0)"), "{joined}");
 }
 
+
+#[test]
+fn reasoning_effort_aliases_parse_in_config_values_and_sampling_by_effort_keys() {
+    let raw = r#"
+reasoning_effort = "max"
+first_step_effort = "Minimal"
+
+[profiles.local]
+provider = "ollama"
+reasoning_effort = "none"
+
+[profiles.local.sampling_by_effort.max]
+temperature = 0.6
+
+[profiles.local.sampling_by_effort.default]
+temperature = 0.2
+
+[profiles.local.sampling_by_effort.min]
+top_p = 0.9
+"#;
+    let cfg: EntropyConfig = toml::from_str(raw).expect("aliases must not reject the config");
+    assert_eq!(cfg.reasoning_effort, Some(ReasoningEffort::XHigh));
+    assert_eq!(cfg.first_step_effort, Some(ReasoningEffort::Low));
+    let local = &cfg.profiles["local"];
+    assert_eq!(local.reasoning_effort, Some(ReasoningEffort::Off));
+    assert_eq!(local.sampling_by_effort[&ReasoningEffort::XHigh].temperature, Some(0.6));
+    assert_eq!(local.sampling_by_effort[&ReasoningEffort::Auto].temperature, Some(0.2));
+    assert_eq!(local.sampling_by_effort[&ReasoningEffort::Low].top_p, Some(0.9));
+    assert!(toml::from_str::<EntropyConfig>("reasoning_effort = \"ludicrous\"").is_err());
+    // Serialization still emits canonical names.
+    let out = toml::to_string(&cfg).unwrap();
+    assert!(out.contains("reasoning_effort = \"xhigh\""), "{out}");
+}
