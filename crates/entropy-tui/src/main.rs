@@ -11,6 +11,7 @@ mod resume;
 mod rpc;
 mod state;
 mod stdio_writer;
+mod term_status;
 mod ui;
 #[cfg(test)]
 mod tests;
@@ -2295,6 +2296,7 @@ where
     F: FnOnce() -> io::Result<()>,
 {
     let _ = execute!(out, EndSynchronizedUpdate);
+    term_status::emergency_reset(out);
     let _ = execute!(out, DisableFocusChange);
     if pop_kbd {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
@@ -2593,6 +2595,7 @@ async fn run_tui(
     // Best-effort restore every terminal mode without short-circuiting so a failure in
     // `disable_raw_mode()` never skips leaving the alternate screen or showing the cursor.
     let _ = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
+    term_status::emergency_reset(terminal.backend_mut());
     let _ = execute!(terminal.backend_mut(), DisableFocusChange);
     if KBD_ENHANCED.swap(false, Ordering::SeqCst) {
         let _ = execute!(terminal.backend_mut(), PopKeyboardEnhancementFlags);
@@ -2822,6 +2825,7 @@ async fn tui_event_loop<W: io::Write>(
     let mut osc7577 = resume::Osc7577Resume::from_env();
     let mut last_osc_key: Option<OscResumeKey> = None;
     let mut terminal_focused = true;
+    let mut attention = term_status::Tracker::default();
     let mut warm_handle: Option<tokio::task::JoinHandle<()>> = None;
     let mut warm_handle_seq: u64 = 0;
     const IDLE_WARM_AFTER: Duration = Duration::from_secs(270);
@@ -2872,6 +2876,12 @@ async fn tui_event_loop<W: io::Write>(
                 });
             }
         }
+        // Terminal attention signals (OSC 7501 status, OSC 9;4 progress, title, notifications).
+        // Written straight to the backend here, where its buffer is already flushed.
+        let _ = attention.emit(
+            terminal.backend_mut(),
+            &term_status::snapshot(&state, terminal_focused),
+        );
         if (state.busy || state.warm_seq != warm_handle_seq)
             && let Some(handle) = warm_handle.take()
         {
@@ -2987,6 +2997,7 @@ async fn tui_event_loop<W: io::Write>(
                             dirty = true;
                             if key.kind == KeyEventKind::Press {
                                 urgent_draw = true;
+                                attention.mark_seen();
                             }
                             let prev_minimal_key = state.minimal_context;
                             let prev_mcp_seq_key = state.mcp_seq;
@@ -3165,6 +3176,7 @@ async fn tui_event_loop<W: io::Write>(
                         }
                         Event::FocusGained => {
                             terminal_focused = true;
+                            attention.mark_seen();
                         }
                         _ => {}
                     }
