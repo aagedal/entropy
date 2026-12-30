@@ -1614,8 +1614,8 @@ fn welcome_crest_fractional_context_gauge_live_flair_and_steer_order() {
         .unwrap();
     assert!(state.queue_follow_up("later task"));
     assert!(state.steer_running_turn_with_images("urgent pivot", &[]));
-    assert!(state.queued_turn_items[0].0, "steer should precede follow-up");
-    assert!(!state.queued_turn_items[1].0, "follow-up should stay behind steer");
+    assert!(state.queued_turn_items[0].is_steer, "steer should precede follow-up");
+    assert!(!state.queued_turn_items[1].is_steer, "follow-up should stay behind steer");
 
     let _ = std::fs::remove_dir_all(&root);
 }

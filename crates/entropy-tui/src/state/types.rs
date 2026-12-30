@@ -1428,6 +1428,58 @@ pub struct QueuedPrompt {
     pub images: Vec<ImageAttachment>,
 }
 
+/// A mid-turn steer or follow-up shown in the queued strip while a turn is running.
+#[derive(Debug, Clone)]
+pub struct QueuedTurnItem {
+    pub is_steer: bool,
+    pub preview: String,
+    /// Full follow-up payload (`None` for steers) so "send now" can withdraw queued follow-ups
+    /// from the engine and re-send them merged into a single message.
+    pub follow_up: Option<QueuedPrompt>,
+}
+
+impl QueuedTurnItem {
+    pub fn steer(preview: String) -> Self {
+        Self {
+            is_steer: true,
+            preview,
+            follow_up: None,
+        }
+    }
+
+    pub fn follow_up(preview: String, payload: QueuedPrompt) -> Self {
+        Self {
+            is_steer: false,
+            preview,
+            follow_up: Some(payload),
+        }
+    }
+}
+
+/// Joins prompt fragments (queued follow-ups first, then the live draft) into one message,
+/// skipping blank parts and capping images at `MAX_IMAGES_PER_MESSAGE`.
+pub(crate) fn merge_queued_prompts(parts: impl IntoIterator<Item = QueuedPrompt>) -> QueuedPrompt {
+    let mut merged = QueuedPrompt {
+        text: String::new(),
+        images: Vec::new(),
+    };
+    for part in parts {
+        let text = part.text.trim();
+        if !text.is_empty() {
+            if !merged.text.is_empty() {
+                merged.text.push_str("\n\n");
+            }
+            merged.text.push_str(text);
+        }
+        for img in part.images {
+            if merged.images.len() < entropy::MAX_IMAGES_PER_MESSAGE {
+                merged.images.push(img);
+            }
+        }
+    }
+    merged
+}
+
 /// Explicit target kind for a `/provider` overlay entry so built-in auto-detect or presets
 /// never collide with identically named user profiles (e.g. `[profiles.local]`).
 #[derive(Debug, Clone, PartialEq, Eq)]

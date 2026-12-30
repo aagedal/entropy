@@ -6078,6 +6078,122 @@ mod composer_ergonomics {
         KeyEvent::new(code, modifiers)
     }
 
+    fn finish_active_turn(state: &mut AppState) {
+        state.apply_event(TuiEvent::TurnFinished {
+            project_id: state.project_id.clone(),
+            chat_id: state.chat.id.clone(),
+            turn_id: 0,
+            error: None,
+            checkpoint: None,
+            chat: None,
+        });
+    }
+
+    #[test]
+    fn send_now_stops_turn_and_merges_queued_follow_ups_with_draft() {
+        let mut state = test_state();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (stop_rx, _steer_rx, mut follow_up_rx) = state
+            .sessions
+            .begin_turn(&state.chat.id, &state.project_id)
+            .unwrap();
+        state.busy = true;
+
+        // Nothing queued and an empty composer: send-now is a no-op (does not stop the turn).
+        crate::input::handle_key_event(&mut state, key(KeyCode::Char('x'), KeyModifiers::CONTROL), &tx);
+        assert!(!*stop_rx.borrow());
+        assert!(state.queued_prompt.is_none());
+
+        assert!(state.queue_follow_up("first follow-up"));
+        assert!(state.queue_follow_up("second follow-up"));
+        assert!(state.steer_running_turn_with_images("a steer", &[]));
+        state.composer.insert_str("final words");
+
+        // `Ctrl+Enter` (kitty protocol) and `Ctrl+X` share the send-now action.
+        crate::input::handle_key_event(&mut state, key(KeyCode::Enter, KeyModifiers::CONTROL), &tx);
+        assert!(*stop_rx.borrow(), "send-now must stop the running turn like Esc");
+        assert!(state.send_now_armed);
+        assert!(state.composer.text.is_empty());
+        assert_eq!(state.composer.history.last().map(String::as_str), Some("final words"));
+        assert_eq!(state.queued_prompt.as_ref().unwrap().text, "final words");
+        // The engine still holds the follow-ups but has been told to drop them on exit.
+        assert!(follow_up_rx.try_recv().is_ok());
+
+        // Once the turn has actually ended, withdrawn follow-ups (not steers) are merged in order
+        // ahead of the draft, ready for `flush_queued_work` to send as ONE message.
+        state.sessions.end_turn(&state.chat.id);
+        finish_active_turn(&mut state);
+        assert!(!state.busy);
+        assert!(!state.send_now_armed);
+        assert!(state.queued_turn_items.is_empty());
+        assert_eq!(
+            state.queued_prompt.as_ref().unwrap().text,
+            "first follow-up\n\nsecond follow-up\n\nfinal words"
+        );
+    }
+
+    #[test]
+    fn send_now_skips_follow_ups_already_consumed_and_restores_them_when_cancelled() {
+        let mut state = test_state();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_stop_rx, _steer_rx, _follow_up_rx) = state
+            .sessions
+            .begin_turn(&state.chat.id, &state.project_id)
+            .unwrap();
+        state.busy = true;
+        assert!(state.queue_follow_up("consumed by engine"));
+        assert!(state.queue_follow_up("still queued"));
+        state.composer.insert_str("draft");
+        crate::input::handle_key_event(&mut state, key(KeyCode::Char('x'), KeyModifiers::CONTROL), &tx);
+
+        // The engine injected the first follow-up before it saw the stop (FIFO event order).
+        state.apply_event(TuiEvent::Harness {
+            turn_id: 0,
+            event: HarnessEvent::Message {
+                chat: state.chat.id.clone(),
+                message: json!({"role": "user", "content": "consumed by engine"}),
+            },
+        });
+        assert_eq!(state.queued_turn_items.len(), 1);
+
+        // Esc cancels the pending send-now message back into the composer…
+        crate::input::handle_key_event(&mut state, key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        assert!(state.queued_prompt.is_none());
+        assert_eq!(state.composer.text, "draft");
+
+        // …and the withdrawn follow-up is restored there too instead of being lost or auto-sent.
+        state.sessions.end_turn(&state.chat.id);
+        finish_active_turn(&mut state);
+        assert!(state.queued_prompt.is_none());
+        assert_eq!(state.composer.expanded_text(), "still queued\n\ndraft");
+    }
+
+    #[test]
+    fn absorb_withdrawn_follow_ups_merges_or_returns_leftovers() {
+        let item = |text: &str| {
+            QueuedTurnItem::follow_up(
+                text.into(),
+                QueuedPrompt {
+                    text: text.into(),
+                    images: Vec::new(),
+                },
+            )
+        };
+        let mut pending = Some(QueuedPrompt {
+            text: "draft".into(),
+            images: Vec::new(),
+        });
+        let items = vec![QueuedTurnItem::steer("steer".into()), item("a"), item("b")];
+        assert!(absorb_withdrawn_follow_ups(&mut pending, items).is_none());
+        assert_eq!(pending.as_ref().unwrap().text, "a\n\nb\n\ndraft");
+
+        let mut cancelled = None;
+        let leftover = absorb_withdrawn_follow_ups(&mut cancelled, vec![item("a")]).unwrap();
+        assert_eq!(leftover.text, "a");
+        assert!(cancelled.is_none());
+        assert!(absorb_withdrawn_follow_ups(&mut cancelled, vec![QueuedTurnItem::steer("s".into())]).is_none());
+    }
+
     #[test]
     fn cleared_draft_is_restored_by_up_on_empty_composer() {
         let mut state = test_state();

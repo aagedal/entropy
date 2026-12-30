@@ -952,6 +952,7 @@ pub(super) fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, state: &App
             &[
                 ("Enter", "Send prompt · mid-turn steer while busy · queue while connecting"),
                 (ALT_ENTER_LABEL, "Queue follow-up message (runs after current turn completes)"),
+                ("Ctrl+Enter / ^X", "Send now: stop turn & send queued follow-ups + draft as one message"),
                 ("Esc / Ctrl+C", "Stop turn (restores prompt to edit if no edits yet) · cancel queued"),
                 ("y / p / P / v", "Allow · session prefix · save prefix · view full command/diff"),
                 ("a / n / f / ?", "Auto-allow session · deny · deny with feedback · explain bash cmd"),

@@ -34,21 +34,24 @@ pub(crate) use helpers::{
     canonicalize_workspace_path, mutate_global_config_file, parse_mcp_command_line,
 };
 pub use threads::{BackgroundThread, ThreadStatus};
-pub(crate) use threads::{ensure_title_from_prompt, restore_queued_prompt_to_bg_draft};
+pub(crate) use threads::{
+    absorb_withdrawn_follow_ups, ensure_title_from_prompt, restore_queued_prompt_to_bg_draft,
+};
 pub use tools_inspect::{
     ParsedToolInstructions, ToolInspectState, extract_schema_params, extract_tool_instructions,
 };
 pub use tree::{build_session_tree, filtered_models, filtered_providers};
+pub(crate) use types::merge_queued_prompts;
 pub use types::{
     ActiveSubagent, AgentDetailView, ApplyEventOutcome, BashCommandStatus, CliConfigOverrides,
     CommandAction, CommandDetailView, CommandViewItem, MainAgentActivity, McpAddForm,
     McpOverlayState, McpServerDetailView, NoticeEntry, Overlay, PendingApproval,
     PendingQuestionState, PendingWorkspaceTrust, ProviderApiKeyPrompt, ProviderOption,
-    ProviderTarget, QueuedPrompt, RewindTurn, ScreenSelection, SelectionMode, SelectionPoint,
-    SlashSuggestion, StatsCostPrompt, SubagentStep, ThreadConfirmAction, ToastKind, ToolSaveTarget,
-    ToolVisibility, TrackedBashCommand, TranscriptCopyMode, TranscriptRowAction, TranscriptSearch,
-    TranscriptSelection, TuiEvent, TuiEventSink, TuiSubagentObserver, UpdateProgressState,
-    VimVisualKind, WorkspaceCapabilities, WorktreeSessionEntry,
+    ProviderTarget, QueuedPrompt, QueuedTurnItem, RewindTurn, ScreenSelection, SelectionMode,
+    SelectionPoint, SlashSuggestion, StatsCostPrompt, SubagentStep, ThreadConfirmAction, ToastKind,
+    ToolSaveTarget, ToolVisibility, TrackedBashCommand, TranscriptCopyMode, TranscriptRowAction,
+    TranscriptSearch, TranscriptSelection, TuiEvent, TuiEventSink, TuiSubagentObserver,
+    UpdateProgressState, VimVisualKind, WorkspaceCapabilities, WorktreeSessionEntry,
     compute_approval_diff_preview_with_rules, compute_approval_full_preview_with_rules,
 };
 #[cfg(test)]
@@ -205,8 +208,13 @@ pub struct AppState {
     /// Queued `/compact [focus]` entered while a turn is running; runs automatically as soon as
     /// the current turn finishes (prior to flushing any queued follow-up prompt).
     pub queued_compact: Option<Option<String>>,
-    /// Visible mid-turn queued steers (`true`) and follow-ups (`false`) shown in a persistent strip while busy.
-    pub queued_turn_items: Vec<(bool, String)>,
+    /// Set by "send now" (`Ctrl+Enter` / `Ctrl+X`): when the stopped turn finishes, any queued
+    /// follow-ups withdrawn from the engine are merged into `queued_prompt` (or restored to the
+    /// composer if that was cancelled meanwhile).
+    pub send_now_armed: bool,
+    /// Visible mid-turn queued steers and follow-ups (with follow-up payloads for "send now")
+    /// shown in a persistent strip while busy.
+    pub queued_turn_items: Vec<QueuedTurnItem>,
     pub streaming_content: String,
     /// Monotonic generation bumped whenever `streaming_content` changes via `set_streaming_delta` / `clear_streaming`.
     pub streaming_content_gen: u64,
@@ -521,6 +529,7 @@ impl AppState {
             step_started_at: None,
             queued_prompt: None,
             queued_compact: None,
+            send_now_armed: false,
             queued_turn_items: Vec::new(),
             streaming_content: String::new(),
             streaming_content_gen: 0,
@@ -2177,6 +2186,7 @@ impl AppState {
         self.pending_question = None;
         self.queued_prompt = None;
         self.queued_compact = None;
+        self.send_now_armed = false;
         self.queued_turn_items.clear();
         self.exit_transcript_copy_mode();
         self.close_transcript_search();

@@ -549,6 +549,19 @@ pub(crate) fn handle_key_event(
     // Global Ctrl shortcuts when composer is focused.
     if is_ctrl_shortcut(key.modifiers) {
         match key.code {
+            // "Send now": `Ctrl+Enter` (kitty keyboard protocol terminals only — legacy terminals
+            // send a plain `Enter`) with `Ctrl+X` as the universal fallback. While busy it stops
+            // the turn and sends queued follow-ups + the draft as one message; idle it submits.
+            KeyCode::Enter | KeyCode::Char('x') => {
+                if state.send_now() {
+                    return LoopEffect::None;
+                }
+                return handle_key_event(
+                    state,
+                    KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                    tx,
+                );
+            }
             KeyCode::Char('a') => {
                 if state.composer.text.is_empty() {
                     state.open_agents_overlay();

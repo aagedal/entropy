@@ -18,8 +18,8 @@ use super::events::{
 use super::{
     ActiveSubagent, AppState, BashCommandStatus, MAX_NOTICES, MAX_PERSISTED_CHECKPOINTS,
     MAX_SUBAGENT_STEP_OUTPUT_BYTES, NoticeEntry, Overlay, PendingApproval, PendingQuestionState,
-    QueuedPrompt, SubagentStep, TrackedBashCommand, compute_approval_diff_preview_with_rules,
-    truncate_inline,
+    QueuedPrompt, QueuedTurnItem, SubagentStep, TrackedBashCommand,
+    compute_approval_diff_preview_with_rules, truncate_inline,
 };
 
 /// Live execution status of an open thread.
@@ -79,7 +79,8 @@ pub struct BackgroundThread {
     pub pending_question: Option<PendingQuestionState>,
     pub queued_prompt: Option<QueuedPrompt>,
     pub queued_compact: Option<Option<String>>,
-    pub queued_turn_items: Vec<(bool, String)>,
+    pub send_now_armed: bool,
+    pub queued_turn_items: Vec<QueuedTurnItem>,
     pub notices: Vec<NoticeEntry>,
     pub active_subagents: HashMap<String, ActiveSubagent>,
     pub subagent_order: Vec<String>,
@@ -486,6 +487,7 @@ impl AppState {
             pending_question: self.pending_question.take(),
             queued_prompt: self.queued_prompt.take(),
             queued_compact: self.queued_compact.take(),
+            send_now_armed: std::mem::take(&mut self.send_now_armed),
             queued_turn_items: std::mem::take(&mut self.queued_turn_items),
             notices: std::mem::take(&mut self.notices),
             active_subagents: std::mem::take(&mut self.active_subagents),
@@ -548,6 +550,7 @@ impl AppState {
         self.pending_question = bg.pending_question;
         self.queued_prompt = bg.queued_prompt;
         self.queued_compact = bg.queued_compact;
+        self.send_now_armed = bg.send_now_armed;
         self.queued_turn_items = bg.queued_turn_items;
         self.notices = bg.notices;
         self.notices_gen = self.notices_gen.wrapping_add(1);
@@ -1287,6 +1290,12 @@ impl AppState {
                 }
             }
         }
+        if std::mem::take(&mut bg.send_now_armed) {
+            let items = std::mem::take(&mut bg.queued_turn_items);
+            if let Some(restored) = absorb_withdrawn_follow_ups(&mut bg.queued_prompt, items) {
+                restore_queued_prompt_to_bg_draft(bg, restored);
+            }
+        }
         bg.queued_turn_items.clear();
         bg.pending_approval = None;
         bg.approval_feedback = None;
@@ -1828,6 +1837,31 @@ pub(crate) fn ensure_title_from_prompt(chat: &mut Chat, prompt: &str) {
                 chat.title = derived;
             }
         }
+    }
+}
+
+/// Folds follow-ups that "send now" withdrew from the engine back into the pending send-now
+/// message (queued follow-ups first, in order). When that message was cancelled meanwhile,
+/// returns the withdrawn follow-ups so the caller can restore them to the composer instead.
+pub(crate) fn absorb_withdrawn_follow_ups(
+    queued_prompt: &mut Option<QueuedPrompt>,
+    items: Vec<QueuedTurnItem>,
+) -> Option<QueuedPrompt> {
+    let withdrawn: Vec<QueuedPrompt> = items
+        .into_iter()
+        .filter_map(|item| item.follow_up)
+        .collect();
+    if withdrawn.is_empty() {
+        return None;
+    }
+    match queued_prompt.take() {
+        Some(pending) => {
+            *queued_prompt = Some(super::merge_queued_prompts(
+                withdrawn.into_iter().chain(std::iter::once(pending)),
+            ));
+            None
+        }
+        None => Some(super::merge_queued_prompts(withdrawn)),
     }
 }
 
