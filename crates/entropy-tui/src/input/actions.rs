@@ -350,9 +350,10 @@ pub(crate) fn dispatch_action(
             let chat_snapshot = state.chat.clone();
             let chat_id = state.chat.id.clone();
             let workspace_seq = state.workspace_seq;
+            let spend = state.spend.clone();
             let tx = tx.clone();
             tokio::spawn(async move {
-                let res = entropy::side_chat_reply_with_masker(
+                let res = entropy::side_chat_reply_with_usage(
                     &endpoint,
                     &chat_snapshot,
                     &[],
@@ -360,6 +361,10 @@ pub(crate) fn dispatch_action(
                     Some(&masker),
                 )
                 .await
+                .map(|(reply, usage)| {
+                    spend.record_usage(&endpoint.model, &endpoint.completions_url, Some(usage));
+                    reply
+                })
                 .map_err(|e| format!("{e:#}"));
                 let _ = tx.send(TuiEvent::SideChatFinished {
                     chat_id,
@@ -965,6 +970,7 @@ pub(crate) fn dispatch_action(
             let source_chat = state.chat.clone();
             let source_chat_id = source_chat.id.clone();
             let sessions = state.sessions.clone();
+            let spend = state.spend.clone();
             let (mut stopped, _steer_rx, _follow_up_rx) =
                 match sessions.begin_turn(&source_chat_id, &state.project_id) {
                     Ok(t) => t,
@@ -1005,6 +1011,11 @@ pub(crate) fn dispatch_action(
                 };
                 let res = tokio::select! {
                     r = handoff_chat(&store, &endpoint, &source_chat, &goal) => {
+                        if let Ok(h) = &r
+                            && h.usage.is_some()
+                        {
+                            spend.record_usage(&endpoint.model, &endpoint.completions_url, h.usage);
+                        }
                         r.map(Box::new).map_err(|e| format!("{e:#}"))
                     }
                     _ = stopped.wait_for(|s| *s) => Err("Handoff cancelled.".into()),
@@ -1019,11 +1030,15 @@ pub(crate) fn dispatch_action(
             });
         }
         CommandAction::LearnMemory { focus } => {
+            if refuse_when_budget_exhausted(state, "/learn") {
+                return LoopEffect::None;
+            }
             let endpoint = state.connection.endpoint();
             let masker = crate::build_secret_masker(&state.config, &endpoint);
             let chat = state.chat.clone();
             let root = state.workspace_root.clone();
             let ws_seq = state.workspace_seq;
+            let spend = state.spend.clone();
             let tx = tx.clone();
             tokio::spawn(async move {
                 let res = entropy::distill_project_memory_with_masker(
@@ -1034,6 +1049,11 @@ pub(crate) fn dispatch_action(
                     Some(&masker),
                 )
                 .await
+                .inspect(|r| {
+                    if r.usage.is_some() {
+                        spend.record_usage(&endpoint.model, &endpoint.completions_url, r.usage);
+                    }
+                })
                 .map_err(|e| format!("{e:#}"));
                 let _ = tx.send(TuiEvent::LearnMemoryFinished {
                     seq: ws_seq,

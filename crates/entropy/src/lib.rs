@@ -112,7 +112,7 @@ pub use engine::{
     compact_chat_with_config, compact_chat_with_focus, contains_unparsed_tool_call,
     estimate_compaction_usage, handoff_chat,
     is_short_intent_without_action, normalize_inline_thinking, normalize_side_chat_history,
-    run_turn, side_chat_reply, side_chat_reply_with_masker,
+    run_turn, side_chat_reply, side_chat_reply_with_masker, side_chat_reply_with_usage,
 };
 pub use events::{DEFAULT_EVENT_LOG_CAPACITY, EventLog, SequencedEvent};
 pub use explain::{CommandExplanation, CommandRisk, explain_shell_command};

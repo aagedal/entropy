@@ -24,7 +24,9 @@ mod shell_parse;
 #[cfg(test)]
 mod tests;
 
-pub use self::guardian::{GuardianVerdict, parse_guardian_verdict, review_tool_call};
+pub use self::guardian::{
+    GuardianVerdict, parse_guardian_verdict, review_tool_call, review_tool_call_with_usage,
+};
 pub use self::safety::is_destructive_infra_or_sql_command;
 pub use self::shell_parse::{
     has_shell_metacharacters, matches_command_prefix, suggest_command_prefix,

@@ -12,7 +12,7 @@ pub use compact::{
     HandoffResult, compact_chat, compact_chat_before, compact_chat_with_config,
     estimate_compaction_usage,
     compact_chat_with_focus, handoff_chat, normalize_side_chat_history, side_chat_reply,
-    side_chat_reply_with_masker,
+    side_chat_reply_with_masker, side_chat_reply_with_usage,
 };
 pub use session::SessionManager;
 pub use sse::{

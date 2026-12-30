@@ -1832,9 +1832,19 @@ impl EntropyConfig {
             .model_pricing
             .iter()
             .filter(|(model, pricing)| {
-                global.model_pricing.get(*model).is_some_and(|g| {
-                    crate::budget::custom_pricing_undercuts(pricing, &g.to_model_pricing())
-                })
+                // Spend accounting resolves `[model_pricing]` keys exactly *or*
+                // case-insensitively (`usage_stats::lookup_custom_pricing`), so compare against
+                // every user entry the project key could shadow, not just the exact key.
+                let needle = model.trim();
+                global
+                    .model_pricing
+                    .iter()
+                    .filter(|(k, _)| {
+                        k.as_str() == model.as_str() || k.trim().eq_ignore_ascii_case(needle)
+                    })
+                    .any(|(_, g)| {
+                        crate::budget::custom_pricing_undercuts(pricing, &g.to_model_pricing())
+                    })
             })
             .map(|(model, _)| model.clone())
             .collect();

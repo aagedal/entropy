@@ -1152,7 +1152,12 @@ where
                             write_err(&writer, req_id, "model connection is not ready").await;
                             continue;
                         }
+                        if spend.is_exhausted() {
+                            write_err(&writer, req_id, spend.halt_message()).await;
+                            continue;
+                        }
                         pending_async_ops += 1;
+                        let spend = spend.clone();
                         let endpoint = cfg.connection.endpoint_for_config(&cfg.config);
                         let masker = crate::build_secret_masker(&cfg.config, &endpoint);
                         let chat_snapshot = chat.clone();
@@ -1193,7 +1198,10 @@ where
                                 req_id: Some(req_id.clone()),
                             };
                             let res = tokio::select! {
-                                r = entropy::side_chat_reply_with_masker(&endpoint, &chat_snapshot, &history, &q, Some(&masker)) => Some(r),
+                                r = entropy::side_chat_reply_with_usage(&endpoint, &chat_snapshot, &history, &q, Some(&masker)) => Some(r.map(|(answer, usage)| {
+                                    spend.record_usage(&endpoint.model, &endpoint.completions_url, Some(usage));
+                                    answer
+                                })),
                                 _ = async {
                                     while !*cancel_rx.borrow() {
                                         if cancel_rx.changed().await.is_err() {

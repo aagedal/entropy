@@ -106,13 +106,28 @@ pub async fn review_tool_call(
     workspace_root: &Path,
     sandbox_active: bool,
 ) -> GuardianVerdict {
+    review_tool_call_with_usage(endpoint, call_name, raw_args, workspace_root, sandbox_active)
+        .await
+        .0
+}
+
+/// Like [`review_tool_call`], also returning the estimated token usage of the review request
+/// (`None` when no model request completed) for spending-cap accounting.
+pub async fn review_tool_call_with_usage(
+    endpoint: &ModelEndpoint,
+    call_name: &str,
+    raw_args: &str,
+    workspace_root: &Path,
+    sandbox_active: bool,
+) -> (GuardianVerdict, Option<crate::engine::TokenUsage>) {
     let trimmed_args = raw_args.trim();
     if trimmed_args.chars().count() > GUARDIAN_MAX_ARGS_CHARS {
-        return GuardianVerdict::Escalate {
+        let verdict = GuardianVerdict::Escalate {
             reason: format!(
                 "tool arguments exceed {GUARDIAN_MAX_ARGS_CHARS}-char automated Guardian review limit"
             ),
         };
+        return (verdict, None);
     }
 
     let system_prompt = "You are a strict security approval reviewer for a local coding agent.\n\
@@ -158,13 +173,22 @@ pub async fn review_tool_call(
         None,
     );
     match tokio::time::timeout(GUARDIAN_TIMEOUT, fut).await {
-        Ok(Ok(reply)) => parse_guardian_verdict(&reply),
-        Ok(Err(err)) => GuardianVerdict::Escalate {
-            reason: format!("guardian request failed ({})", clip(&err.to_string(), 80)),
-        },
-        Err(_) => GuardianVerdict::Escalate {
-            reason: "guardian review timed out".into(),
-        },
+        Ok(Ok(reply)) => {
+            let usage = crate::engine::TokenUsage::estimate_text(system_prompt, &details, &reply);
+            (parse_guardian_verdict(&reply), Some(usage))
+        }
+        Ok(Err(err)) => {
+            let verdict = GuardianVerdict::Escalate {
+                reason: format!("guardian request failed ({})", clip(&err.to_string(), 80)),
+            };
+            (verdict, None)
+        }
+        Err(_) => {
+            let verdict = GuardianVerdict::Escalate {
+                reason: "guardian review timed out".into(),
+            };
+            (verdict, None)
+        }
     }
 }
 

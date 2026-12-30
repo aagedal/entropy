@@ -668,6 +668,26 @@ fn emit_budget_notices(spend: &crate::budget::SpendTracker, sink: &dyn EventSink
     }
 }
 
+/// Charges a finished compaction summary against the `[budget]` spending cap.
+///
+/// Every compaction summary that is actually produced by the model (synchronous Stage 2, an
+/// early-reaped background task, or a background task awaited inline at the hard threshold)
+/// must pass through here exactly once. Must be called while `chat.compaction` is still the
+/// checkpoint preceding `split_index` (i.e. before the summary is spliced in).
+fn charge_compaction_summary(
+    cfg: &TurnConfig,
+    sink: &dyn EventSink,
+    chat: &Chat,
+    split_index: usize,
+    summary: &str,
+) {
+    if let Some(spend) = cfg.spend.as_ref() {
+        let usage = super::compact::estimate_pending_compaction_usage(chat, split_index, summary);
+        spend.record_usage(&cfg.endpoint.model, &cfg.endpoint.completions_url, Some(usage));
+        emit_budget_notices(spend, sink, &chat.id);
+    }
+}
+
 /// Executes a synchronous Stage 2 compaction plan (with `PreCompact` hook, cancellation handling,
 /// extractive fallback, read/instruction cache invalidation, persistence, and post-compaction
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -742,15 +762,7 @@ async fn execute_stage2_compaction(
     };
     let summary = match compact_res {
         Ok(s) => {
-            if let Some(spend) = cfg.spend.as_ref() {
-                let usage = super::compact::estimate_pending_compaction_usage(
-                    chat,
-                    plan.split_index,
-                    &s,
-                );
-                spend.record_usage(&cfg.endpoint.model, &cfg.endpoint.completions_url, Some(usage));
-                emit_budget_notices(spend, sink.as_ref(), &chat.id);
-            }
+            charge_compaction_summary(cfg, sink.as_ref(), chat, plan.split_index, &s);
             s
         }
         Err(err) => {
@@ -1390,20 +1402,12 @@ async fn run_turn_inner(
         {
             match handle.await {
                 Ok(Ok(summary)) => {
-                    if let Some(spend) = cfg.spend.as_ref()
-                        && let Some(split) = bg_compact
-                            .as_ref()
-                            .and_then(PendingBackgroundCompaction::plan_split_index)
+                    // Charged here; the later `Ready` splice path must not charge again.
+                    if let Some(split) = bg_compact
+                        .as_ref()
+                        .and_then(PendingBackgroundCompaction::plan_split_index)
                     {
-                        let usage = super::compact::estimate_pending_compaction_usage(
-                            chat, split, &summary,
-                        );
-                        spend.record_usage(
-                            &cfg.endpoint.model,
-                            &cfg.endpoint.completions_url,
-                            Some(usage),
-                        );
-                        emit_budget_notices(spend, sink.as_ref(), &chat.id);
+                        charge_compaction_summary(&cfg, sink.as_ref(), chat, split, &summary);
                     }
                     if let Some(pending) = bg_compact.as_mut() {
                         pending.mark_ready(summary);
@@ -1459,10 +1463,20 @@ async fn run_turn_inner(
                     bg_compact.take().and_then(PendingBackgroundCompaction::into_parts)
             {
                 let bg_res = match bg_state {
+                    // Already charged when the finished task was reaped.
                     BackgroundCompactionState::Ready(summary) => Some(summary),
                     BackgroundCompactionState::Running(mut handle) => tokio::select! {
                         r = &mut handle => match r {
-                            Ok(Ok(summary)) => Some(summary),
+                            Ok(Ok(summary)) => {
+                                charge_compaction_summary(
+                                    &cfg,
+                                    sink.as_ref(),
+                                    chat,
+                                    plan.split_index,
+                                    &summary,
+                                );
+                                Some(summary)
+                            }
                             Ok(Err(err)) => {
                                 tracing::warn!(chat = %chat.id, error = %err, "background compaction failed; falling back");
                                 bg_compact_backoff_until_step = step.saturating_add(3);
@@ -4072,14 +4086,27 @@ async fn authorize_call(
                         ),
                     });
                 }
+            } else if let Some(guardian_ep) = &cfg.guardian_endpoint
+                && cfg.spend.as_ref().is_some_and(|s| s.is_exhausted())
+                && !crate::models::is_local_url(&guardian_ep.completions_url)
+            {
+                // Spending cap reached: never spend more on an automated review; fail closed
+                // to the human prompt instead.
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat_id.to_string(),
+                    text: format!(
+                        "Skipped Guardian review of `{}` (session spending cap reached); human approval required.",
+                        call.name
+                    ),
+                });
             } else if let Some(guardian_ep) = &cfg.guardian_endpoint {
                 let sandbox_active = cfg.approval_rules.sandbox_enforces_path_rules;
-                let verdict = tokio::select! {
+                let (verdict, usage) = tokio::select! {
                     biased;
                     _ = crate::wait_cancelled(stopped) => {
                         return Err(NOT_RUN.to_string());
                     }
-                    v = crate::approval::review_tool_call(
+                    v = crate::approval::review_tool_call_with_usage(
                         guardian_ep,
                         &call.name,
                         &call.arguments,
@@ -4087,6 +4114,12 @@ async fn authorize_call(
                         sandbox_active,
                     ) => v,
                 };
+                if let Some(spend) = cfg.spend.as_ref()
+                    && usage.is_some()
+                {
+                    spend.record_usage(&guardian_ep.model, &guardian_ep.completions_url, usage);
+                    emit_budget_notices(spend, sink, chat_id);
+                }
                 match verdict {
                     crate::approval::GuardianVerdict::Allow { reason } => {
                         sink.emit(HarnessEvent::Notice {

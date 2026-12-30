@@ -90,10 +90,37 @@ pub fn custom_pricing_undercuts(custom: &CustomModelPricing, reference: &ModelPr
     base_cheaper || tier_cheaper
 }
 
-/// Parses a user-supplied USD amount (`"5"`, `"$2.50"`, `"0,75"`). Returns `None` when invalid.
+/// Parses a user-supplied USD amount (`"5"`, `"$2.50"`, `"0,75"`, `"1,000"`, `"1,000.50"`).
+/// Returns `None` when invalid or ambiguous.
+///
+/// A `,` is a thousands separator when it forms valid digit groups (`1,000`, `12,345,678`, or
+/// any grouping followed by a `.` decimal part), and otherwise a decimal mark when it appears
+/// once (`0,75`, `1,5`). Anything else (`1,2,3`, `1.000,50`) is rejected rather than guessed.
 pub fn parse_usd(raw: &str) -> Option<f64> {
-    let cleaned = raw.trim().trim_start_matches('$').trim().replace(',', ".");
-    let v: f64 = cleaned.parse().ok()?;
+    let cleaned = raw.trim().trim_start_matches('$').trim();
+    let normalized = if !cleaned.contains(',') {
+        cleaned.to_string()
+    } else {
+        let (int_part, frac_part) = match cleaned.split_once('.') {
+            Some((i, f)) => (i, Some(f)),
+            None => (cleaned, None),
+        };
+        let groups: Vec<&str> = int_part.split(',').collect();
+        let is_thousands = groups[0].len() <= 3
+            && !groups[0].is_empty()
+            && !groups[0].starts_with('0')
+            && groups.iter().all(|g| g.bytes().all(|b| b.is_ascii_digit()))
+            && groups[1..].iter().all(|g| g.len() == 3);
+        match frac_part {
+            Some(f) if is_thousands => format!("{}.{f}", groups.concat()),
+            // Commas before a `.` that aren't thousands groups (e.g. `1.000,50`) are ambiguous.
+            Some(_) => return None,
+            None if is_thousands => groups.concat(),
+            None if groups.len() == 2 => format!("{}.{}", groups[0], groups[1]),
+            None => return None,
+        }
+    };
+    let v: f64 = normalized.parse().ok()?;
     (v.is_finite() && v >= 0.0).then_some(v)
 }
 
@@ -491,6 +518,14 @@ mod tests {
         );
         assert_eq!(parse_usd("$2.50"), Some(2.5));
         assert_eq!(parse_usd("0,75"), Some(0.75));
+        assert_eq!(parse_usd("1,5"), Some(1.5));
+        assert_eq!(parse_usd("0,750"), Some(0.75));
+        assert_eq!(parse_usd("1,000"), Some(1000.0));
+        assert_eq!(parse_usd("$12,345,678"), Some(12_345_678.0));
+        assert_eq!(parse_usd("1,000.50"), Some(1000.5));
+        assert_eq!(parse_usd("1,2,3"), None);
+        assert_eq!(parse_usd("1.000,50"), None);
+        assert_eq!(parse_usd("1,00.5"), None);
         assert_eq!(parse_usd(" 5 "), Some(5.0));
         assert_eq!(parse_usd("-1"), None);
         assert_eq!(parse_usd("abc"), None);
@@ -591,6 +626,23 @@ mod tests {
         assert_eq!(t.snapshot().level(), BudgetLevel::Unlimited);
         assert!(t.take_notices().is_empty());
         assert_eq!(t.snapshot().short_label(), "$2.10");
+    }
+
+    #[test]
+    fn estimated_text_requests_are_priced_against_the_cap() {
+        // Side requests (`/btw`, `/learn`, Guardian) don't report usage; their estimate must
+        // still produce a non-zero priced charge on a cloud endpoint.
+        let usage = TokenUsage::estimate_text(&"s".repeat(4_000), &"u".repeat(4_000), "reply");
+        assert_eq!(usage.prompt_tokens, 2_016);
+        assert_eq!(usage.completion_tokens, 2);
+        let t = SpendTracker::new(Some(5.0), &[]);
+        let cost = t.record_usage(
+            "claude-sonnet-4-5",
+            "https://api.anthropic.com/v1/messages",
+            Some(usage),
+        );
+        assert!(cost > 0.0);
+        assert_eq!(t.snapshot().priced_calls, 1);
     }
 
     #[test]
