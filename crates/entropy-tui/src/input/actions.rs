@@ -1063,6 +1063,9 @@ pub(crate) fn dispatch_action(
         }
         CommandAction::CommitSplit { focus } => start_commit_split(state, focus, tx),
         CommandAction::SuggestChatTitle => {
+            if refuse_when_budget_exhausted(state, "/title") {
+                return LoopEffect::None;
+            }
             let endpoint = state.connection.endpoint();
             let title_ep = state
                 .config
@@ -1073,10 +1076,15 @@ pub(crate) fn dispatch_action(
                 .mask(&entropy::workflows::chat_title_digest(&state.chat, 2_000))
                 .into_owned();
             let chat_id = state.chat.id.clone();
+            let spend = state.spend.clone();
             let tx = tx.clone();
             tokio::spawn(async move {
                 let result = entropy::workflows::suggest_chat_title(&title_ep, &digest)
                     .await
+                    .map(|(title, usage)| {
+                        spend.record_usage(&title_ep.model, &title_ep.completions_url, Some(usage));
+                        title
+                    })
                     .map_err(|e| format!("{e:#}"));
                 let _ = tx.send(TuiEvent::ChatTitleSuggested { chat_id, result });
             });

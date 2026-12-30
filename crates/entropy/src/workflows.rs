@@ -236,11 +236,20 @@ pub fn chat_title_digest(chat: &Chat, max_chars: usize) -> String {
 
 /// Asks `endpoint` (tool-free, short completion) for a concise session title from a
 /// [`chat_title_digest`]. The caller is responsible for masking secrets in `digest`.
-pub async fn suggest_chat_title(endpoint: &ModelEndpoint, digest: &str) -> anyhow::Result<String> {
+///
+/// Also returns an estimate of the request's token usage (the text API reports none) so callers
+/// can charge it against the session spending cap.
+pub async fn suggest_chat_title(
+    endpoint: &ModelEndpoint,
+    digest: &str,
+) -> anyhow::Result<(String, crate::TokenUsage)> {
     let system = "Write a short, specific title (3-7 words, max 60 characters) for this coding session. Use sentence case, no quotes, no trailing period, no markdown. Return only the title.";
     let client = crate::wire::short_http_client_for_endpoint(endpoint);
     let raw = crate::wire::complete_text(&client, endpoint, system, digest, 48, Some(0.2)).await?;
-    sanitize_chat_title(&raw).ok_or_else(|| anyhow::anyhow!("The model returned an empty title."))
+    let usage = crate::TokenUsage::estimate_text(system, digest, &raw);
+    let title =
+        sanitize_chat_title(&raw).ok_or_else(|| anyhow::anyhow!("The model returned an empty title."))?;
+    Ok((title, usage))
 }
 
 #[cfg(test)]
