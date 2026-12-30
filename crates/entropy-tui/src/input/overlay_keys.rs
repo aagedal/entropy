@@ -4157,7 +4157,15 @@ fn handle_settings_key(
                 None => {}
             }
         }
-        KeyCode::Char(' ') => state.cycle_selected_setting(st, true),
+        // Space edits only with an empty search; otherwise it is part of a multi-word query
+        // (`web search`) and must never silently change (and save) the highlighted setting.
+        KeyCode::Char(' ') if st.filter.is_empty() => state.cycle_selected_setting(st, true),
+        KeyCode::Char(' ') => {
+            if !st.filter.ends_with(' ') {
+                st.filter.push(' ');
+            }
+            st.selected = 0;
+        }
         KeyCode::Delete => state.reset_selected_setting(st),
         KeyCode::Backspace => {
             pop_grapheme(&mut st.filter);

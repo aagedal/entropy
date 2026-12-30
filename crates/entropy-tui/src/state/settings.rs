@@ -180,7 +180,7 @@ impl AppState {
             }
             "vim_composer" => Bool(self.vim_composer_enabled),
             "show_thinking" => Bool(self.show_thinking),
-            "expand_tools" => Bool(self.expand_tools),
+            "transcript_verbosity" => Str(self.transcript_verbosity().as_str().to_string()),
             "persistent_shell" => Bool(self.persistent_shell),
             "show_files_sidebar" => Bool(self.files_sidebar_enabled),
             "post_edit_check" => Str(self
@@ -224,6 +224,12 @@ impl AppState {
             WorkspaceTrustStore::default_path()
         };
         let reload = self.reload_global_config_from(&path, trust_path.as_deref());
+        // Reload only re-applies verbosity keys that are present, so a reset (key removed)
+        // must restore the resolved default explicitly.
+        if desc.key == "transcript_verbosity" && value.is_none() && reload.is_ok() {
+            let verbosity = super::TranscriptVerbosity::from_config(None, self.config.expand_tools);
+            self.set_transcript_verbosity(verbosity);
+        }
         self.refresh_settings_rows(st);
 
         let what = match &value {
@@ -528,8 +534,17 @@ mod tests {
         );
         assert!(screen.contains("Ctrl+E $EDITOR"), "footer hints");
 
-        // Space toggles and persists, keeping the file's comment.
+        // With a search active, Space is part of the query and never edits the setting.
         press(&mut state, KeyCode::Char(' '), KeyModifiers::NONE);
+        assert!(!state.vim_composer_enabled);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "# keep me\n");
+        let Some(Overlay::Settings(st)) = state.overlay.as_ref() else {
+            panic!("settings overlay should stay open");
+        };
+        assert_eq!(st.filter, "vim ");
+
+        // Enter toggles and persists, keeping the file's comment.
+        press(&mut state, KeyCode::Enter, KeyModifiers::NONE);
         assert!(state.vim_composer_enabled);
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(
