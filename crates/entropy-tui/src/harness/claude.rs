@@ -303,6 +303,29 @@ fn claude_effort_arg(effort: ReasoningEffort) -> Option<&'static str> {
     }
 }
 
+/// Picks the main model's `contextWindow` from a `result` event's `modelUsage` map: the entry
+/// matching the `system/init` model, else the one with the most input (subagents and helper
+/// models like Haiku appear as extra entries).
+fn result_context_window(ev: &Value, init_model: Option<&str>) -> Option<u64> {
+    let mu = ev["modelUsage"].as_object()?;
+    let win = |v: &Value| v["contextWindow"].as_u64().filter(|&w| w > 0);
+    if let Some(m) = init_model
+        && let Some(w) = mu.get(m).and_then(win)
+    {
+        return Some(w);
+    }
+    mu.values()
+        .filter_map(|v| {
+            let input = ["inputTokens", "cacheReadInputTokens", "cacheCreationInputTokens"]
+                .iter()
+                .map(|k| v[*k].as_u64().unwrap_or(0))
+                .sum::<u64>();
+            win(v).map(|w| (input, w))
+        })
+        .max_by_key(|&(input, _)| input)
+        .map(|(_, w)| w)
+}
+
 /// Runs a single user turn through the native Claude Code CLI in bidirectional `stream-json` mode.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_claude_turn(
@@ -410,16 +433,26 @@ pub(crate) async fn run_claude_turn(
     let mut completed_tools: HashMap<String, bool> = HashMap::new();
     let mut tool_calls_count: usize = 0;
     let mut last_final_text: Option<String> = None;
+    // Per-turn billing totals (summed across every API call in the turn; overridden by the
+    // authoritative cumulative `result.usage` when it arrives).
     let mut prompt_tokens: u64 = 0;
     let mut completion_tokens: u64 = 0;
     let mut cached_tokens: u64 = 0;
     let mut cache_write_tokens: u64 = 0;
+    // Context occupancy of the most recent main-agent API call (input incl. cache + output so
+    // far). This — not the cumulative turn total — is what fills the context window.
+    let mut ctx_input: u64 = 0;
+    let mut ctx_output: u64 = 0;
+    let mut ctx_cached: u64 = 0;
+    let mut ctx_cache_write: u64 = 0;
+    let mut init_model: Option<String> = None;
     let mut total_cost_usd: Option<f64> = None;
     let mut context_window: u64 = DEFAULT_EXTERNAL_CONTEXT_WINDOW;
     let mut cancel_sent = false;
     let mut result_error: Option<String> = None;
     let mut io_error: Option<anyhow::Error> = None;
     let mut saw_result = false;
+    let mut last_main_usage: Option<Value> = None;
 
     loop {
         let next_line = tokio::select! {
@@ -490,10 +523,11 @@ pub(crate) async fn run_claude_turn(
         match ev["type"].as_str().unwrap_or("") {
             "system" => {
                 if ev["subtype"].as_str() == Some("init") {
-                    if let Some(model) = ev["model"].as_str()
-                        && let Some(ctx) = entropy::infer_context_window(model)
-                    {
-                        context_window = ctx;
+                    if let Some(model) = ev["model"].as_str() {
+                        init_model = Some(model.to_string());
+                        if let Some(ctx) = entropy::infer_context_window(model) {
+                            context_window = ctx;
+                        }
                     }
                     let discovered = parse_claude_init_tools(&ev);
                     if !discovered.is_empty() {
@@ -530,7 +564,9 @@ pub(crate) async fn run_claude_turn(
                             _ => {}
                         }
                     }
-                    "message_start" => {
+                    // Subagent (Task) API calls carry a `parent_tool_use_id`; their usage is
+                    // billed (and lands in `result.usage`) but does not occupy the main context.
+                    "message_start" if ev["parent_tool_use_id"].is_null() => {
                         let u = &inner["message"]["usage"];
                         if let Some(inp) = u["input_tokens"].as_u64() {
                             let cache_read = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
@@ -538,26 +574,45 @@ pub(crate) async fn run_claude_turn(
                                 u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
                             let total_in = inp.saturating_add(cache_read).saturating_add(cache_create);
                             if total_in > 0 {
-                                prompt_tokens = total_in;
-                                cached_tokens = cache_read;
-                                cache_write_tokens = cache_create;
+                                ctx_input = total_in;
+                                ctx_output = u["output_tokens"].as_u64().unwrap_or(0);
+                                ctx_cached = cache_read;
+                                ctx_cache_write = cache_create;
+                                prompt_tokens = prompt_tokens.saturating_add(total_in);
+                                cached_tokens = cached_tokens.saturating_add(cache_read);
+                                cache_write_tokens = cache_write_tokens.saturating_add(cache_create);
+                                completion_tokens = completion_tokens.saturating_add(ctx_output);
                                 sink.emit(HarnessEvent::Usage {
                                     chat: chat.id.clone(),
-                                    used: total_in,
+                                    used: ctx_input.saturating_add(ctx_output),
                                     size: context_window,
-                                    prompt: total_in,
-                                    completion: completion_tokens,
-                                    cached: cache_read,
-                                    cache_write: cache_create,
+                                    prompt: ctx_input,
+                                    completion: ctx_output,
+                                    cached: ctx_cached,
+                                    cache_write: ctx_cache_write,
                                     estimated: false,
                                 });
                             }
+                        }
+                    }
+                    // `message_delta.usage.output_tokens` is cumulative for the current message.
+                    "message_delta" if ev["parent_tool_use_id"].is_null() => {
+                        if let Some(out) = inner["usage"]["output_tokens"].as_u64()
+                            && out > ctx_output
+                        {
+                            completion_tokens = completion_tokens.saturating_add(out - ctx_output);
+                            ctx_output = out;
                         }
                     }
                     _ => {}
                 }
             }
             "assistant" => {
+                if ev["parent_tool_use_id"].is_null()
+                    && ev["message"]["usage"].is_object()
+                {
+                    last_main_usage = Some(ev["message"]["usage"].clone());
+                }
                 let blocks = ev["message"]["content"].as_array();
                 let mut text_parts = Vec::new();
                 let mut think_parts = Vec::new();
@@ -720,26 +775,36 @@ pub(crate) async fn run_claude_turn(
             }
             "result" => {
                 saw_result = true;
+                // `result.usage` is the cumulative total over every API call of the turn (incl.
+                // subagents): authoritative for billing, but not the context occupancy.
                 if let Some(u) = ev.get("usage").and_then(Value::as_object) {
-                    let inp = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-                    let cr = u
-                        .get("cache_read_input_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    let cw = u
-                        .get("cache_creation_input_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    let out = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
-                    let tot_in = inp.saturating_add(cr).saturating_add(cw);
-                    if tot_in > 0 {
+                    let get = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+                    let cr = get("cache_read_input_tokens");
+                    let cw = get("cache_creation_input_tokens");
+                    let tot_in = get("input_tokens").saturating_add(cr).saturating_add(cw);
+                    let out = get("output_tokens");
+                    if tot_in > 0 || out > 0 {
                         prompt_tokens = tot_in;
-                    }
-                    if out > 0 {
                         completion_tokens = out;
+                        cached_tokens = cr;
+                        cache_write_tokens = cw;
                     }
-                    cached_tokens = cr;
-                    cache_write_tokens = cw;
+                }
+                if let Some(win) = result_context_window(&ev, init_model.as_deref()) {
+                    context_window = win;
+                }
+                // Without partial-message stream events, fall back to the final assistant
+                // message's per-call usage for the context gauge.
+                if ctx_input == 0
+                    && let Some(u) = last_main_usage.as_ref()
+                {
+                    let get = |k: &str| u[k].as_u64().unwrap_or(0);
+                    ctx_cached = get("cache_read_input_tokens");
+                    ctx_cache_write = get("cache_creation_input_tokens");
+                    ctx_input = get("input_tokens")
+                        .saturating_add(ctx_cached)
+                        .saturating_add(ctx_cache_write);
+                    ctx_output = get("output_tokens");
                 }
                 if let Some(cost) = ev["total_cost_usd"].as_f64() {
                     total_cost_usd = Some(cost);
@@ -805,15 +870,15 @@ pub(crate) async fn run_claude_turn(
         );
     }
 
-    if prompt_tokens > 0 {
+    if ctx_input > 0 {
         sink.emit(HarnessEvent::Usage {
             chat: chat.id.clone(),
-            used: prompt_tokens,
+            used: ctx_input.saturating_add(ctx_output),
             size: context_window,
-            prompt: prompt_tokens,
-            completion: completion_tokens,
-            cached: cached_tokens,
-            cache_write: cache_write_tokens,
+            prompt: ctx_input,
+            completion: ctx_output,
+            cached: ctx_cached,
+            cache_write: ctx_cache_write,
             estimated: false,
         });
     }

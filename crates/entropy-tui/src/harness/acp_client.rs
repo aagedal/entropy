@@ -345,6 +345,9 @@ pub(crate) struct AcpClientProcess {
     /// Set once the transport is desynchronized (timeout, cancel mid-RPC, EOF, line overflow, or
     /// cancel-grace force-kill) so warm-pool callers evict the process immediately.
     tainted: bool,
+    /// Last cumulative `usage_update.cost.amount` seen per session, so each turn reports only
+    /// its own cost delta.
+    last_session_cost: Option<(String, f64)>,
 }
 
 impl Drop for AcpClientProcess {
@@ -427,6 +430,7 @@ impl AcpClientProcess {
             session_result: Value::Null,
             advertised_commands: Vec::new(),
             tainted: false,
+            last_session_cost: None,
         };
         proc.initialize().await?;
         Ok(proc)
@@ -686,6 +690,11 @@ impl AcpClientProcess {
         _follow_up_rx: mpsc::UnboundedReceiver<Value>,
     ) -> anyhow::Result<()> {
         let started = Instant::now();
+        let prior_session = chat
+            .external_session
+            .as_ref()
+            .filter(|s| s.kind == ExternalHarnessKind::Acp)
+            .map(|s| s.session_id.clone());
         let session_id = self.ensure_session(req, chat, &mut stopped).await?;
 
         // Apply optional model / plan-mode changes best-effort; still propagate transport/timeout
@@ -780,8 +789,19 @@ impl AcpClientProcess {
             std::collections::HashSet::new();
         let mut cancel_sent = false;
         let mut cancel_deadline: Option<tokio::time::Instant> = None;
-        let mut usage_used: u64 = 0;
         let mut usage_size: u64 = DEFAULT_EXTERNAL_CONTEXT_WINDOW;
+        // Billing totals from the (optional) `usage` field of the `session/prompt` response;
+        // `usage_update.used` is context occupancy and must not be booked as billed tokens.
+        let mut turn_usage: Option<Value> = None;
+        let cost_baseline = self
+            .last_session_cost
+            .as_ref()
+            .filter(|(sid, _)| *sid == session_id)
+            .map(|(_, c)| *c)
+            // A brand-new session starts at zero; a resumed one on a fresh process has an
+            // unknown baseline, so its first turn's cost delta is not reported.
+            .or_else(|| (prior_session.as_deref() != Some(session_id.as_str())).then_some(0.0));
+        let mut session_cost: Option<f64> = None;
 
         let mut turn_error: Option<String> = None;
 
@@ -888,6 +908,9 @@ impl AcpClientProcess {
                     // warm process so the pool evicts it instead of desynchronizing next turn.
                     if !pending_steer_ids.is_empty() {
                         self.tainted = true;
+                    }
+                    if let Some(u) = msg["result"].get("usage").filter(|u| u.is_object()) {
+                        turn_usage = Some(u.clone());
                     }
                     if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
                         let emsg = err["message"].as_str().unwrap_or("ACP prompt error");
@@ -1123,8 +1146,10 @@ impl AcpClientProcess {
                             .as_u64()
                             .filter(|&s| s > 0)
                             .unwrap_or(usage_size);
-                        usage_used = used;
                         usage_size = size;
+                        if let Some(amount) = update["cost"]["amount"].as_f64() {
+                            session_cost = Some(amount);
+                        }
                         sink.emit(HarnessEvent::Usage {
                             chat: chat.id.clone(),
                             used,
@@ -1169,16 +1194,28 @@ impl AcpClientProcess {
             );
         }
 
+        let get = |k: &str| {
+            turn_usage
+                .as_ref()
+                .and_then(|u| u[k].as_u64())
+                .unwrap_or(0)
+        };
+        let turn_cost = session_cost
+            .zip(cost_baseline)
+            .map(|(c, base)| (c - base).max(0.0));
+        if let Some(c) = session_cost {
+            self.last_session_cost = Some((session_id.clone(), c));
+        }
         emit_turn_metrics(
             sink,
             &chat.id,
             started.elapsed().as_millis() as u64,
             tool_calls_count,
-            usage_used,
-            0,
-            0,
-            0,
-            None,
+            get("inputTokens"),
+            get("outputTokens").saturating_add(get("thoughtTokens")),
+            get("cachedReadTokens"),
+            get("cachedWriteTokens"),
+            turn_cost,
         );
         persist_external_chat(
             &req.store,

@@ -658,6 +658,9 @@ impl CodexClientProcess {
         let mut cached_tokens: u64 = 0;
         let mut cache_write_tokens: u64 = 0;
         let mut context_window: u64 = DEFAULT_EXTERNAL_CONTEXT_WINDOW;
+        // Thread-cumulative `total.totalTokens` of the previous update, so a re-sent snapshot
+        // (e.g. alongside a rate-limit refresh) is not summed into this turn's totals twice.
+        let mut last_seen_total: Option<u64> = None;
         let mut cancel_sent = false;
         let mut interrupt_sent = false;
         let mut cancel_deadline: Option<tokio::time::Instant> = None;
@@ -1011,10 +1014,16 @@ impl CodexClientProcess {
                         .as_u64()
                         .filter(|&t| t > 0)
                         .unwrap_or_else(|| inp.saturating_add(out));
-                    prompt_tokens = inp;
-                    completion_tokens = out;
-                    cached_tokens = cached;
-                    cache_write_tokens = cw;
+                    // `last` covers one model call; a turn with tool use makes several, so the
+                    // turn's billing totals are the sum over distinct updates.
+                    let total = tu["total"]["totalTokens"].as_u64();
+                    if total.is_none() || total != last_seen_total {
+                        last_seen_total = total;
+                        prompt_tokens = prompt_tokens.saturating_add(inp);
+                        completion_tokens = completion_tokens.saturating_add(out);
+                        cached_tokens = cached_tokens.saturating_add(cached);
+                        cache_write_tokens = cache_write_tokens.saturating_add(cw);
+                    }
                     sink.emit(HarnessEvent::Usage {
                         chat: chat.id.clone(),
                         used,
