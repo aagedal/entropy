@@ -1310,8 +1310,17 @@ async fn handle_client_message(
 
             // Expand built-in `/init [focus]` into its AGENTS.md generation prompt (takes precedence
             // over a same-named skill, matching the TUI), else `/skill_name [args]` from SKILL.md.
-            if let Some(expanded) = expand_acp_init_prompt(prompt_text.trim(), &sess.cwd) {
-                prompt_text = expanded;
+            let init_edits_allowed = sess.mode != "plan" && sess.capabilities.edits;
+            if let Some(expanded) =
+                expand_acp_init_prompt(prompt_text.trim(), &sess.cwd, init_edits_allowed)
+            {
+                match expanded {
+                    Ok(expanded) => prompt_text = expanded,
+                    Err(msg) => {
+                        write_rpc_error(writer, Some(req_id), JSONRPC_INVALID_PARAMS, msg).await;
+                        return;
+                    }
+                }
             } else if let Some(expanded) = expand_acp_skill_prompt(prompt_text.trim(), &sess.skills)
             {
                 prompt_text = expanded;

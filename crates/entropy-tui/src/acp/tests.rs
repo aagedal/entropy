@@ -3512,12 +3512,20 @@ fn acp_init_expands_to_agents_md_prompt() {
     let dir = std::env::temp_dir().join(format!("entropy-acp-init-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    assert!(commands::expand_acp_init_prompt("/review", &dir).is_none());
-    assert!(commands::expand_acp_init_prompt("init", &dir).is_none());
-    let fresh = commands::expand_acp_init_prompt("/init", &dir).unwrap();
+    assert!(commands::expand_acp_init_prompt("/review", &dir, true).is_none());
+    assert!(commands::expand_acp_init_prompt("init", &dir, true).is_none());
+    // Plan mode / `--no-edits` must refuse here too: this path runs for prompts with images,
+    // where `try_handle_acp_slash_command` (and its refusal) is skipped.
+    assert_eq!(
+        commands::expand_acp_init_prompt("/init focus", &dir, false),
+        Some(Err(commands::ACP_INIT_EDITS_DISABLED))
+    );
+    let fresh = commands::expand_acp_init_prompt("/init", &dir, true).unwrap().unwrap();
     assert!(fresh.contains("Create a new `AGENTS.md`"), "{fresh}");
     std::fs::write(dir.join("CLAUDE.md"), "x").unwrap();
-    let improve = commands::expand_acp_init_prompt("/INIT  testing", &dir).unwrap();
+    let improve = commands::expand_acp_init_prompt("/INIT  testing", &dir, true)
+        .unwrap()
+        .unwrap();
     assert!(
         improve.contains("Improve `CLAUDE.md` in place"),
         "{improve}"
