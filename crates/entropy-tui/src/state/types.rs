@@ -519,6 +519,20 @@ pub enum TuiEvent {
         message: String,
         is_error: bool,
     },
+    /// Background `/commit split` working-tree snapshot finished.
+    CommitSplitSnapshotted {
+        seq: u64,
+        chat_id: String,
+        root: PathBuf,
+        focus: Option<String>,
+        result: Result<Box<entropy::git::WorkingTreeSnapshot>, String>,
+    },
+    /// Background `/commit split` verification finished (routed to `chat_id`'s thread).
+    CommitSplitVerified {
+        chat_id: String,
+        message: String,
+        is_error: bool,
+    },
     PatchApplied {
         workspace_seq: u64,
         chat_id: String,
@@ -679,6 +693,16 @@ pub struct CommitSplitPending {
     pub turn_id: u64,
     pub workspace_seq: u64,
     pub root: PathBuf,
+    pub snapshot: entropy::git::WorkingTreeSnapshot,
+}
+
+/// `/commit split` snapshot taken in the background, waiting for the main loop to launch the
+/// split turn in `chat_id`.
+#[derive(Debug, Clone)]
+pub struct CommitSplitLaunch {
+    pub chat_id: String,
+    pub root: PathBuf,
+    pub focus: Option<String>,
     pub snapshot: entropy::git::WorkingTreeSnapshot,
 }
 

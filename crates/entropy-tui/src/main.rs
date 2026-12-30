@@ -3980,9 +3980,11 @@ pub(crate) fn spawn_model_refresh(state: &mut AppState, tx: &mpsc::UnboundedSend
 /// foreground thread and any idle, connected parked background threads (in deterministic
 /// `open_thread_order` order).
 pub(crate) fn flush_queued_work(state: &mut AppState, tx: &mpsc::UnboundedSender<TuiEvent>) {
+    input::launch_commit_split(state, tx);
     input::spawn_commit_split_verification(state, tx);
-    // 1. Active foreground thread.
+    // 1. Active foreground thread (held while its `/commit split` verification runs).
     if !state.busy
+        && state.commit_split_verifying.as_deref() != Some(state.chat.id.as_str())
         && !state.connection.connecting
         && state.pending_approval.is_none()
         && state.pending_question.is_none()
@@ -4140,6 +4142,9 @@ pub(crate) fn flush_queued_work(state: &mut AppState, tx: &mpsc::UnboundedSender
 }
 
 fn background_thread_ready_to_flush(state: &AppState, chat_id: &str) -> bool {
+    if state.commit_split_verifying.as_deref() == Some(chat_id) {
+        return false;
+    }
     state.background_threads.get(chat_id).is_some_and(|bg| {
         !bg.busy
             && !bg.connection.connecting

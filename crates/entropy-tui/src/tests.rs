@@ -4735,3 +4735,74 @@ fn max_cost_flag_parses_usd_and_overrides_config_budget() {
     overrides.apply(&mut cfg);
     assert_eq!(cfg.budget.effective_session_usd(), None, "--max-cost 0 disables the cap");
 }
+
+#[tokio::test]
+async fn queued_work_waits_for_commit_split_verification() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-split-verify-hold-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = ChatStore::at(dir.join("chats"));
+    // Not reachable, so a flushed prompt is restored to the composer instead of starting a turn.
+    let conn = Connection {
+        base_url: "http://127.0.0.1:1/v1".into(),
+        api_key: String::new(),
+        model: "qwen3-coder".into(),
+        context_window: 65_536,
+        available_models: vec![entropy::ModelInfo::new("qwen3-coder", Some(65_536))],
+        source_label: "Local".into(),
+        profile: None,
+        provider: Some("llama-server".into()),
+        wire: entropy::WireProtocol::OpenAiCompletions,
+        reasoning_effort: ReasoningEffort::Auto,
+        first_step_effort: None,
+        reasoning_summary: entropy::ReasoningSummary::Auto,
+        cache_warming: entropy::CacheWarmingMode::Off,
+        stream_idle_timeout_secs: None,
+        request_overrides: entropy::RequestOverrides::default(),
+        cli_headers: Default::default(),
+        api_key_env: None,
+        reachable: false,
+        connecting: false,
+        auto_detected: false,
+        startup_warning: None,
+        external_harness: None,
+    };
+    let mut state = AppState::new(
+        dir.clone(),
+        store,
+        conn,
+        EntropyConfig::default(),
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        Chat::new("psplit"),
+    );
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let chat_id = state.chat.id.clone();
+    state.queued_prompt = Some(QueuedPrompt {
+        text: "now refactor the parser".into(),
+        images: Vec::new(),
+    });
+    state.commit_split_verifying = Some(chat_id.clone());
+    flush_queued_work(&mut state, &tx);
+    assert!(
+        state.queued_prompt.is_some(),
+        "queued follow-up must wait until /commit split verification finishes"
+    );
+
+    state.apply_event(TuiEvent::CommitSplitVerified {
+        chat_id,
+        message: "verified".into(),
+        is_error: false,
+    });
+    assert!(state.commit_split_verifying.is_none());
+    flush_queued_work(&mut state, &tx);
+    assert!(state.queued_prompt.is_none(), "released after verification");
+    let _ = std::fs::remove_dir_all(&dir);
+}

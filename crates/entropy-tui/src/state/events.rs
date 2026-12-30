@@ -755,6 +755,47 @@ impl AppState {
                 }
                 self.push_notice(message, is_error);
             }
+            TuiEvent::CommitSplitSnapshotted {
+                seq,
+                chat_id,
+                root,
+                focus,
+                result,
+            } => {
+                if self.commit_split_starting.as_deref() == Some(chat_id.as_str()) {
+                    self.commit_split_starting = None;
+                }
+                match result {
+                    Err(e) => {
+                        self.push_notice_to_chat(&chat_id, format!("`/commit split`: {e}"), true);
+                    }
+                    Ok(_) if seq != self.workspace_seq || chat_id != self.chat.id => {
+                        self.push_notice_to_chat(
+                            &chat_id,
+                            "`/commit split` was not started because you switched thread or workspace while the snapshot was taken; nothing was changed. Run it again.",
+                            true,
+                        );
+                    }
+                    Ok(snapshot) => {
+                        self.commit_split_launch = Some(super::CommitSplitLaunch {
+                            chat_id,
+                            root,
+                            focus,
+                            snapshot: *snapshot,
+                        });
+                    }
+                }
+            }
+            TuiEvent::CommitSplitVerified {
+                chat_id,
+                message,
+                is_error,
+            } => {
+                if self.commit_split_verifying.as_deref() == Some(chat_id.as_str()) {
+                    self.commit_split_verifying = None;
+                }
+                self.push_notice_to_chat(&chat_id, message, is_error);
+            }
             TuiEvent::PatchApplied {
                 workspace_seq,
                 chat_id,

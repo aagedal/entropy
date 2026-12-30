@@ -65,6 +65,7 @@
 - `/diff [turn [N]|last|args]`: Side-by-side split-pane working-tree diff viewer or per-turn checkpoint diff (`/diff turn [N]`, `/diff last`).
 - `/review [staged|base] [focus]`: Isolated read-only sub-agent code review (zero base prompt cost).
 - `/commit [msg]`: Commit changes (drafts a commit message with the active model when omitted).
+- `/commit split [guidance]`: The agent splits uncommitted changes into small logical commits. Entropy first snapshots the working tree (saved at `refs/entropy/commit-split-backup`) and afterwards verifies that `HEAD` matches it exactly. Untracked files that look like secrets (`.env*`, keys, credentials), editor/OS junk, or large files, plus files you removed from the index with `git rm --cached`, are left untracked and listed rather than committed. Only one split runs at a time across threads, and queued follow-ups wait until verification finishes.
 - `/push`, `/pr [--draft] [title]`, and `/git`: Push branches, draft/open GitHub PRs, and run quick git helpers.
 
 ---
