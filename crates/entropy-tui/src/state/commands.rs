@@ -671,6 +671,9 @@ pub struct ContextBreakdown {
     pub used_tokens: u64,
     /// True when `used_tokens` reflects server-reported `usage.prompt_tokens`.
     pub used_is_reported: bool,
+    /// True when an external CLI harness owns the prompt: system prompt, tools and compaction
+    /// are opaque, so `system_prompt_tokens` holds the harness overhead (reported − transcript).
+    pub external: bool,
     /// Remaining headroom before `compact_threshold`.
     pub free_space_tokens: u64,
     /// Reserved compaction buffer (`context_window - compact_threshold`, or remaining window if past threshold).
@@ -698,6 +701,8 @@ impl AppState {
             compaction_before: self.chat.compaction.as_ref().map(|c| c.before_index),
             prune_epoch: self.chat.prune_state.epoch,
             usage_used: self.usage_used,
+            usage_size: self.usage_size,
+            external_harness: self.connection.external_harness.is_some(),
             context_window: self.connection.context_window,
             model: self.connection.model.clone(),
             wire: self.connection.wire,
@@ -738,6 +743,9 @@ impl AppState {
 
     /// Computes an accurate, zero-LLM-call component breakdown of the active context window.
     pub fn compute_context_breakdown(&self) -> ContextBreakdown {
+        if self.connection.external_harness.is_some() {
+            return self.compute_external_context_breakdown();
+        }
         let eff_comp = self
             .config
             .effective_compaction(self.connection.profile.as_deref());
@@ -874,8 +882,77 @@ impl AppState {
             tool_output_messages,
             used_tokens,
             used_is_reported,
+            external: false,
             free_space_tokens,
             compaction_buffer_tokens,
+        }
+    }
+
+    /// Breakdown for an external CLI harness (Claude Code, Codex, ACP). Entropy's own system
+    /// prompt, tool schemas, skills and prune/compact thresholds do not apply: the harness reports
+    /// its occupancy (`usage_used`) and window (`usage_size`), and the transcript we mirror gives
+    /// the conversation share. The remainder is the harness's opaque system prompt + tools.
+    fn compute_external_context_breakdown(&self) -> ContextBreakdown {
+        let context_window = if self.usage_size > 0 {
+            self.usage_size
+        } else {
+            self.connection.context_window
+        }
+        .max(1);
+        let active = context::active_messages(&self.chat);
+        let mut conversation_tokens = 0u64;
+        let mut conversation_messages = 0usize;
+        let mut tool_outputs_tokens = 0u64;
+        let mut tool_output_messages = 0usize;
+        for msg in &active {
+            let toks = context::estimate_value_tokens(msg);
+            if msg.get("role").and_then(serde_json::Value::as_str) == Some("tool") {
+                tool_outputs_tokens = tool_outputs_tokens.saturating_add(toks);
+                tool_output_messages += 1;
+            } else {
+                conversation_tokens = conversation_tokens.saturating_add(toks);
+                conversation_messages += 1;
+            }
+        }
+        let transcript = conversation_tokens.saturating_add(tool_outputs_tokens);
+        let used_is_reported = self.usage_used > 0;
+        let (used_tokens, harness_tokens) = if !used_is_reported {
+            (transcript, 0)
+        } else if transcript <= self.usage_used {
+            (self.usage_used, self.usage_used - transcript)
+        } else {
+            // The harness compacted (or our heuristic over-counts): scale the transcript share
+            // down so the rows still sum to the reported occupancy.
+            let scale = self.usage_used as f64 / transcript as f64;
+            conversation_tokens = (conversation_tokens as f64 * scale).round() as u64;
+            tool_outputs_tokens = self.usage_used.saturating_sub(conversation_tokens);
+            (self.usage_used, 0)
+        };
+        ContextBreakdown {
+            context_window,
+            compact_threshold: context_window,
+            compact_ratio: 1.0,
+            prune_threshold: context_window,
+            prune_ratio: 1.0,
+            prune_target_ratio: 1.0,
+            bg_compact_threshold: None,
+            system_prompt_tokens: harness_tokens,
+            memory_and_rules_tokens: 0,
+            project_memory_tokens: 0,
+            tool_definitions_tokens: 0,
+            tool_count: 0,
+            mcp_tool_count: 0,
+            skills_tokens: 0,
+            skills_count: 0,
+            conversation_tokens,
+            conversation_messages,
+            tool_outputs_tokens,
+            tool_output_messages,
+            used_tokens,
+            used_is_reported,
+            external: true,
+            free_space_tokens: context_window.saturating_sub(used_tokens),
+            compaction_buffer_tokens: 0,
         }
     }
 

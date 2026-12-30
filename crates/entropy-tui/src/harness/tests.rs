@@ -426,6 +426,87 @@ print(json.dumps({
 }
 
 #[tokio::test]
+async fn claude_native_driver_separates_context_occupancy_from_turn_totals() {
+    let script = r#"
+import json, sys
+sys.stdin.readline()
+def out(o):
+    print(json.dumps(o), flush=True)
+out({"type": "system", "subtype": "init", "session_id": "s1", "model": "claude-opus-4-6"})
+def start(inp, cr, parent=None):
+    out({"type": "stream_event", "session_id": "s1", "parent_tool_use_id": parent,
+         "event": {"type": "message_start", "message": {"usage": {
+             "input_tokens": inp, "cache_read_input_tokens": cr,
+             "cache_creation_input_tokens": 0, "output_tokens": 1}}}})
+def delta(o, parent=None):
+    out({"type": "stream_event", "session_id": "s1", "parent_tool_use_id": parent,
+         "event": {"type": "message_delta", "usage": {"output_tokens": o}}})
+start(10, 1000); delta(50)
+start(90000, 0, parent="tu-task"); delta(400, parent="tu-task")
+start(20, 1050); delta(30)
+out({"type": "result", "session_id": "s1", "is_error": False, "total_cost_usd": 0.5,
+     "usage": {"input_tokens": 90030, "cache_read_input_tokens": 2050,
+               "cache_creation_input_tokens": 0, "output_tokens": 480},
+     "modelUsage": {
+         "claude-opus-4-6": {"inputTokens": 30, "cacheReadInputTokens": 2050, "contextWindow": 1000000},
+         "claude-haiku-4-5": {"inputTokens": 90000, "contextWindow": 200000}}})
+"#;
+    let dir = temp_dir("claude-usage");
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("proj");
+    let sessions = Arc::new(SessionManager::new());
+    let sink = Arc::new(RecordingSink::default());
+    let runtime = ExternalHarnessRuntime::new();
+    let req = ExternalTurnRequest {
+        spec: ExternalHarnessSpec {
+            kind: ExternalHarnessKind::ClaudeCode,
+            command: python_bin(),
+            args: vec!["-u".into(), "-c".into(), script.into()],
+            env: BTreeMap::new(),
+        },
+        provider_id: Some("claude-code".into()),
+        workspace_root: dir.clone(),
+        prompt: "Go".into(),
+        model: None,
+        reasoning_effort: ReasoningEffort::High,
+        reasoning_summary: ReasoningSummary::Auto,
+        approvals: ApprovalPolicy::Never,
+        sandbox: SandboxMode::Off,
+        plan_mode: false,
+        store,
+    };
+    let (_s, stop_rx) = watch::channel(false);
+    let (_st, steer_rx) = mpsc::unbounded_channel();
+    let (_f, fu_rx) = mpsc::unbounded_channel();
+    runtime
+        .run_turn(&sessions, sink.clone(), req, &mut chat, stop_rx, steer_rx, fu_rx)
+        .await
+        .expect("Claude turn should succeed");
+
+    let events = sink.snapshot();
+    let usages: Vec<(u64, u64)> = events
+        .iter()
+        .filter_map(|e| match e {
+            HarnessEvent::Usage { used, size, .. } => Some((*used, *size)),
+            _ => None,
+        })
+        .collect();
+    assert!(usages.iter().all(|(used, _)| *used < 90_000), "subagent usage leaked: {usages:?}");
+    assert_eq!(usages.last(), Some(&(20 + 1050 + 30, 1_000_000)));
+    let m = events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            HarnessEvent::Metrics { metrics, .. } => Some(metrics.clone()),
+            _ => None,
+        })
+        .expect("turn metrics");
+    assert_eq!((m.prompt_tokens, m.completion_tokens, m.cached_tokens), (92_080, 480, 2050));
+    assert_eq!(m.estimated_cost_usd, Some(0.5));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn codex_native_driver_probes_models_streams_approves_and_compacts() {
     let script = r#"
 import json, sys
@@ -509,6 +590,16 @@ for raw in sys.stdin:
                 "total": {"inputTokens": 900, "outputTokens": 50, "cachedInputTokens": 200, "reasoningOutputTokens": 10, "totalTokens": 950}
             }}
         }), flush=True)
+        # Second model call of the same turn, then a re-sent identical snapshot.
+        for _ in range(2):
+            print(json.dumps({
+                "jsonrpc": "2.0", "method": "thread/tokenUsage/updated",
+                "params": {"threadId": tid, "turnId": "turn-1", "tokenUsage": {
+                    "modelContextWindow": 400000,
+                    "last": {"inputTokens": 1000, "outputTokens": 30, "cachedInputTokens": 900, "reasoningOutputTokens": 0, "totalTokens": 1030},
+                    "total": {"inputTokens": 1900, "outputTokens": 80, "cachedInputTokens": 1100, "reasoningOutputTokens": 10, "totalTokens": 1980}
+                }}
+            }), flush=True)
         print(json.dumps({
             "jsonrpc": "2.0", "method": "turn/completed",
             "params": {"threadId": tid, "turn": {"id": "turn-1", "status": "completed"}}
@@ -579,6 +670,22 @@ for raw in sys.stdin:
     );
     assert!(chat.messages.iter().any(|m| m["role"] == "tool" && m["name"] == "bash"));
     assert!(chat.messages.iter().any(|m| m["content"] == "All done from Codex!"));
+    let events = sink.snapshot();
+    let last_usage = events.iter().rev().find_map(|e| match e {
+        HarnessEvent::Usage { used, size, .. } => Some((*used, *size)),
+        _ => None,
+    });
+    assert_eq!(last_usage, Some((1030, 400_000)), "context = last call, not cumulative");
+    let metrics = events.iter().rev().find_map(|e| match e {
+        HarnessEvent::Metrics { metrics, .. } => Some(metrics.clone()),
+        _ => None,
+    });
+    let m = metrics.expect("turn metrics");
+    assert_eq!(
+        (m.prompt_tokens, m.completion_tokens, m.cached_tokens),
+        (1900, 80, 1100),
+        "turn totals sum every distinct model call"
+    );
 
     // 3. Remote compaction (`thread/compact/start`)
     let msg = runtime
@@ -1986,5 +2093,45 @@ for raw in sys.stdin:
     );
 
     runtime.shutdown_all().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn external_harness_context_breakdown_uses_reported_usage_not_entropy_prompt() {
+    let dir = temp_dir("ext-breakdown");
+    let store = ChatStore::at(dir.join("chats"));
+    let cfg = EntropyConfig::default();
+    let spec = ConnectionSpec::from_provider_target(&cfg, &ProviderTarget::Harness("claude-code"));
+    let mut conn = Connection::pending(&spec);
+    conn.connecting = false;
+    conn.reachable = true;
+    let mut chat = Chat::new("proj");
+    chat.messages.push(serde_json::json!({"role": "user", "content": "hello"}));
+    chat.messages.push(serde_json::json!({"role": "assistant", "content": "hi there"}));
+    let mut state = AppState::new(
+        dir.clone(),
+        store,
+        conn,
+        cfg,
+        ApprovalPolicy::Commands,
+        WorkspaceCapabilities { edits: true, bash: true, subagents: true },
+        chat,
+    );
+    assert!(state.connection.external_harness.is_some());
+
+    // Before any report: transcript-only estimate, no Entropy system prompt / tool schemas.
+    let bd = state.compute_context_breakdown();
+    assert!(bd.external && !bd.used_is_reported);
+    assert_eq!((bd.tool_definitions_tokens, bd.skills_tokens, bd.system_prompt_tokens), (0, 0, 0));
+    assert_eq!(bd.used_tokens, bd.conversation_tokens);
+
+    // After the harness reports occupancy and its own window.
+    state.usage_used = 30_000;
+    state.usage_size = 1_000_000;
+    let bd = state.cached_context_breakdown();
+    assert_eq!((bd.used_tokens, bd.context_window), (30_000, 1_000_000));
+    assert_eq!(bd.system_prompt_tokens + bd.conversation_tokens + bd.tool_outputs_tokens, 30_000);
+    assert_eq!(bd.free_space_tokens, 970_000);
+    assert_eq!(bd.compaction_buffer_tokens, 0);
     let _ = std::fs::remove_dir_all(&dir);
 }

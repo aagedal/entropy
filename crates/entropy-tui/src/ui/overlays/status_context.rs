@@ -394,43 +394,51 @@ pub(super) fn draw_status_overlay(
                 c_surface_fg(),
                 "--context <n> · /compact [focus] · /context",
             ));
-            lines.push(kv_hint(
-                "Stage 1 prune",
-                format!(
-                    "{} ({:.0}% → {:.0}%) · pruned {} (epoch {})",
-                    fmt_tokens(bd.prune_threshold),
-                    bd.prune_ratio * 100.0,
-                    bd.prune_target_ratio * 100.0,
-                    state.chat.prune_state.pruned_count(),
-                    state.chat.prune_state.epoch,
-                ),
-                c_surface_fg(),
-                "automatic (scales with window & wire)",
-            ));
-            lines.push(kv_hint(
-                "Stage 2 compact",
-                {
-                    let eff_comp = state
-                        .config
-                        .effective_compaction(state.connection.profile.as_deref());
-                    let trigger_spec = if let Some(at) = eff_comp.auto_compact_at.as_deref() {
-                        format!("at={at}")
-                    } else {
-                        format!("buffer={}", eff_comp.buffer.as_deref().unwrap_or("default"))
-                    };
+            if bd.external {
+                lines.push(kv(
+                    "Compaction",
+                    "managed by the external CLI (use its own /compact)".into(),
+                    c_muted(),
+                ));
+            } else {
+                lines.push(kv_hint(
+                    "Stage 1 prune",
                     format!(
-                        "{} ({:.0}%) · bg={} ({}) · {trigger_spec}",
-                        fmt_tokens(bd.compact_threshold),
-                        bd.compact_ratio * 100.0,
-                        if bd.bg_compact_threshold.is_some() { "on" } else { "off" },
-                        bd.bg_compact_threshold
-                            .map(fmt_tokens)
-                            .unwrap_or_else(|| "off".into()),
-                    )
-                },
-                c_surface_fg(),
-                "config.toml: [compaction] auto_compact_at / buffer / background ([e])",
-            ));
+                        "{} ({:.0}% → {:.0}%) · pruned {} (epoch {})",
+                        fmt_tokens(bd.prune_threshold),
+                        bd.prune_ratio * 100.0,
+                        bd.prune_target_ratio * 100.0,
+                        state.chat.prune_state.pruned_count(),
+                        state.chat.prune_state.epoch,
+                    ),
+                    c_surface_fg(),
+                    "automatic (scales with window & wire)",
+                ));
+                lines.push(kv_hint(
+                    "Stage 2 compact",
+                    {
+                        let eff_comp = state
+                            .config
+                            .effective_compaction(state.connection.profile.as_deref());
+                        let trigger_spec = if let Some(at) = eff_comp.auto_compact_at.as_deref() {
+                            format!("at={at}")
+                        } else {
+                            format!("buffer={}", eff_comp.buffer.as_deref().unwrap_or("default"))
+                        };
+                        format!(
+                            "{} ({:.0}%) · bg={} ({}) · {trigger_spec}",
+                            fmt_tokens(bd.compact_threshold),
+                            bd.compact_ratio * 100.0,
+                            if bd.bg_compact_threshold.is_some() { "on" } else { "off" },
+                            bd.bg_compact_threshold
+                                .map(fmt_tokens)
+                                .unwrap_or_else(|| "off".into()),
+                        )
+                    },
+                    c_surface_fg(),
+                    "config.toml: [compaction] auto_compact_at / buffer / background ([e])",
+                ));
+            }
             lines.push(Line::default());
             lines.push(section_hdr("Session Token & Cost Telemetry"));
             lines.push(kv("Completed turns", state.session_turns.to_string(), c_surface_fg()));
@@ -950,9 +958,10 @@ fn build_context_visual_lines(
 
     let mut segments: Vec<Segment> = Vec::with_capacity(8);
     segments.push(Segment {
-        label: "System prompt",
+        label: if bd.external { "Harness prompt & tools" } else { "System prompt" },
         tokens: bd.system_prompt_tokens,
-        detail: None,
+        detail: (bd.external && !bd.used_is_reported)
+            .then(|| "reported after first turn".to_string()),
         color: c_sys,
         mono_glyph: "█",
     });
@@ -965,20 +974,22 @@ fn build_context_visual_lines(
             mono_glyph: "▓",
         });
     }
-    segments.push(Segment {
-        label: "Tool definitions",
-        tokens: bd.tool_definitions_tokens,
-        detail: (!tool_detail.is_empty()).then_some(tool_detail),
-        color: c_tools,
-        mono_glyph: "▓",
-    });
-    segments.push(Segment {
-        label: "Skills",
-        tokens: bd.skills_tokens,
-        detail: (!skills_detail.is_empty()).then_some(skills_detail),
-        color: c_skills,
-        mono_glyph: "▒",
-    });
+    if !bd.external {
+        segments.push(Segment {
+            label: "Tool definitions",
+            tokens: bd.tool_definitions_tokens,
+            detail: (!tool_detail.is_empty()).then_some(tool_detail),
+            color: c_tools,
+            mono_glyph: "▓",
+        });
+        segments.push(Segment {
+            label: "Skills",
+            tokens: bd.skills_tokens,
+            detail: (!skills_detail.is_empty()).then_some(skills_detail),
+            color: c_skills,
+            mono_glyph: "▒",
+        });
+    }
     segments.push(Segment {
         label: "Conversation",
         tokens: bd.conversation_tokens,
@@ -1002,13 +1013,15 @@ fn build_context_visual_lines(
         color: c_free,
         mono_glyph: "░",
     });
-    segments.push(Segment {
-        label: "Compaction buffer",
-        tokens: bd.compaction_buffer_tokens,
-        detail: None,
-        color: c_buf,
-        mono_glyph: "▒",
-    });
+    if !bd.external {
+        segments.push(Segment {
+            label: "Compaction buffer",
+            tokens: bd.compaction_buffer_tokens,
+            detail: None,
+            color: c_buf,
+            mono_glyph: "▒",
+        });
+    }
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     let window = bd.context_window.max(1);
@@ -1196,13 +1209,20 @@ pub(super) fn draw_context_overlay(
     let mut meta_parts = vec![
         format!("Mode: {mode}"),
         format!("Think: {}", state.connection.reasoning_effort.config_value()),
-        format!("Sandbox: {}", state.sandbox.config_value()),
-        format!(
+    ];
+    if bd.external {
+        meta_parts.push(format!(
+            "Harness: {} (window & compaction reported by the CLI)",
+            sanitize_terminal_text(&state.connection.source_label)
+        ));
+    } else {
+        meta_parts.push(format!("Sandbox: {}", state.sandbox.config_value()));
+        meta_parts.push(format!(
             "Prune @ {:.0}% → {:.0}%",
             bd.prune_ratio * 100.0,
             bd.prune_target_ratio * 100.0
-        ),
-    ];
+        ));
+    }
     if let Some(bg) = bd.bg_compact_threshold {
         meta_parts.push(format!("BG compact @ {}", fmt_tokens_detailed(bg)));
     }
@@ -1216,6 +1236,11 @@ pub(super) fn draw_context_overlay(
     let max_cap = state.connection.max_context_window_capability();
     let overridden = state.connection.is_context_window_overridden();
     let win_note = match (overridden, detected_ctx, max_cap) {
+        _ if bd.external => format!(
+            "  Window: {} ({})",
+            fmt_tokens(bd.context_window),
+            if bd.used_is_reported { "reported by harness" } else { "estimated until first turn" },
+        ),
         (true, Some(det), Some(cap)) if cap > det => format!(
             "  Window: {} (override · backend {} · model max {})",
             fmt_tokens(bd.context_window),

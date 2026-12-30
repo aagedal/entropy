@@ -20,6 +20,8 @@ pub struct StatusBreakdownKey {
     pub compaction_before: Option<usize>,
     pub prune_epoch: usize,
     pub usage_used: u64,
+    pub usage_size: u64,
+    pub external_harness: bool,
     pub context_window: u64,
     pub model: String,
     pub wire: entropy::WireProtocol,
