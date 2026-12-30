@@ -3215,6 +3215,7 @@ fn applies_endpoint_sampling_and_extra_body_without_overwriting_structural_keys(
             top_p: Some(0.95),
             extra_body: extra.clone(),
             headers: Default::default(),
+            ..Default::default()
         });
     let mut oai_body = build_stream_request(
         WireProtocol::OpenAiCompletions,
@@ -3438,6 +3439,7 @@ fn request_overrides_skip_incompatible_sampling_params_for_anthropic_thinking_an
         top_p: Some(0.9),
         extra_body: Default::default(),
         headers: Default::default(),
+        ..Default::default()
     };
 
     // Anthropic with thinking enabled: drop temperature != 1.0 and top_p.
@@ -3716,6 +3718,7 @@ fn request_overrides_inspect_serialized_body_and_responses_supports_gpt6_off() {
         top_p: Some(0.85),
         extra_body: Default::default(),
         headers: Default::default(),
+        ..Default::default()
     };
 
     // o3 with ReasoningEffort::Off does NOT emit `reasoning.effort = "none"`, so reasoning stays
@@ -6601,4 +6604,88 @@ fn build_text_request_handles_gemini_always_thinking_responses_include_xhigh_and
     );
     finalize_text_request_body(WireProtocol::OpenAiCompletions, &openai_ep, &mut openai_body);
     assert_eq!(openai_body["reasoning_effort"], "none");
+}
+
+#[test]
+fn sampling_by_effort_overrides_follow_effective_reasoning_effort() {
+    let mut base_extra = std::collections::BTreeMap::new();
+    base_extra.insert("top_k".to_string(), json!(20));
+    let mut high_extra = std::collections::BTreeMap::new();
+    high_extra.insert("min_p".to_string(), json!(0.1));
+    let mut by_effort = std::collections::BTreeMap::new();
+    by_effort.insert(
+        crate::models::ReasoningEffort::High,
+        crate::models::SamplingOverrides {
+            temperature: Some(0.6),
+            top_p: None,
+            extra_body: high_extra,
+        },
+    );
+    by_effort.insert(
+        crate::models::ReasoningEffort::Off,
+        crate::models::SamplingOverrides {
+            temperature: Some(0.2),
+            ..Default::default()
+        },
+    );
+    let ov = crate::models::RequestOverrides {
+        temperature: Some(0.8),
+        top_p: Some(0.9),
+        extra_body: base_extra,
+        sampling_by_effort: by_effort,
+        ..Default::default()
+    };
+    let base_ep = ModelEndpoint::new("http://127.0.0.1:8080/v1/chat/completions", "", "qwen", 65_536)
+        .with_request_overrides(ov);
+    let body_for = |effort: crate::models::ReasoningEffort| {
+        let mut ep = base_ep.clone();
+        ep.reasoning_effort = effort;
+        let mut body = build_stream_request(
+            WireProtocol::OpenAiCompletions,
+            "qwen",
+            "sys",
+            &[json!({"role": "user", "content": "hi"})],
+            &[],
+        );
+        apply_endpoint_request_overrides(&mut body, &ep, WireProtocol::OpenAiCompletions);
+        body
+    };
+
+    // Matching level wins per field; unset fields fall back to the base overrides.
+    let high = body_for(crate::models::ReasoningEffort::High);
+    assert_eq!(high["temperature"], json!(0.6));
+    assert_eq!(high["top_p"], json!(0.9));
+    assert_eq!(high["top_k"], json!(20));
+    assert_eq!(high["min_p"], json!(0.1));
+
+    // Non-matching level uses the base overrides unchanged.
+    let medium = body_for(crate::models::ReasoningEffort::Medium);
+    assert_eq!(medium["temperature"], json!(0.8));
+    assert_eq!(medium["top_p"], json!(0.9));
+    assert!(medium.get("min_p").is_none());
+
+    let off = body_for(crate::models::ReasoningEffort::Off);
+    assert_eq!(off["temperature"], json!(0.2));
+
+    // Prompt-relevant fields are identical across effort levels (cache prefix unaffected).
+    for key in ["model", "messages", "tools"] {
+        assert_eq!(high.get(key), medium.get(key), "{key} differs");
+    }
+
+    // Overrides consisting only of per-effort levels are not treated as empty.
+    let only_levels = crate::models::RequestOverrides {
+        sampling_by_effort: std::iter::once((
+            crate::models::ReasoningEffort::Low,
+            crate::models::SamplingOverrides {
+                top_p: Some(0.5),
+                ..Default::default()
+            },
+        ))
+        .collect(),
+        ..Default::default()
+    };
+    assert!(!only_levels.is_empty());
+    let mut merged = crate::models::RequestOverrides::default();
+    merged.merge_from(&only_levels);
+    assert_eq!(merged.sampling_by_effort, only_levels.sampling_by_effort);
 }

@@ -105,7 +105,7 @@ pub(crate) fn dispatch_action(
                 let _ = tx.send(TuiEvent::Connected {
                     seq,
                     chat_id: Some(chat_id),
-                    connection: conn,
+                    connection: Box::new(conn),
                 });
             });
         }
@@ -144,7 +144,7 @@ pub(crate) fn dispatch_action(
                 let _ = tx.send(TuiEvent::Connected {
                     seq,
                     chat_id: Some(chat_id),
-                    connection: conn,
+                    connection: Box::new(conn),
                 });
             });
         }
@@ -1127,7 +1127,7 @@ pub(crate) fn dispatch_action(
                     let _ = tx.send(TuiEvent::Connected {
                         seq: connect_seq,
                         chat_id: None,
-                        connection: conn,
+                        connection: Box::new(conn),
                     });
                 });
             }
@@ -1193,7 +1193,7 @@ pub(crate) fn dispatch_action(
                     let _ = tx.send(TuiEvent::Connected {
                         seq: connect_seq,
                         chat_id: None,
-                        connection: conn,
+                        connection: Box::new(conn),
                     });
                 });
             }

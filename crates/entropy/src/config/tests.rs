@@ -2602,3 +2602,46 @@ title = false
         TerminalNotifications::Auto
     );
 }
+
+#[test]
+fn profile_sampling_by_effort_resolves_round_trips_and_is_trust_gated() {
+    let raw = r#"
+profile = "local"
+
+[profiles.local]
+provider = "llama-server"
+temperature = 0.7
+
+[profiles.local.sampling_by_effort.high]
+temperature = 0.6
+top_p = 0.95
+
+[profiles.local.sampling_by_effort.off.extra_body]
+top_k = 40
+"#;
+    let cfg: EntropyConfig = toml::from_str(raw).unwrap();
+    let resolved = cfg.resolve_endpoint(None, None);
+    let ov = &resolved.request_overrides;
+    assert_eq!(ov.temperature, Some(0.7));
+    assert_eq!(ov.sampling_by_effort[&ReasoningEffort::High].temperature, Some(0.6));
+    assert_eq!(ov.sampling_by_effort[&ReasoningEffort::High].top_p, Some(0.95));
+    assert_eq!(
+        ov.sampling_by_effort[&ReasoningEffort::Off].extra_body.get("top_k"),
+        Some(&serde_json::json!(40))
+    );
+
+    let serialized = toml::to_string_pretty(&cfg).unwrap();
+    let reparsed: EntropyConfig = toml::from_str(&serialized).unwrap();
+    assert_eq!(reparsed.resolve_endpoint(None, None).request_overrides, *ov);
+
+    // Project profiles are withheld until trusted; the summary names the per-effort table.
+    let split = cfg.split_safe_and_sensitive();
+    assert!(
+        split
+            .sensitive_items
+            .iter()
+            .any(|r| r.contains("[profiles.local]") && r.contains("sampling_by_effort=2 level(s)")),
+        "{:?}",
+        split.sensitive_items
+    );
+}

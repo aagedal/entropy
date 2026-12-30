@@ -4016,6 +4016,56 @@ impl SubagentHandler for DefaultSubagentHandler {
         call: ToolCall,
         cancel: watch::Receiver<bool>,
     ) -> Pin<Box<dyn Future<Output = String> + Send + '_>> {
+        self.run_impl(chat_id, call, cancel, None)
+    }
+
+    fn run_with_hooks(
+        &self,
+        chat_id: String,
+        call: ToolCall,
+        cancel: watch::Receiver<bool>,
+        hooks: Option<crate::hooks::HookRunner>,
+    ) -> Pin<Box<dyn Future<Output = String> + Send + '_>> {
+        self.run_impl(chat_id, call, cancel, hooks)
+    }
+}
+
+/// Fires detached `subagent-stop` hooks for a finished sub-agent.
+fn notify_subagent_stop(
+    hooks: Option<&crate::hooks::HookRunner>,
+    req: &SubagentRequest,
+    background: bool,
+    summary: &str,
+    cancelled: bool,
+) {
+    let Some(hooks) = hooks else {
+        return;
+    };
+    let outcome = crate::hooks::subagent_outcome(summary, cancelled);
+    let ctx = crate::hooks::subagent_stop_context(
+        &req.id,
+        &req.role,
+        req.mode.label(),
+        outcome,
+        background,
+        summary,
+    );
+    hooks.spawn_notify(
+        crate::hooks::HookEvent::SubagentStop,
+        Some(&req.role),
+        outcome,
+        ctx,
+    );
+}
+
+impl DefaultSubagentHandler {
+    fn run_impl(
+        &self,
+        chat_id: String,
+        call: ToolCall,
+        cancel: watch::Receiver<bool>,
+        hooks: Option<crate::hooks::HookRunner>,
+    ) -> Pin<Box<dyn Future<Output = String> + Send + '_>> {
         Box::pin(async move {
             let parsed_obj = crate::wire::parse_tool_args_object(&call.arguments);
             let action = parsed_obj
@@ -4147,6 +4197,7 @@ impl SubagentHandler for DefaultSubagentHandler {
                 let role_label = req.role.clone();
                 let mode_label = req.mode.label();
                 let spawn_req = req;
+                let bg_hooks = hooks;
                 tokio::spawn(async move {
                     struct BgFinishGuard {
                         sessions: Arc<SessionManager>,
@@ -4182,6 +4233,13 @@ impl SubagentHandler for DefaultSubagentHandler {
                             "Stopped by user.".into(),
                             true,
                         );
+                        notify_subagent_stop(
+                            bg_hooks.as_ref(),
+                            &spawn_req,
+                            true,
+                            "Stopped by user.",
+                            true,
+                        );
                         return;
                     } else {
                         tokio::select! {
@@ -4198,6 +4256,13 @@ impl SubagentHandler for DefaultSubagentHandler {
                                     &spawn_chat_id,
                                     &spawn_id,
                                     "Stopped by user.".into(),
+                                    true,
+                                );
+                                notify_subagent_stop(
+                                    bg_hooks.as_ref(),
+                                    &spawn_req,
+                                    true,
+                                    "Stopped by user.",
                                     true,
                                 );
                                 return;
@@ -4229,6 +4294,13 @@ impl SubagentHandler for DefaultSubagentHandler {
                     .await;
                     let was_cancelled = *own_cancel.borrow();
                     finish_guard.armed = false;
+                    notify_subagent_stop(
+                        bg_hooks.as_ref(),
+                        &spawn_req,
+                        true,
+                        &summary,
+                        was_cancelled,
+                    );
                     bg_for_task.finish(&spawn_chat_id, &spawn_id, summary, was_cancelled);
                 });
 
@@ -4270,7 +4342,9 @@ impl SubagentHandler for DefaultSubagentHandler {
                 chat_id: chat_id.clone(),
                 id: req.id.clone(),
             };
-            Box::pin(run_subagent_loop_with_swarm_inner(
+            let parent_cancel_probe = cancel.clone();
+            let sub_cancel_probe = sub_cancel.clone();
+            let summary = Box::pin(run_subagent_loop_with_swarm_inner(
                 &self.project_name,
                 &chat_id,
                 &self.folders,
@@ -4289,7 +4363,10 @@ impl SubagentHandler for DefaultSubagentHandler {
                 None,
             ))
             .await
-            .0
+            .0;
+            let cancelled = *parent_cancel_probe.borrow() || *sub_cancel_probe.borrow();
+            notify_subagent_stop(hooks.as_ref(), &req, false, &summary, cancelled);
+            summary
         })
     }
 }

@@ -156,6 +156,10 @@ pub struct ProfileConfig {
     /// Optional provider-specific extra top-level JSON request fields (e.g. `top_k`, `min_p`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra_body: BTreeMap<String, Value>,
+    /// Optional per-reasoning-effort sampling overrides
+    /// (`[profiles.<name>.sampling_by_effort.high] temperature = 0.6`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sampling_by_effort: BTreeMap<ReasoningEffort, crate::models::SamplingOverrides>,
     /// Optional custom HTTP headers sent on outgoing model API requests (e.g.
     /// `OpenAI-Organization`, `anthropic-beta`, `cf-aig-authorization`, `HTTP-Referer`, `X-Title`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -623,6 +627,7 @@ impl std::fmt::Debug for ProfileConfig {
             .field("temperature", &self.temperature)
             .field("top_p", &self.top_p)
             .field("extra_body", &self.extra_body)
+            .field("sampling_by_effort", &self.sampling_by_effort)
             .field("header_keys", &self.headers.keys().collect::<Vec<_>>())
             .field("minimal_context", &self.minimal_context)
             .field("toolset", &self.toolset)

@@ -662,6 +662,38 @@ pub trait SubagentHandler: Send + Sync {
         call: ToolCall,
         cancel: watch::Receiver<bool>,
     ) -> Pin<Box<dyn Future<Output = String> + Send + '_>>;
+
+    /// Like [`Self::run`], additionally firing detached `subagent-stop` lifecycle hooks when the
+    /// sub-agent finishes. The default implementation fires once `run` returns (deriving
+    /// role/mode from the call arguments); handlers with background workers override it so the
+    /// hook fires when the worker actually finishes.
+    fn run_with_hooks(
+        &self,
+        chat_id: String,
+        call: ToolCall,
+        cancel: watch::Receiver<bool>,
+        hooks: Option<HookRunner>,
+    ) -> Pin<Box<dyn Future<Output = String> + Send + '_>> {
+        Box::pin(async move {
+            let probe = cancel.clone();
+            let out = self.run(chat_id, call.clone(), cancel).await;
+            if let Some(hooks) = hooks {
+                let req = crate::subagent::SubagentRequest::from_call(&call).ok();
+                let role = req.as_ref().map_or("subagent", |r| r.role.as_str());
+                let mode = req.as_ref().map_or("read_only", |r| r.mode.label());
+                let outcome = crate::hooks::subagent_outcome(&out, *probe.borrow());
+                let ctx =
+                    crate::hooks::subagent_stop_context(&call.id, role, mode, outcome, false, &out);
+                hooks.spawn_notify(
+                    crate::hooks::HookEvent::SubagentStop,
+                    Some(role),
+                    outcome,
+                    ctx,
+                );
+            }
+            out
+        })
+    }
 }
 
 /// Endpoint and credentials for one model call (OpenAI Chat Completions, Anthropic Messages,
@@ -832,7 +864,7 @@ pub struct TurnConfig {
     pub subagents: Option<Arc<dyn SubagentHandler>>,
     /// Additional tool providers (e.g. MCP servers and custom tools from `config.toml`).
     pub extra_tools: Vec<Arc<dyn ToolProvider>>,
-    /// Optional lifecycle hooks (`[[hooks]]`: `pre-tool`, `post-edit`, `post-tool`, `post-turn`).
+    /// Optional lifecycle hooks (`[[hooks]]`; see [`crate::hooks`] for the supported events).
     pub hooks: Option<HookRunner>,
     /// Context compaction buffer and background pre-compaction settings.
     pub compaction: CompactionConfig,

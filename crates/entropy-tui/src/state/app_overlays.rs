@@ -2506,7 +2506,33 @@ impl AppState {
             self.persist_model_settings();
         }
         self.push_notice(format!("Switched model to `{}`.", model.id), false);
+        self.request_router_load_if_needed(&model);
         self.sync_minimal_context_for_active_profile();
+    }
+
+    /// When the picked model is listed as unloaded by a local `llama-server` router, asks the
+    /// router to load it right away (`POST /models/load`). This warms it up while the user types
+    /// and makes selection work on routers started with `--no-models-autoload`. Detached and
+    /// best-effort: a single-model server simply 404s and nothing changes.
+    fn request_router_load_if_needed(&self, model: &ModelInfo) {
+        if !model.load_status.is_some_and(entropy::ModelLoadStatus::wants_router_load)
+            || self.connection.is_external_harness()
+            || self.connection.wire != entropy::WireProtocol::OpenAiCompletions
+            || !entropy::is_local_url(&self.connection.base_url)
+        {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let base_url = self.connection.base_url.clone();
+        let api_key = self.connection.api_key.clone();
+        let headers = self.connection.request_overrides.headers.clone();
+        let model_id = model.id.clone();
+        handle.spawn(async move {
+            let _ =
+                entropy::request_router_model_load(&base_url, &api_key, &headers, &model_id).await;
+        });
     }
 
     /// Sets or resets a session context window override (`None` restores the backend-detected

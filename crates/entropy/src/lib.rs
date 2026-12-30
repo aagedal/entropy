@@ -115,9 +115,9 @@ pub use git::{
     list_git_worktrees, parse_git_worktree_porcelain, run_worktree_setup_command,
 };
 pub use hooks::{
-    HookConfig, HookEvent, HookRunner, PreToolHookOutcome, StopHookOutcome, UserPromptHookOutcome,
-    detect_post_edit_check, is_lsp_post_edit_mode, resolve_post_edit_check,
-    resolve_post_edit_check_with_trust,
+    HookConfig, HookEvent, HookFailurePolicy, HookRunner, PostToolHookResult, PreToolHookOutcome,
+    StopHookOutcome, UserPromptHookOutcome, detect_post_edit_check, is_lsp_post_edit_mode,
+    resolve_post_edit_check, resolve_post_edit_check_with_trust,
 };
 pub use import::{
     ImportApplyResult, ImportReport, ImportSource, ImportedMcpServer, ImportedSkill,
@@ -150,11 +150,13 @@ pub use mentions::{
 pub use models::{
     BUILTIN_HARNESS_PRESETS, BUILTIN_PROVIDERS, CacheWarmingMode, ExternalHarnessKind,
     ExternalHarnessPreset, ExternalHarnessSpec, ModelInfo, ModelLoadStatus, ModelPricing,
-    ProviderPreset, ReasoningEffort, ReasoningSummary, RequestOverrides, TextVerbosity,
+    ProviderPreset, ReasoningEffort, ReasoningSummary, RequestOverrides, SamplingOverrides,
+    TextVerbosity,
     WireProtocol, completions_url, default_stream_idle_timeout, endpoint_url, estimate_cost_usd,
     estimate_model_pricing, fetch_models, find_binary_on_path, find_harness_preset,
     find_provider_by_url, find_provider_preset, format_usd, infer_context_window, is_local_url,
-    normalize_base_url, suggest_profile_name_from_url, validate_and_normalize_endpoint_url,
+    normalize_base_url, request_router_model_load, router_load_url, suggest_profile_name_from_url,
+    validate_and_normalize_endpoint_url,
 };
 pub use path_rules::{
     PathBoundaryRules, SUGGESTED_HIDDEN_PATHS, SUGGESTED_WRITE_PROTECTED_PATHS, glob_match_ci,

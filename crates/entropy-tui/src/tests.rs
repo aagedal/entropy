@@ -4420,7 +4420,7 @@ async fn background_thread_flushes_queued_compact_then_prompt_and_handles_stop_a
     state.apply_event(TuiEvent::Connected {
         seq: state.connect_seq,
         chat_id: None,
-        connection: offline_conn,
+        connection: Box::new(offline_conn),
     });
     flush_queued_work(&mut state, &tx);
     {

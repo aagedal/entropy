@@ -492,7 +492,7 @@ pub enum TuiEvent {
     Connected {
         seq: u64,
         chat_id: Option<String>,
-        connection: Connection,
+        connection: Box<Connection>,
     },
     SkillsLoaded {
         seq: u64,

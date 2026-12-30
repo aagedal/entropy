@@ -932,7 +932,7 @@ fn async_event_generation_guards_checkpoint_cap_and_subagent_output_cap() {
     state.apply_event(TuiEvent::Connected {
         seq: 2,
         chat_id: None,
-        connection: stale_conn,
+        connection: Box::new(stale_conn),
     });
     assert_eq!(state.connection.model, "qwen3-coder");
 
@@ -1447,7 +1447,7 @@ fn trust_plan_mode_rewind_models_memory_and_provider_target_hardening() {
     state.apply_event(TuiEvent::Connected {
         seq: 1,
         chat_id: None,
-        connection: conn,
+        connection: Box::new(conn),
     });
     // Stale ModelsLoaded must be ignored without reverting the updated overlay.
     state.apply_event(TuiEvent::ModelsLoaded {
@@ -2494,7 +2494,7 @@ fn provider_model_and_reasoning_changes_persist_across_sessions() {
     state.apply_event(TuiEvent::Connected {
         seq: 1,
         chat_id: None,
-        connection: auto_conn,
+        connection: Box::new(auto_conn),
     });
     assert!(!state.persist_after_connect);
     // In-memory `state.config` mirrors the cleared endpoint so next spec resolves to auto-detect.
@@ -2573,7 +2573,7 @@ fn provider_model_and_reasoning_changes_persist_across_sessions() {
     state.apply_event(TuiEvent::Connected {
         seq: 2,
         chat_id: None,
-        connection: bogus_conn,
+        connection: Box::new(bogus_conn),
     });
     assert!(!state.persist_after_connect);
     assert_eq!(
@@ -5428,7 +5428,7 @@ fn multi_thread_connection_events_composer_undo_state_race_rewind_and_followup_i
     state.apply_event(TuiEvent::Connected {
         seq: 10,
         chat_id: Some(thread_a.clone()),
-        connection: conn_a,
+        connection: Box::new(conn_a),
     });
     assert_eq!(state.connection.model, "thread-b-model");
     assert_eq!(
@@ -5670,7 +5670,7 @@ fn multi_thread_connect_persist_profile_toolset_and_web_search_status_stay_isola
     state.apply_event(TuiEvent::Connected {
         seq: seq_a,
         chat_id: Some(thread_a.clone()),
-        connection: bg_conn_updated,
+        connection: Box::new(bg_conn_updated),
     });
     assert!(
         !state.pending_connect_persist.contains_key(&seq_a),
@@ -5750,7 +5750,7 @@ fn multithread_startup_broadcast_minimal_auto_allow_external_followup_and_endpoi
     state.apply_event(TuiEvent::Connected {
         seq: 1,
         chat_id: None,
-        connection: startup_conn,
+        connection: Box::new(startup_conn),
     });
     assert!(
         state

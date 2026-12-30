@@ -79,6 +79,10 @@ All custom endpoints are stored as standard `[profiles.<name>]` entries in `~/.c
 | **Cloud** (OpenAI-compatible) | `openrouter`, `deepseek`, `groq`, `cerebras`, `xai`, `mistral`, `moonshot` (`kimi`), `zai` (`glm`/`zhipu`), `minimax`, `dashscope` (`qwen`), `together`, `fireworks`, `nvidia` (`nim`), `sambanova`, `deepinfra`, `nebius`, `huggingface` (`hf`), `vercel` (`ai-gateway`), `github-models`, `chutes`, `venice`, `baseten`, `ollama-cloud` | Reads standard `<PROVIDER>_API_KEY` env vars (and common aliases such as `GOOGLE_API_KEY`, `KIMI_API_KEY`, `ZHIPU_API_KEY`, `QWEN_API_KEY`, `HUGGINGFACE_HUB_TOKEN`) automatically. |
 | **External CLI Harnesses** (uses your CLI subscription) | `claude-code` (`claude`), `codex` (`codex app-server`), `antigravity` / `agy` (`agy acp`), `opencode` (`opencode acp`), `gemini-cli` (`gemini --experimental-acp`), `claude-acp`, `codex-acp` | Delegates turns to an installed external CLI over native drivers (`claude` stream-json, `codex app-server`) or ACP v1 stdio. |
 
+### llama-server Router Mode
+
+When `llama-server` runs as a model router (`llama-server --models-dir …` or a `--models-preset` file), `/model` lists every model the router knows, with a status badge: `loaded`, `sleeping`, `loading`, `unloaded`, `downloading` or `failed`. Loaded and sleeping models are listed first, and paused downloads (`incomplete`) are hidden. When you pick an `unloaded` or `failed` model, Entropy sends a best-effort `POST /models/load` to the router, so the model starts loading while you type and selection also works on routers started with `--no-models-autoload`. Single-model servers are unaffected. A model's context window comes from the router's `context_length`, which the router reports even before the model is loaded.
+
 ### External CLI Harness Backends (Subscriptions via Entropy TUI)
 
 You can drive external subscription-backed CLI coding harnesses through the Entropy TUI without configuring API keys in Entropy — authentication uses your existing CLI login (`claude login`, `codex login`, `gemini`, `opencode`, etc.).
@@ -102,7 +106,29 @@ You can drive external subscription-backed CLI coding harnesses through the Entr
   ```
 - **Clear TUI indication & feature differences**: Whenever an external CLI harness is active, Entropy shows an `EXT · <HARNESS>` badge in the top bar, a persistent `⇄ External harness` banner strip, a welcome-card notice, and external-backend details in `/status`. Tools, context pruning/compaction, MCP/LSP servers, and sandboxing are owned by the external CLI; Entropy-native features such as `/tools` presets, `/minimal`, `/btw`, `/oracle`, `/review`, and idle cache warming are unavailable while an external harness is active (visual toggles like `/tools expand`, themes, diff/copy/vim, approvals, and git checkpoints continue to work).
 
-Per-profile options also include `base_url`, `wire`, `api_key_env`, `context_window`, `reasoning_effort`, `first_step_effort`, `reasoning_summary`, `verbosity` (`"auto"` | `"low"` | `"medium"` | `"high"`), `cache_warming` (`"off"` | `"idle"`), `stream_idle_timeout_secs`, `temperature`, `top_p`, `minimal_context`, `[profiles.<name>.toolset]`, `[profiles.<name>.extra_body]`, `[profiles.<name>.headers]`, and external CLI harness fields (`harness`, `command`, `args`, `env`).
+Per-profile options also include `base_url`, `wire`, `api_key_env`, `context_window`, `reasoning_effort`, `first_step_effort`, `reasoning_summary`, `verbosity` (`"auto"` | `"low"` | `"medium"` | `"high"`), `cache_warming` (`"off"` | `"idle"`), `stream_idle_timeout_secs`, `temperature`, `top_p`, `minimal_context`, `[profiles.<name>.toolset]`, `[profiles.<name>.extra_body]`, `[profiles.<name>.sampling_by_effort.<level>]`, `[profiles.<name>.headers]`, and external CLI harness fields (`harness`, `command`, `args`, `env`).
+
+#### Sampling per reasoning effort
+
+Many local thinking models recommend different sampling settings with thinking on and off. `[profiles.<name>.sampling_by_effort.<level>]` overrides `temperature`, `top_p` and `extra_body` keys (such as `top_k` or `min_p`) whenever a request runs at that effort. The key is the request's effective effort: `first_step_effort` on the first request of a prompt, `reasoning_effort` (or `--think` / the TUI toggle) after that. Fields you leave out fall back to the profile's own `temperature` / `top_p` / `extra_body`, and levels without an entry use the base values unchanged. Valid keys are `auto`, `off`, `low`, `medium`, `high` and `xhigh`.
+
+```toml
+[profiles.local]
+provider = "llama-server"
+reasoning_effort = "high"
+temperature = 0.7          # base / fallback
+
+[profiles.local.sampling_by_effort.high]
+temperature = 0.6
+top_p = 0.95
+extra_body = { top_k = 20, min_p = 0.0 }
+
+[profiles.local.sampling_by_effort.off]
+temperature = 0.7
+top_p = 0.8
+```
+
+Sampling fields only change request parameters, never the prompt, so switching effort keeps the llama.cpp KV cache and cloud prompt caches warm. Provider guards still apply: for example, `temperature` and `top_p` are dropped while Anthropic extended thinking or OpenAI reasoning is active. Like the rest of a profile, this is withheld from a repository `.entropy/config.toml` until the workspace is trusted.
 
 ---
 
@@ -229,11 +255,69 @@ name = "check"
 description = "Run cargo check on the workspace"
 command = "cargo check --workspace"
 
-# Lifecycle hooks: session-start | user-prompt | pre-tool | post-edit | post-tool | pre-compact | stop | post-turn
+# Lifecycle hooks: session-start | user-prompt | pre-tool | post-edit | post-tool | pre-compact |
+#                  stop | post-turn | needs-input | interrupt | subagent-stop
 [[hooks]]
 event = "post-edit"
 command = "cargo fmt --check"
 ```
+
+### Lifecycle hooks
+
+Hooks run through the workspace command runner (so `--sandbox` applies), add zero prompt tokens, and are trust-gated like every other `[[hooks]]` entry in a repository `.entropy/config.toml`. Each hook gets `ENTROPY_HOOK_EVENT`, `ENTROPY_TOOL_NAME`, `ENTROPY_TOOL_PATH`, `ENTROPY_TOOL_ARGS` and `ENTROPY_HOOK_REASON` in its environment, and the `{{tool}}`, `{{path}}`, `{{args}}` (alias `{{prompt}}`) and `{{reason}}` placeholders are safely shell-quoted. `tools = [...]` narrows a hook to specific tools, and `timeout_secs` defaults to 15 (max 120).
+
+| Event | When | Effect |
+| :--- | :--- | :--- |
+| `session-start` | First turn of a fresh session | Failures / stdout shown as notices |
+| `user-prompt` | Before a prompt reaches the model (`{{prompt}}`) | Non-zero exit blocks the turn; stdout is added as context |
+| `pre-tool` | Before a tool runs | Non-zero exit, error or timeout **blocks** the call (fail-closed) |
+| `post-edit` | After an `edit`/`write` batch | Non-zero exit appends a diagnostic tail |
+| `post-tool` | After a tool runs | Non-zero exit appends a diagnostic tail; with `rewrite = true`, replaces the result (see below) |
+| `pre-compact` | Before Stage 2 compaction | Stdout becomes extra compaction guidance |
+| `stop` | Before a turn ends with no tool calls | Non-zero exit sends the agent back to work (bounded retries) |
+| `post-turn` | When a turn completes | Failures shown as notices |
+| `needs-input` | The agent is blocked on you: a tool approval or an `ask_user` question | Detached notification |
+| `interrupt` | You stopped a running turn | Detached notification |
+| `subagent-stop` | A sub-agent (foreground or background) finished | Detached notification |
+
+The last three are **fire-and-forget**: they run on a background task, never delay the prompt or turn, ignore exit codes, and are bounded only by `timeout_secs`. They fire from the engine, so they work the same in the TUI, `--rpc` and `--acp`.
+
+- `needs-input`: `{{reason}}` is `approval` or `question`, `ENTROPY_TOOL_NAME` is the tool waiting for approval (or `ask_user`), and `ENTROPY_TOOL_ARGS` is JSON such as `{"chat":"…","reason":"approval","tool":"bash","call_id":"…","arguments":"{\"command\":\"…\"}"}` (arguments clipped to 4 KiB) or `{"chat":"…","reason":"question","tool":"ask_user","questions":["…"]}`. A `tools` filter matches the tool name.
+- `interrupt`: `{{reason}}` is `user` and `ENTROPY_TOOL_ARGS` is `{"chat":"…","reason":"user"}`.
+- `subagent-stop`: `{{reason}}` is the outcome (`completed`, `error` or `cancelled`), and `ENTROPY_TOOL_ARGS` is `{"id","role","mode","outcome","background","summary"}` with the summary clipped to 2 KiB. A `tools` filter matches the sub-agent **role** (for example `["Explore"]`).
+
+```toml
+# Desktop notification whenever Entropy is waiting for you
+[[hooks]]
+event = "needs-input"
+command = "notify-send 'Entropy needs input' \"$ENTROPY_HOOK_REASON: $ENTROPY_TOOL_NAME\""
+
+[[hooks]]
+event = "subagent-stop"
+command = "notify-send 'Sub-agent finished' {{reason}}"
+```
+
+#### Rewriting or redacting tool output (`post-tool` + `rewrite = true`)
+
+A `post-tool` hook with `rewrite = true` gets the tool result on **stdin**, and when it exits 0 its output **replaces** the result the model sees and the session stores. Use it to redact secrets or trim noisy output:
+
+```toml
+[[hooks]]
+event = "post-tool"
+tools = ["bash", "read"]
+command = "sed -E 's/(api[_-]?key|token)=[^ ]+/\\1=[REDACTED]/gI'"
+rewrite = true
+on_failure = "block"   # "keep" (default) | "block"
+```
+
+- Input is the model-visible text of the result (an attached image is kept unchanged; a richer TUI-only display is dropped so the TUI shows the rewritten text). Input over 256 KiB is cut off and `ENTROPY_TOOL_OUTPUT_TRUNCATED=1` is set, so only the hook's output ever reaches the model. Output over 128 KiB is clipped, trailing newlines are trimmed, and empty output becomes `(no output)`.
+- stdout and stderr are both captured, so send diagnostics to `/dev/null` or a log file rather than stderr.
+- Several rewrite hooks run in config order, each reading the previous hook's output. Plain `post-tool` hooks still run and append their diagnostics.
+- **On failure** (non-zero exit, error or timeout):
+  - `on_failure = "keep"` (default, fail-open): the original result is kept and a diagnostic tail is appended.
+  - `on_failure = "block"` (fail-closed, recommended for redaction): the result is replaced with `[withheld: post-tool rewrite hook failed (…)]`, no hook output tail is added (it could echo the unredacted text), and later rewrite hooks are skipped.
+- Live streaming output in the TUI (for example a running `bash` command) is shown before the hook runs. Only the final result is rewritten.
+- Rewrite hooks need the local or OS-sandboxed command runner. They fail (and follow `on_failure`) on runners that can't pass stdin.
 
 Remote Streamable HTTP MCP servers also support OAuth 2.0 (`client_credentials` and interactive PKCE + RFC 7591 Dynamic Client Registration via `entropy --mcp-auth <server>` or `/mcp auth <server>`).
 
