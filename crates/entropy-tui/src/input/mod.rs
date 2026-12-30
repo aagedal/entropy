@@ -2,6 +2,7 @@
 
 mod actions;
 mod mouse;
+mod named_actions;
 mod overlay_keys;
 mod vim_copy;
 
@@ -14,6 +15,9 @@ pub(crate) use actions::{
 };
 pub(crate) use mouse::handle_mouse_event;
 pub(crate) use overlay_keys::handle_overlay_paste;
+#[cfg(test)]
+pub(crate) use named_actions::named_action;
+pub(crate) use named_actions::NAMED_ACTIONS;
 
 use std::sync::atomic::Ordering;
 
@@ -24,7 +28,7 @@ use unicode_segmentation::UnicodeSegmentation as _;
 use crate::state::{AppState, Overlay, TuiEvent};
 use crate::{spawn_quick_shell, submit_user_message};
 
-use actions::{extract_last_user_prompt_text, spawn_worktrees_refresh};
+use actions::extract_last_user_prompt_text;
 use overlay_keys::handle_overlay_key;
 use vim_copy::handle_vim_copy_mode_key;
 
@@ -472,31 +476,13 @@ pub(crate) fn handle_key_event(
     let macos_opt_chars = state.config.macos_option_shortcuts_enabled();
     if let Some(shortcut) = match_alt_shortcut_with(key, macos_opt_chars) {
         match shortcut {
-            AltShortcut::RawScrollback => return LoopEffect::RawScrollback,
-            AltShortcut::CopyPicker => {
-                state.open_copy_overlay(None);
-                return LoopEffect::None;
-            }
-            AltShortcut::VimCopy => {
-                state.enter_transcript_copy_mode();
-                return LoopEffect::None;
-            }
-            AltShortcut::StashDraft => {
-                state.stash_or_pop_composer(false);
-                return LoopEffect::None;
-            }
-            AltShortcut::Threads => {
-                state.open_threads_overlay();
-                return LoopEffect::None;
-            }
-            AltShortcut::Provider => {
-                state.open_providers_overlay();
-                return LoopEffect::None;
-            }
-            AltShortcut::Model => {
-                let action = state.open_models_overlay();
-                return dispatch_action(state, action, tx);
-            }
+            AltShortcut::RawScrollback => return named_actions::open_raw_scrollback(state, tx),
+            AltShortcut::CopyPicker => return named_actions::open_copy_picker(state, tx),
+            AltShortcut::VimCopy => return named_actions::enter_copy_mode(state, tx),
+            AltShortcut::StashDraft => return named_actions::stash_draft(state, tx),
+            AltShortcut::Threads => return named_actions::open_threads(state, tx),
+            AltShortcut::Provider => return named_actions::open_provider_picker(state, tx),
+            AltShortcut::Model => return named_actions::open_model_picker(state, tx),
             AltShortcut::WordLeft => {
                 state.composer.move_word_left();
                 return LoopEffect::None;
@@ -547,23 +533,14 @@ pub(crate) fn handle_key_event(
         match key.code {
             KeyCode::Char('a') => {
                 if state.composer.text.is_empty() {
-                    state.open_agents_overlay();
-                } else {
-                    state.composer.move_home();
+                    return named_actions::open_subagents(state, tx);
                 }
+                state.composer.move_home();
                 return LoopEffect::None;
             }
-            KeyCode::Char('b') => {
-                state.open_commands_overlay();
-                return LoopEffect::None;
-            }
-            KeyCode::Char('f') => {
-                state.open_transcript_search();
-                return LoopEffect::None;
-            }
-            KeyCode::Char('g') => {
-                return LoopEffect::OpenEditor;
-            }
+            KeyCode::Char('b') => return named_actions::open_commands_view(state, tx),
+            KeyCode::Char('f') => return named_actions::open_transcript_search(state, tx),
+            KeyCode::Char('g') => return named_actions::edit_in_external_editor(state, tx),
             KeyCode::Backspace => {
                 state.composer.delete_word_back();
                 state.on_composer_edited();
@@ -584,29 +561,18 @@ pub(crate) fn handle_key_event(
                 state.on_composer_edited();
                 return LoopEffect::None;
             }
-            KeyCode::Char('o') => {
-                return LoopEffect::CopyLastResponse;
-            }
-            KeyCode::Char('t') => {
-                state.toggle_thinking_visibility();
-                return LoopEffect::None;
-            }
+            KeyCode::Char('o') => return named_actions::copy_last_response(state, tx),
+            KeyCode::Char('t') => return named_actions::toggle_thinking(state, tx),
             KeyCode::Char('e') => {
                 if state.composer.text.is_empty() {
-                    state.toggle_expand_tools();
-                } else {
-                    state.composer.move_end();
+                    return named_actions::toggle_tool_cards(state, tx);
                 }
+                state.composer.move_end();
                 return LoopEffect::None;
             }
-            KeyCode::Char('s') => {
-                state.open_sessions_overlay();
-                spawn_worktrees_refresh(state, tx);
-                return LoopEffect::None;
-            }
+            KeyCode::Char('s') => return named_actions::open_sessions(state, tx),
             KeyCode::Char('r') if !(state.vim_composer_enabled && state.composer_vim_normal) => {
-                state.open_history_search();
-                return LoopEffect::None;
+                return named_actions::open_history_search(state, tx);
             }
             KeyCode::Char('u') => {
                 if state.composer.text.is_empty() {
@@ -646,15 +612,11 @@ pub(crate) fn handle_key_event(
                 state.composer.move_word_right();
                 return LoopEffect::None;
             }
-            KeyCode::Up => {
-                state.jump_prev_user_message();
-                return LoopEffect::None;
-            }
-            KeyCode::Down => {
-                state.jump_next_user_message();
-                return LoopEffect::None;
-            }
+            KeyCode::Up => return named_actions::jump_prev_user_message(state, tx),
+            KeyCode::Down => return named_actions::jump_next_user_message(state, tx),
             KeyCode::Char('p') => {
+                // `Ctrl+P` moves up inside an open `/` or `@` autocomplete popup; otherwise it
+                // opens the fuzzy command palette.
                 if state.move_slash_selection(-1) {
                     state.slash_navigated = true;
                     return LoopEffect::None;
@@ -662,6 +624,8 @@ pub(crate) fn handle_key_event(
                 if state.move_at_selection(-1) {
                     return LoopEffect::None;
                 }
+                state.open_command_palette();
+                return LoopEffect::None;
             }
             KeyCode::Char('n') => {
                 if state.move_slash_selection(1) {
@@ -677,9 +641,7 @@ pub(crate) fn handle_key_event(
                 state.on_composer_edited();
                 return LoopEffect::None;
             }
-            KeyCode::Char('v') => {
-                return LoopEffect::PasteClipboardImage;
-            }
+            KeyCode::Char('v') => return named_actions::paste_clipboard_image(state, tx),
             _ => {}
         }
     }
@@ -937,10 +899,7 @@ pub(crate) fn handle_key_event(
         KeyCode::BackTab if has_at_suggestions => {
             state.move_at_selection(-1);
         }
-        KeyCode::BackTab => {
-            let action = state.toggle_plan_mode();
-            return dispatch_action(state, action, tx);
-        }
+        KeyCode::BackTab => return named_actions::toggle_plan_mode(state, tx),
         KeyCode::PageUp => {
             if key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) {
                 state.jump_prev_user_message();
@@ -1151,15 +1110,9 @@ pub(crate) fn handle_key_event(
                 state.at_dismissed = true;
             }
         }
-        KeyCode::F(1) => {
-            state.open_shortcuts_overlay();
-        }
-        KeyCode::F(6) => {
-            state.open_commands_overlay();
-        }
-        KeyCode::F(7) => {
-            state.toggle_docked_sidebars();
-        }
+        KeyCode::F(1) => return named_actions::open_shortcuts(state, tx),
+        KeyCode::F(6) => return named_actions::open_commands_view(state, tx),
+        KeyCode::F(7) => return named_actions::toggle_sidebar(state, tx),
         KeyCode::Char('?')
             if state.composer.text.is_empty()
                 && !key
@@ -1167,7 +1120,7 @@ pub(crate) fn handle_key_event(
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
         {
             state.last_esc_at = None;
-            state.open_shortcuts_overlay();
+            return named_actions::open_shortcuts(state, tx);
         }
         KeyCode::Char(ch) if is_text_char_modifiers(key.modifiers) => {
             state.last_esc_at = None;

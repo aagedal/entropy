@@ -7,6 +7,7 @@ mod composer;
 mod copy;
 mod events;
 mod helpers;
+mod palette;
 mod threads;
 mod tools_inspect;
 mod tree;
@@ -33,6 +34,9 @@ pub use helpers::{approval_label, fmt_duration_ms, parse_context_window_arg, tru
 pub(crate) use helpers::{
     canonicalize_workspace_path, mutate_global_config_file, parse_mcp_command_line,
 };
+#[cfg(test)]
+pub use palette::PALETTE_MRU_CAP;
+pub use palette::{CommandPaletteState, PaletteEntry, PaletteKind, PaletteTarget};
 pub use threads::{BackgroundThread, ThreadStatus};
 pub(crate) use threads::{ensure_title_from_prompt, restore_queued_prompt_to_bg_draft};
 pub use tools_inspect::{
@@ -299,6 +303,8 @@ pub struct AppState {
     /// When true, collapses the right-hand docked Sub-agents / Commands sidebars on wide terminals
     /// (falling back to compact status pills until toggled back with `F7` or `/sidebar`).
     pub sidebar_hidden: bool,
+    /// Recently run command-palette entry keys for this session, most recent first.
+    pub palette_mru: Vec<String>,
     /// Single-slot composer prompt stash (`/stash` to save/pop a draft without losing it).
     pub prompt_stash: Option<String>,
     pub inline_mode: bool,
@@ -583,6 +589,7 @@ impl AppState {
             transcript_hit_rows: RefCell::new(Vec::new()),
             visible_plain_lines: RefCell::new((0, Vec::new())),
             sidebar_hidden: false,
+            palette_mru: Vec::new(),
             prompt_stash: None,
             inline_mode: false,
             raw_mode: false,

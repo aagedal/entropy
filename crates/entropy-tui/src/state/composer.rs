@@ -615,6 +615,19 @@ impl Composer {
         self.bump_text_gen();
     }
 
+    /// Replaces the whole draft with `text` (cursor at the end) as a single undoable edit.
+    pub fn replace_all(&mut self, text: &str) {
+        if self.text.is_empty() {
+            self.clear();
+            self.insert_str(text);
+            return;
+        }
+        self.clear();
+        let undo_len = self.undo_stack.len();
+        self.insert_str(text);
+        self.undo_stack.truncate(undo_len);
+    }
+
     pub fn clear(&mut self) {
         if !self.text.is_empty() {
             self.push_undo_snapshot();
@@ -1116,6 +1129,27 @@ const COPY_CMD_DESC: &str = "Pick & copy latest bash commands, outputs, code, or
 #[cfg(not(target_os = "macos"))]
 const COPY_CMD_DESC: &str = "Pick & copy latest bash commands, outputs, code, or replies (Alt+C)";
 
+/// Built-in slash commands as `(name, arg_hint, description, needs_arg)` rows.
+pub(super) fn builtin_slash_commands() -> &'static [(&'static str, &'static str, &'static str, bool)] {
+    BUILTIN_SLASH_COMMANDS
+}
+
+/// Formats an MCP prompt's arguments as a dimmed hint (`<required> [optional]`).
+pub(super) fn mcp_prompt_arg_hint(prompt: &entropy::McpPromptInfo) -> String {
+    prompt
+        .arguments
+        .iter()
+        .map(|a| {
+            if a.required {
+                format!("<{}>", a.name)
+            } else {
+                format!("[{}]", a.name)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub(super) fn is_builtin_slash_command(lower: &str) -> bool {
     BUILTIN_SLASH_COMMANDS.iter().any(|&(name, _, _, _)| name == lower)
 }
@@ -1185,6 +1219,7 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("width", "[cols|auto|off]", "Cap max conversation column width on wide terminals (default 120; /width off for full)", false),
     ("cd", "[path|-|~]", "Switch active workspace directory (resets trust, approvals, & session)", false),
     ("update", "[check|<version>|--force]", "Check for or install a new verified Entropy release", false),
+    ("palette", "", "Fuzzy-search every command, skill, agent & keybinding action (Ctrl+P)", false),
     ("keys", "", "Open keyboard shortcuts viewer (? or F1)", false),
     ("help", "", "Show slash commands", false),
     ("quit", "", "Exit Entropy", false),
@@ -2230,22 +2265,7 @@ impl AppState {
                     continue;
                 }
                 let has_required = prompt.arguments.iter().any(|a| a.required);
-                let arg_hint = if prompt.arguments.is_empty() {
-                    String::new()
-                } else {
-                    prompt
-                        .arguments
-                        .iter()
-                        .map(|a| {
-                            if a.required {
-                                format!("<{}>", a.name)
-                            } else {
-                                format!("[{}]", a.name)
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                };
+                let arg_hint = mcp_prompt_arg_hint(&prompt);
                 let desc = if prompt.description.is_empty() {
                     format!("Run MCP prompt `{}` from `{}`", prompt.name, prompt.server)
                 } else {

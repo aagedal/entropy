@@ -1683,6 +1683,10 @@ impl AppState {
                 self.open_shortcuts_overlay();
                 CommandAction::None
             }
+            "palette" | "command-palette" => {
+                self.open_command_palette();
+                CommandAction::None
+            }
             "plan" => {
                 let arg = rest.trim().to_ascii_lowercase();
                 match arg.as_str() {

@@ -2,6 +2,7 @@
 
 mod agents_commands;
 mod mcp;
+mod palette;
 mod stats_copy_diff;
 mod status_context;
 mod threads;
@@ -35,6 +36,7 @@ use agents_commands::{
     draw_commands_list_overlay,
 };
 use mcp::draw_mcp_overlay;
+use palette::draw_command_palette;
 use stats_copy_diff::{
     draw_copy_overlay, draw_diff_overlay, draw_entropy_overlay, draw_provider_api_key_prompt,
     draw_shortcuts_overlay, draw_skill_detail_overlay, draw_stats_overlay,
@@ -109,6 +111,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
         | Overlay::Copy { .. } => {
             centered_rect(84, 78, area)
         }
+        Overlay::Palette(_) => centered_rect(76, 72, area),
         Overlay::Entropy { fullscreen: true, .. } => area,
         Overlay::Entropy {
             fullscreen: false, ..
@@ -588,6 +591,9 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             let mut list_state = ListState::default();
             list_state.select(Some((*selected).min(hits.len().saturating_sub(1))));
             frame.render_stateful_widget(list, chunks[1], &mut list_state);
+        }
+        Overlay::Palette(palette) => {
+            draw_command_palette(frame, popup, state, palette);
         }
         Overlay::HistorySearch { query, selected } => {
             let match_indices = state.cached_history_search_indices(query);
@@ -1402,6 +1408,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 help_row("/import [skills] [src]", "Migrate MCP servers or skills (--apply / --adapt)"),
                 help_row("/cd [path] · /update", "Switch workspace directory · check/install Entropy updates"),
                 help_row("/entropy [full|loop|stop]", "Replay 3D animation, `full` hi-res loop, or toggle `loop`"),
+                help_row("/palette (Ctrl+P)", "Fuzzy command palette: every command, skill, agent & keybinding action"),
                 help_row("/keys · /quit", "Open keyboard shortcuts viewer · exit Entropy"),
             ];
             let block = Block::default()
