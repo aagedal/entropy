@@ -28,7 +28,7 @@ use super::{
     BoundedLineReader, DEFAULT_EXTERNAL_CONTEXT_WINDOW, ExternalToolInfo, ExternalToolSource,
     ExternalTurnRequest, HARNESS_CANCEL_GRACE, HARNESS_RPC_TIMEOUT, MAX_HARNESS_LINE_BYTES,
     build_harness_command, emit_assistant_text, emit_assistant_tool_call, emit_tool_result,
-    emit_turn_metrics, format_stderr_tail, normalize_external_tool_call, persist_external_chat,
+    emit_turn_metrics, format_stderr_tail, harness_usage_model, HarnessTurnUsage, normalize_external_tool_call, persist_external_chat,
     request_external_approval, spawn_stderr_collector,
 };
 
@@ -211,6 +211,8 @@ pub(crate) struct CodexClientProcess {
     next_id: u64,
     active_thread_id: Option<String>,
     applied_sandbox: Option<&'static str>,
+    /// Model the active thread runs on, as reported by `thread/start` / `thread/resume`.
+    active_model: Option<String>,
     /// Set once the transport is desynchronized (timeout, cancel mid-RPC, EOF, line overflow, or
     /// cancel-grace force-kill) so warm-pool callers evict the process immediately.
     tainted: bool,
@@ -266,6 +268,7 @@ impl CodexClientProcess {
             next_id: 1,
             active_thread_id: None,
             applied_sandbox: None,
+            active_model: None,
             tainted: false,
         };
         proc.initialize().await?;
@@ -501,6 +504,13 @@ impl CodexClientProcess {
         Ok(())
     }
 
+    /// Remembers the model a `thread/start` / `thread/resume` response says the thread runs on.
+    fn note_thread_model(&mut self, res: &Value) {
+        if let Some(model) = res["model"].as_str().map(str::trim).filter(|m| !m.is_empty()) {
+            self.active_model = Some(model.to_string());
+        }
+    }
+
     async fn ensure_thread(
         &mut self,
         req: &ExternalTurnRequest,
@@ -536,8 +546,10 @@ impl CodexClientProcess {
                 if let Some(m) = model {
                     params["model"] = Value::String(m.to_string());
                 }
-                self.call_simple_cancellable("thread/resume", params, Some(stopped))
+                let res = self
+                    .call_simple_cancellable("thread/resume", params, Some(stopped))
                     .await?;
+                self.note_thread_model(&res);
                 self.applied_sandbox = Some(sandbox);
                 return Ok(tid);
             }
@@ -546,6 +558,7 @@ impl CodexClientProcess {
             // chat's current thread (if any) or start a fresh `thread/start`.
             self.active_thread_id = None;
             self.applied_sandbox = None;
+            self.active_model = None;
         }
 
         if let Some(saved) = chat
@@ -566,7 +579,8 @@ impl CodexClientProcess {
                 .call_simple_cancellable("thread/resume", params, Some(stopped))
                 .await
             {
-                Ok(_) => {
+                Ok(res) => {
+                    self.note_thread_model(&res);
                     self.active_thread_id = Some(saved.session_id.clone());
                     self.applied_sandbox = Some(sandbox);
                     return Ok(saved.session_id.clone());
@@ -595,6 +609,7 @@ impl CodexClientProcess {
             .filter(|s| !s.trim().is_empty())
             .context("Codex `thread/start` did not return `thread.id`")?
             .to_string();
+        self.note_thread_model(&res);
         self.active_thread_id = Some(tid.clone());
         self.applied_sandbox = Some(sandbox);
         Ok(tid)
@@ -1137,17 +1152,28 @@ impl CodexClientProcess {
             );
         }
 
+        let chat_id = chat.id.clone();
         emit_turn_metrics(
             sink,
-            &chat.id,
-            started.elapsed().as_millis() as u64,
-            tool_calls_count,
-            prompt_tokens,
-            completion_tokens,
-            cached_tokens,
-            cache_write_tokens,
-            None,
-        );
+            &req.store,
+            &chat_id,
+            HarnessTurnUsage {
+                harness: entropy::harness_label(ExternalHarnessKind::Codex, None),
+                model: harness_usage_model(
+                    self.active_model.as_deref(),
+                    req.model.as_deref(),
+                    "codex",
+                ),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                tool_calls: tool_calls_count,
+                prompt_tokens,
+                completion_tokens,
+                cached_tokens,
+                cache_write_tokens,
+                reported_cost_usd: None,
+            },
+        )
+        .await;
         persist_external_chat(
             &req.store,
             chat,

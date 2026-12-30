@@ -503,6 +503,24 @@ out({"type": "result", "session_id": "s1", "is_error": False, "total_cost_usd": 
         .expect("turn metrics");
     assert_eq!((m.prompt_tokens, m.completion_tokens, m.cached_tokens), (92_080, 480, 2050));
     assert_eq!(m.estimated_cost_usd, Some(0.5));
+
+    // The turn lands in the `/stats` ledger under the init model, labelled as Claude Code, and
+    // its reported cost wins over the pricing table.
+    let ledger = entropy::UsageStore::for_chat_store(&ChatStore::at(dir.join("chats")))
+        .load()
+        .expect("usage ledger");
+    let rec = ledger
+        .models
+        .values()
+        .find(|r| r.harness == "Claude Code")
+        .expect("Claude Code usage recorded");
+    assert_eq!(rec.model, "claude-opus-4-6");
+    assert_eq!(rec.provider, "Claude Code");
+    assert!(!rec.is_local);
+    assert_eq!((rec.turns, rec.prompt_tokens, rec.completion_tokens), (1, 92_080, 480));
+    let summary = entropy::UsageStatsSummary::build(&ledger, &BTreeMap::new());
+    assert_eq!(summary.models[0].pricing_source, entropy::PricingSource::Reported);
+    assert_eq!(summary.models[0].estimated_cost_usd, Some(0.5));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -532,7 +550,7 @@ for raw in sys.stdin:
     elif method == "thread/start":
         print(json.dumps({
             "jsonrpc": "2.0", "id": mid,
-            "result": {"thread": {"id": "codex-thr-9"}}
+            "result": {"thread": {"id": "codex-thr-9"}, "model": "gpt-5.3-codex-live"}
         }), flush=True)
     elif method == "thread/resume":
         tid = msg["params"]["threadId"]
@@ -686,6 +704,19 @@ for raw in sys.stdin:
         (1900, 80, 1100),
         "turn totals sum every distinct model call"
     );
+    // Recorded for `/stats` under the model the thread reported, not the requested alias.
+    let ledger = entropy::UsageStore::for_chat_store(&ChatStore::at(dir.join("chats")))
+        .load()
+        .expect("usage ledger");
+    let rec = ledger
+        .models
+        .values()
+        .find(|r| r.harness == "Codex")
+        .expect("Codex usage recorded");
+    assert_eq!(rec.model, "gpt-5.3-codex-live");
+    assert_eq!(rec.provider, "Codex");
+    assert_eq!((rec.turns, rec.prompt_tokens, rec.cached_tokens), (1, 1900, 1100));
+    assert_eq!(rec.reported_cost_usd, 0.0);
 
     // 3. Remote compaction (`thread/compact/start`)
     let msg = runtime
