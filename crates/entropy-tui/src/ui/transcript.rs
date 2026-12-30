@@ -569,6 +569,7 @@ fn build_transcript_layout(
     while idx < state.chat.messages.len() {
         let msg = &state.chat.messages[idx];
         let mut grouped_render = GroupedRender::Normal;
+        let mut grouped_place: Option<GroupedPlacement> = None;
         if grouped && let Some(place) = grouped_placement(idx, msg, state, cache) {
             // While busy, the trailing (still growing) group and any step with running calls stay
             // in the per-frame tail so their row and live call lines update.
@@ -578,43 +579,22 @@ fn build_transcript_layout(
             {
                 break;
             }
-            if place.banner
-                && let Some(group) = cache.activity.group_of(idx)
-            {
-                let lines = build_activity_banner_lines(
-                    group,
-                    place.expanded,
-                    state,
-                    &cache.call_meta,
-                    width,
-                );
-                cache.prefix_seg_starts.push(cache.prefix_total_lines);
-                cache.prefix_total_lines += lines.len();
-                cache.prefix_segments.push(PrefixSegment::ActivityBanner {
-                    group_start: place.start,
-                    lines,
-                });
-            }
-            if place.end >= state.chat.messages.len() {
-                cache.prefix_activity_guard = Some((place.start, place.end));
-            }
             grouped_render = place.render;
+            grouped_place = Some(place);
         }
+        // Owned lines are only pushed once this message is known to be committed to the prefix
+        // (the normal render path below may still `break` on an unfinalized message).
+        let mut pending_call_lines: Option<Vec<Line<'static>>> = None;
         let seg_len_opt = if grouped_render == GroupedRender::Hidden {
             Some(0)
         } else if grouped_render == GroupedRender::PendingCalls {
-            let lines = render_grouped_pending_call_lines(
+            pending_call_lines = Some(render_grouped_pending_call_lines(
                 msg,
                 state,
                 &cache.call_meta,
                 &cache.completed_calls,
                 width,
-            );
-            if !lines.is_empty() {
-                cache.prefix_seg_starts.push(cache.prefix_total_lines);
-                cache.prefix_total_lines += lines.len();
-                cache.prefix_segments.push(PrefixSegment::Owned(lines));
-            }
+            ));
             Some(0)
         } else if let Some(cached) = cache.rendered_messages[idx].as_ref() {
             Some(cached.len())
@@ -657,6 +637,34 @@ fn build_transcript_layout(
         let Some(msg_len) = seg_len_opt else {
             break;
         };
+
+        if let Some(place) = grouped_place {
+            if place.banner
+                && let Some(group) = cache.activity.group_of(idx)
+            {
+                let lines = build_activity_banner_lines(
+                    group,
+                    place.expanded,
+                    state,
+                    &cache.call_meta,
+                    width,
+                );
+                cache.prefix_seg_starts.push(cache.prefix_total_lines);
+                cache.prefix_total_lines += lines.len();
+                cache.prefix_segments.push(PrefixSegment::ActivityBanner {
+                    group_start: place.start,
+                    lines,
+                });
+            }
+            if place.end >= state.chat.messages.len() {
+                cache.prefix_activity_guard = Some((place.start, place.end));
+            }
+        }
+        if let Some(lines) = pending_call_lines.filter(|l| !l.is_empty()) {
+            cache.prefix_seg_starts.push(cache.prefix_total_lines);
+            cache.prefix_total_lines += lines.len();
+            cache.prefix_segments.push(PrefixSegment::Owned(lines));
+        }
 
         if msg_len > 0 {
             if msg["role"].as_str() == Some("user") {
