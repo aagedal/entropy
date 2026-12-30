@@ -49,6 +49,7 @@ pub mod tools;
 pub mod update;
 pub mod usage_stats;
 pub mod wire;
+pub mod workflows;
 
 pub use agents::{
     AgentScope, CustomAgent, build_custom_agent_request, default_global_agent_dirs,

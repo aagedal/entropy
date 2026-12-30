@@ -6069,3 +6069,249 @@ fn plan_explicit_args_vim_normal_global_keys_empty_ask_user_custom_and_stats_alt
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+#[test]
+fn commit_split_parsing_keeps_literal_messages() {
+    assert_eq!(
+        super::commands::parse_commit_split_args("split"),
+        Some(None)
+    );
+    assert_eq!(
+        super::commands::parse_commit_split_args(" --split "),
+        Some(None)
+    );
+    assert_eq!(
+        super::commands::parse_commit_split_args("--split keep docs separate"),
+        Some(Some("keep docs separate".into()))
+    );
+    assert_eq!(
+        super::commands::parse_commit_split_args("split the parser"),
+        None
+    );
+    assert_eq!(super::commands::parse_commit_split_args("splitting"), None);
+    assert_eq!(super::commands::parse_commit_split_args("--splitx"), None);
+    assert_eq!(super::commands::parse_commit_split_args(""), None);
+
+    let mut state = test_state();
+    assert!(matches!(
+        state.handle_slash_command("/commit split"),
+        CommandAction::CommitSplit { focus: None }
+    ));
+    assert!(matches!(
+        state.handle_slash_command("/commit --split tests first"),
+        CommandAction::CommitSplit { focus: Some(ref f) } if f == "tests first"
+    ));
+    // A literal message starting with "split" still commits normally.
+    assert!(matches!(
+        state.handle_slash_command("/commit split the parser module"),
+        CommandAction::GitCommit { message: Some(ref m), stage_all: None } if m == "split the parser module"
+    ));
+    assert!(matches!(
+        state.handle_slash_command("/commit --all split"),
+        CommandAction::GitCommit { message: Some(ref m), stage_all: Some(true) } if m == "split"
+    ));
+
+    state.plan_mode = true;
+    assert!(matches!(
+        state.handle_slash_command("/commit split"),
+        CommandAction::None
+    ));
+    let last = state.notices.last().unwrap();
+    assert!(
+        last.is_error && last.text.contains("Plan mode"),
+        "{}",
+        last.text
+    );
+    state.plan_mode = false;
+
+    state.capabilities.bash = false;
+    assert!(matches!(
+        state.handle_slash_command("/commit split"),
+        CommandAction::None
+    ));
+    assert!(state.notices.last().unwrap().text.contains("bash"));
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn commit_split_turn_finish_arms_verification_only_for_its_turn() {
+    let mut state = test_state();
+    let pending = CommitSplitPending {
+        chat_id: state.chat.id.clone(),
+        turn_id: 42,
+        workspace_seq: state.workspace_seq,
+        root: state.workspace_root.clone(),
+        snapshot: entropy::git::WorkingTreeSnapshot {
+            head: None,
+            tree: "t".into(),
+            commit: "c".into(),
+        },
+    };
+    state.commit_split_pending = Some(pending);
+    state.apply_event(TuiEvent::TurnFinished {
+        project_id: state.project_id.clone(),
+        chat_id: state.chat.id.clone(),
+        turn_id: 7,
+        error: None,
+        checkpoint: None,
+        chat: None,
+    });
+    assert!(state.commit_split_pending.is_some());
+    assert!(state.commit_split_verify.is_none());
+    state.apply_event(TuiEvent::TurnFinished {
+        project_id: state.project_id.clone(),
+        chat_id: state.chat.id.clone(),
+        turn_id: 42,
+        error: None,
+        checkpoint: None,
+        chat: None,
+    });
+    assert!(state.commit_split_pending.is_none());
+    assert_eq!(
+        state.commit_split_verify.as_ref().map(|p| p.turn_id),
+        Some(42)
+    );
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn init_command_sends_focused_prompt_and_respects_read_only_modes() {
+    let mut state = test_state();
+    match state.handle_slash_command("/init build commands") {
+        CommandAction::SendPrompt(p) => {
+            assert!(p.contains("Create a new `AGENTS.md`"), "{p}");
+            assert!(p.ends_with("## User focus\nbuild commands"), "{p}");
+        }
+        other => panic!("expected SendPrompt, got {other:?}"),
+    }
+
+    std::fs::write(state.workspace_root.join("AGENTS.md"), "# Notes\n").unwrap();
+    match state.handle_slash_command("/init") {
+        CommandAction::SendPrompt(p) => {
+            assert!(p.contains("Improve the existing `AGENTS.md`"), "{p}")
+        }
+        other => panic!("expected SendPrompt, got {other:?}"),
+    }
+    assert!(
+        state
+            .notices
+            .last()
+            .unwrap()
+            .text
+            .contains("improve it in place")
+    );
+
+    state.plan_mode = true;
+    assert!(matches!(
+        state.handle_slash_command("/init"),
+        CommandAction::None
+    ));
+    let last = state.notices.last().unwrap();
+    assert!(
+        last.is_error && last.text.contains("Plan mode"),
+        "{}",
+        last.text
+    );
+    state.plan_mode = false;
+
+    state.toolset = entropy::ToolSet::from_preset(entropy::ToolPreset::ReadOnly);
+    state.toolset.bash = false;
+    assert!(matches!(
+        state.handle_slash_command("/init"),
+        CommandAction::None
+    ));
+    assert!(
+        state
+            .notices
+            .last()
+            .unwrap()
+            .text
+            .contains("file edits are disabled")
+    );
+
+    state.toolset = entropy::ToolSet::default();
+    state.busy = true;
+    assert!(matches!(
+        state.handle_slash_command("/init"),
+        CommandAction::None
+    ));
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn rename_command_sanitizes_persists_and_suggests() {
+    let mut state = test_state();
+    // Empty chat: no suggestion possible, show usage with the current title.
+    assert!(matches!(
+        state.handle_slash_command("/rename"),
+        CommandAction::None
+    ));
+    assert!(
+        state
+            .notices
+            .last()
+            .unwrap()
+            .text
+            .contains("Usage: `/rename <title>`")
+    );
+
+    // Renaming a brand-new chat only updates memory (persisted on the first turn).
+    assert!(matches!(
+        state.handle_slash_command("/rename   \"Draft  ideas\" "),
+        CommandAction::None
+    ));
+    assert_eq!(state.chat.title, "Draft ideas");
+    assert!(state.store.load(&state.project_id, &state.chat.id).is_err());
+
+    state
+        .chat
+        .messages
+        .push(json!({"role": "user", "content": "Fix the parser"}));
+    state.store.save(&mut state.chat).unwrap();
+    assert!(matches!(
+        state.handle_slash_command("/rename Parser\tfix\nignored"),
+        CommandAction::None
+    ));
+    assert_eq!(state.chat.title, "Parser fix");
+    let reloaded = state.store.load(&state.project_id, &state.chat.id).unwrap();
+    assert_eq!(reloaded.title, "Parser fix");
+
+    assert!(matches!(
+        state.handle_slash_command("/rename \"\""),
+        CommandAction::None
+    ));
+    assert!(state.notices.last().unwrap().is_error);
+    assert_eq!(state.chat.title, "Parser fix");
+
+    // With history and a native model, no argument asks for a suggestion.
+    assert!(matches!(
+        state.handle_slash_command("/rename"),
+        CommandAction::SuggestChatTitle
+    ));
+    let chat_id = state.chat.id.clone();
+    state.apply_event(TuiEvent::ChatTitleSuggested {
+        chat_id: chat_id.clone(),
+        result: Ok("Parser error recovery".into()),
+    });
+    assert_eq!(state.composer.text, "/rename Parser error recovery");
+    // An existing draft is kept; the suggestion goes into a notice instead.
+    state.apply_event(TuiEvent::ChatTitleSuggested {
+        chat_id: chat_id.clone(),
+        result: Ok("Other".into()),
+    });
+    assert_eq!(state.composer.text, "/rename Parser error recovery");
+    assert!(state.notices.last().unwrap().text.contains("/rename Other"));
+    state.apply_event(TuiEvent::ChatTitleSuggested {
+        chat_id,
+        result: Err("boom".into()),
+    });
+    assert!(state.notices.last().unwrap().is_error);
+
+    state.busy = true;
+    assert!(matches!(
+        state.handle_slash_command("/rename Later"),
+        CommandAction::None
+    ));
+    assert_eq!(state.chat.title, "Parser fix");
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}

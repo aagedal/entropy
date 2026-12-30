@@ -57,8 +57,8 @@ use crate::stdio_writer::{
 };
 
 use commands::{
-    emit_available_commands, expand_acp_skill_prompt, parse_acp_prompt_blocks_with_max_dim,
-    try_handle_acp_slash_command,
+    emit_available_commands, expand_acp_init_prompt, expand_acp_skill_prompt,
+    parse_acp_prompt_blocks_with_max_dim, try_handle_acp_slash_command,
 };
 #[cfg(test)]
 use commands::parse_acp_prompt_blocks;
@@ -1306,8 +1306,12 @@ async fn handle_client_message(
             // titles reflect what the user asked rather than `<skill name=...>`.
             let raw_prompt_for_title = prompt_text.clone();
 
-            // Expand `/skill_name [args]` if matching a discovered SKILL.md.
-            if let Some(expanded) = expand_acp_skill_prompt(prompt_text.trim(), &sess.skills) {
+            // Expand built-in `/init [focus]` into its AGENTS.md generation prompt (takes precedence
+            // over a same-named skill, matching the TUI), else `/skill_name [args]` from SKILL.md.
+            if let Some(expanded) = expand_acp_init_prompt(prompt_text.trim(), &sess.cwd) {
+                prompt_text = expanded;
+            } else if let Some(expanded) = expand_acp_skill_prompt(prompt_text.trim(), &sess.skills)
+            {
                 prompt_text = expanded;
             }
 

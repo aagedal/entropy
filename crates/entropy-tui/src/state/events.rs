@@ -741,6 +741,9 @@ impl AppState {
                     );
                 }
             }
+            TuiEvent::ChatTitleSuggested { chat_id, result } => {
+                self.apply_chat_title_suggestion(&chat_id, result);
+            }
             TuiEvent::GitActionFinished {
                 seq,
                 message,
@@ -1999,6 +2002,13 @@ impl AppState {
                 checkpoint,
                 chat: finished_chat,
             } => {
+                if self
+                    .commit_split_pending
+                    .as_ref()
+                    .is_some_and(|p| p.chat_id == chat_id && p.turn_id == turn_id)
+                {
+                    self.commit_split_verify = self.commit_split_pending.take();
+                }
                 if turn_project_id == self.project_id
                     && chat_id == self.chat.id
                     && (turn_id == 0 || turn_id == self.active_turn_id)

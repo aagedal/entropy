@@ -41,8 +41,8 @@ pub use tools_inspect::{
 pub use tree::{build_session_tree, filtered_models, filtered_providers};
 pub use types::{
     ActiveSubagent, AgentDetailView, ApplyEventOutcome, BashCommandStatus, CliConfigOverrides,
-    CommandAction, CommandDetailView, CommandViewItem, MainAgentActivity, McpAddForm,
-    McpOverlayState, McpServerDetailView, NoticeEntry, Overlay, PendingApproval,
+    CommandAction, CommandDetailView, CommandViewItem, CommitSplitPending, MainAgentActivity,
+    McpAddForm, McpOverlayState, McpServerDetailView, NoticeEntry, Overlay, PendingApproval,
     PendingQuestionState, PendingWorkspaceTrust, ProviderApiKeyPrompt, ProviderOption,
     ProviderTarget, QueuedPrompt, RewindTurn, ScreenSelection, SelectionMode, SelectionPoint,
     SlashSuggestion, StatsCostPrompt, SubagentStep, ThreadConfirmAction, ToastKind, ToolSaveTarget,
@@ -208,6 +208,10 @@ pub struct AppState {
     /// Queued `/compact [focus]` entered while a turn is running; runs automatically as soon as
     /// the current turn finishes (prior to flushing any queued follow-up prompt).
     pub queued_compact: Option<Option<String>>,
+    /// In-flight `/commit split` turn awaiting verification against its working-tree snapshot.
+    pub commit_split_pending: Option<CommitSplitPending>,
+    /// Finished `/commit split` turn whose verification the main loop should spawn next.
+    pub commit_split_verify: Option<CommitSplitPending>,
     /// Visible mid-turn queued steers (`true`) and follow-ups (`false`) shown in a persistent strip while busy.
     pub queued_turn_items: Vec<(bool, String)>,
     pub streaming_content: String,
@@ -525,6 +529,8 @@ impl AppState {
             step_started_at: None,
             queued_prompt: None,
             queued_compact: None,
+            commit_split_pending: None,
+            commit_split_verify: None,
             queued_turn_items: Vec::new(),
             streaming_content: String::new(),
             streaming_content_gen: 0,

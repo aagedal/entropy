@@ -3942,6 +3942,7 @@ pub(crate) fn spawn_model_refresh(state: &mut AppState, tx: &mpsc::UnboundedSend
 /// foreground thread and any idle, connected parked background threads (in deterministic
 /// `open_thread_order` order).
 pub(crate) fn flush_queued_work(state: &mut AppState, tx: &mpsc::UnboundedSender<TuiEvent>) {
+    input::spawn_commit_split_verification(state, tx);
     // 1. Active foreground thread.
     if !state.busy
         && !state.connection.connecting

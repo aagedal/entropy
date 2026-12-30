@@ -527,6 +527,11 @@ pub enum TuiEvent {
         seq: u64,
         result: Result<entropy::LearnMemoryResult, String>,
     },
+    /// AI-suggested session title for `/rename` (no argument), drafted into the composer.
+    ChatTitleSuggested {
+        chat_id: String,
+        result: Result<String, String>,
+    },
     SkillImportFinished {
         seq: u64,
         result: entropy::SkillImportRunOutcome,
@@ -612,6 +617,16 @@ pub enum TuiEvent {
         /// to synchronously re-read and deserialize the full chat JSON from disk on turn completion.
         chat: Option<Box<Chat>>,
     },
+}
+
+/// Pre-split snapshot for an in-flight `/commit split` agent turn, verified when that turn ends.
+#[derive(Debug, Clone)]
+pub struct CommitSplitPending {
+    pub chat_id: String,
+    pub turn_id: u64,
+    pub workspace_seq: u64,
+    pub root: PathBuf,
+    pub snapshot: entropy::git::WorkingTreeSnapshot,
 }
 
 /// Outcome returned by [`super::AppState::apply_event_with_outcome`] so the event loop only reacts
@@ -1895,6 +1910,13 @@ pub enum CommandAction {
     LearnMemory {
         focus: Option<String>,
     },
+    /// `/commit split [--split <guidance>]`: snapshot the working tree, then run an agent turn
+    /// that splits uncommitted changes into logical commits (verified afterwards).
+    CommitSplit {
+        focus: Option<String>,
+    },
+    /// `/rename` without a title: ask the `[classifier]` (or active) model for a suggestion.
+    SuggestChatTitle,
     ImportSkills {
         options: entropy::SkillImportOptions,
     },

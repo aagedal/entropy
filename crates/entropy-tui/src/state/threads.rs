@@ -1815,6 +1815,55 @@ impl AppState {
     pub fn ensure_chat_title_from_prompt(&mut self, prompt: &str) {
         ensure_title_from_prompt(&mut self.chat, prompt);
     }
+
+    /// Drafts an AI-suggested `/rename <title>` into the target thread's composer (or reports it
+    /// in a notice when the composer already holds a draft) so the user confirms before renaming.
+    pub fn apply_chat_title_suggestion(&mut self, chat_id: &str, result: Result<String, String>) {
+        let title = match result {
+            Ok(t) => t,
+            Err(e) => {
+                let msg = format!("Couldn't suggest a title: {e}. Use `/rename <title>` instead.");
+                if chat_id == self.chat.id {
+                    self.push_notice(msg, true);
+                } else if let Some(bg) = self.background_threads.get_mut(chat_id) {
+                    bg.push_notice(msg, true);
+                }
+                return;
+            }
+        };
+        let draft = format!("/rename {title}");
+        if chat_id == self.chat.id {
+            if self.composer.text.trim().is_empty() {
+                self.composer.clear();
+                self.composer.insert_str(&draft);
+                self.on_composer_edited();
+                self.slash_dismissed = true;
+                self.push_notice(
+                    "Suggested a title — edit it in the composer if needed, then press Enter to rename.",
+                    false,
+                );
+            } else {
+                self.push_notice(
+                    format!("Suggested title (kept your composer draft): `{draft}`"),
+                    false,
+                );
+            }
+        } else if let Some(bg) = self.background_threads.get_mut(chat_id) {
+            if bg.composer_draft.trim().is_empty() {
+                bg.composer_draft = draft;
+                bg.push_notice(
+                    "Suggested a title — press Enter in the composer to rename.".into(),
+                    false,
+                );
+            } else {
+                bg.push_notice(
+                    format!("Suggested title (kept your composer draft): `{draft}`"),
+                    false,
+                );
+            }
+            bg.unread = true;
+        }
+    }
 }
 
 /// Derives a concise chat title from the first prompt when `chat` still has the default title.
