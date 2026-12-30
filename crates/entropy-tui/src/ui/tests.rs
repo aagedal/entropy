@@ -6437,6 +6437,7 @@ fn multi_thread_archive_preserves_disk_state_close_clears_draft_and_tools_overla
             brief: "summary".into(),
             next_goal: "next".into(),
             used_fallback: false,
+            usage: None,
         })),
     });
     let bg_after = state.background_threads.get(&new_id).expect("handed-off bg");

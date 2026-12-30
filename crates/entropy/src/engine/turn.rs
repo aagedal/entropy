@@ -4086,14 +4086,27 @@ async fn authorize_call(
                         ),
                     });
                 }
+            } else if let Some(guardian_ep) = &cfg.guardian_endpoint
+                && cfg.spend.as_ref().is_some_and(|s| s.is_exhausted())
+                && !crate::models::is_local_url(&guardian_ep.completions_url)
+            {
+                // Spending cap reached: never spend more on an automated review; fail closed
+                // to the human prompt instead.
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat_id.to_string(),
+                    text: format!(
+                        "Skipped Guardian review of `{}` (session spending cap reached); human approval required.",
+                        call.name
+                    ),
+                });
             } else if let Some(guardian_ep) = &cfg.guardian_endpoint {
                 let sandbox_active = cfg.approval_rules.sandbox_enforces_path_rules;
-                let verdict = tokio::select! {
+                let (verdict, usage) = tokio::select! {
                     biased;
                     _ = crate::wait_cancelled(stopped) => {
                         return Err(NOT_RUN.to_string());
                     }
-                    v = crate::approval::review_tool_call(
+                    v = crate::approval::review_tool_call_with_usage(
                         guardian_ep,
                         &call.name,
                         &call.arguments,
@@ -4101,6 +4114,12 @@ async fn authorize_call(
                         sandbox_active,
                     ) => v,
                 };
+                if let Some(spend) = cfg.spend.as_ref()
+                    && usage.is_some()
+                {
+                    spend.record_usage(&guardian_ep.model, &guardian_ep.completions_url, usage);
+                    emit_budget_notices(spend, sink, chat_id);
+                }
                 match verdict {
                     crate::approval::GuardianVerdict::Allow { reason } => {
                         sink.emit(HarnessEvent::Notice {

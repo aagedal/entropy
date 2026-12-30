@@ -33,6 +33,22 @@ pub struct TokenUsage {
 }
 
 impl TokenUsage {
+    /// Estimates the usage of one plain-text completion request (`wire::complete_text` doesn't
+    /// report usage) at ~4 bytes per token plus a small per-request overhead, so spending-cap
+    /// accounting still sees side requests such as `/btw`, `/learn`, or Guardian reviews.
+    pub fn estimate_text(system: &str, user: &str, reply: &str) -> Self {
+        let prompt = ((system.len() + user.len()) as u64)
+            .div_ceil(4)
+            .saturating_add(16);
+        let completion = (reply.len() as u64).div_ceil(4);
+        Self {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            total_tokens: prompt.saturating_add(completion),
+            ..Default::default()
+        }
+    }
+
     /// Percentage of prompt tokens served from cache, when both prompt and cached tokens are known.
     pub fn cache_hit_percent(&self) -> Option<u64> {
         if self.prompt_tokens > 0 && self.cached_tokens > 0 {

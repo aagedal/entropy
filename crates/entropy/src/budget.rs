@@ -629,6 +629,23 @@ mod tests {
     }
 
     #[test]
+    fn estimated_text_requests_are_priced_against_the_cap() {
+        // Side requests (`/btw`, `/learn`, Guardian) don't report usage; their estimate must
+        // still produce a non-zero priced charge on a cloud endpoint.
+        let usage = TokenUsage::estimate_text(&"s".repeat(4_000), &"u".repeat(4_000), "reply");
+        assert_eq!(usage.prompt_tokens, 2_016);
+        assert_eq!(usage.completion_tokens, 2);
+        let t = SpendTracker::new(Some(5.0), &[]);
+        let cost = t.record_usage(
+            "claude-sonnet-4-5",
+            "https://api.anthropic.com/v1/messages",
+            Some(usage),
+        );
+        assert!(cost > 0.0);
+        assert_eq!(t.snapshot().priced_calls, 1);
+    }
+
+    #[test]
     fn external_harness_costs_are_counted_and_missing_costs_are_unpriced() {
         let t = SpendTracker::new(Some(5.0), &[]);
         t.record_usd("sonnet", false, Some(0.25));

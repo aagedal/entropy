@@ -62,6 +62,20 @@ pub async fn side_chat_reply_with_masker(
     question: &str,
     masker: Option<&crate::secrets::SecretMasker>,
 ) -> anyhow::Result<String> {
+    side_chat_reply_with_usage(endpoint, chat, history, question, masker)
+        .await
+        .map(|(reply, _)| reply)
+}
+
+/// Like [`side_chat_reply_with_masker`], also returning the request's estimated token usage
+/// for spending-cap accounting.
+pub async fn side_chat_reply_with_usage(
+    endpoint: &ModelEndpoint,
+    chat: &Chat,
+    history: &[(String, String)],
+    question: &str,
+    masker: Option<&crate::secrets::SecretMasker>,
+) -> anyhow::Result<(String, super::TokenUsage)> {
     let q = question.trim();
     anyhow::ensure!(!q.is_empty(), "Enter a question after `/btw`.");
 
@@ -148,9 +162,10 @@ pub async fn side_chat_reply_with_masker(
     let reply =
         crate::wire::complete_text(&client, endpoint, &system, &user_prompt, 1_024, Some(0.3))
             .await?;
+    let usage = super::TokenUsage::estimate_text(&system, &user_prompt, &reply);
     let trimmed = reply.trim().to_string();
     anyhow::ensure!(!trimmed.is_empty(), "Model returned an empty `/btw` reply.");
-    Ok(trimmed)
+    Ok((trimmed, usage))
 }
 
 /// Optional warm-turn context enabling KV/prompt-cache-reusing compaction calls.
@@ -175,6 +190,9 @@ pub struct HandoffResult {
     pub next_goal: String,
     /// `true` when the LLM synthesis call failed and the deterministic extractive fallback was used.
     pub used_fallback: bool,
+    /// Estimated token usage of the brief synthesis request, for spending-cap accounting
+    /// (`None` when the request failed).
+    pub usage: Option<super::TokenUsage>,
 }
 
 /// Distills an existing session into a clean, goal-directed handoff brief and creates a fresh
@@ -224,6 +242,7 @@ pub async fn handoff_chat(
     );
 
     let client = crate::wire::http_client();
+    let mut usage = None;
     let (brief, used_fallback) = match run_compaction_summary_with_plan(
         &client,
         endpoint,
@@ -234,8 +253,20 @@ pub async fn handoff_chat(
     )
     .await
     {
-        Ok(summary) if !summary.trim().is_empty() => (summary.trim().to_string(), false),
-        Ok(_) | Err(_) => {
+        Ok(summary) if !summary.trim().is_empty() => {
+            usage = Some(estimate_pending_compaction_usage(source, split_index, &summary));
+            (summary.trim().to_string(), false)
+        }
+        Ok(summary) => {
+            // An empty reply was still a billed request.
+            usage = Some(estimate_pending_compaction_usage(source, split_index, &summary));
+            let fallback = context::fallback_extractive_summary(source, split_index);
+            let combined = format!(
+                "## Next Goal\n{effective_goal}\n\n## Carry-Over Context\n{fallback}"
+            );
+            (combined, true)
+        }
+        Err(_) => {
             let fallback = context::fallback_extractive_summary(source, split_index);
             let combined = format!(
                 "## Next Goal\n{effective_goal}\n\n## Carry-Over Context\n{fallback}"
@@ -278,6 +309,7 @@ pub async fn handoff_chat(
         brief,
         next_goal: trimmed_goal.to_string(),
         used_fallback,
+        usage,
     })
 }
 
@@ -876,6 +908,7 @@ mod tests {
             .await
             .unwrap();
         assert!(res.used_fallback);
+        assert!(res.usage.is_none(), "a failed synthesis request is not charged");
         assert_eq!(res.chat.parent_id.as_deref(), Some(source.id.as_str()));
         assert_eq!(res.chat.forked_at, Some(2));
         assert!(res.chat.title.starts_with("Handoff: Implement clock-skew"));

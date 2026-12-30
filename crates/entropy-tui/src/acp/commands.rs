@@ -276,6 +276,12 @@ pub(super) async fn try_handle_acp_slash_command(
                 write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" })).await;
                 return true;
             }
+            if sess.spend.is_exhausted() {
+                let text = sess.spend.halt_message();
+                emit_text_chunk(writer, session_id, "agent_message_chunk", &text).await;
+                write_rpc_result(writer, req_id, json!({ "stopReason": "end_turn" })).await;
+                return true;
+            }
             let prompt_seq = next_acp_prompt_seq();
             let cancelled = Arc::new(AtomicBool::new(false));
             let (cancel_tx, mut cancel_rx) = watch::channel(false);
@@ -286,6 +292,7 @@ pub(super) async fn try_handle_acp_slash_command(
             });
             let endpoint = sess.connection.endpoint_for_config(&sess.config);
             let masker = crate::build_secret_masker(&sess.config, &endpoint);
+            let spend = sess.spend.clone();
             let chat_snapshot = sess.chat.clone();
             let writer_side = writer.clone();
             let sid = session_id.to_string();
@@ -321,7 +328,10 @@ pub(super) async fn try_handle_acp_slash_command(
                     req_id: Some(req_id.clone()),
                 };
                 let res = tokio::select! {
-                    r = entropy::side_chat_reply_with_masker(&endpoint, &chat_snapshot, &[], &q, Some(&masker)) => Some(r),
+                    r = entropy::side_chat_reply_with_usage(&endpoint, &chat_snapshot, &[], &q, Some(&masker)) => Some(r.map(|(answer, usage)| {
+                        spend.record_usage(&endpoint.model, &endpoint.completions_url, Some(usage));
+                        answer
+                    })),
                     _ = async {
                         while !*cancel_rx.borrow() {
                             if cancel_rx.changed().await.is_err() {
