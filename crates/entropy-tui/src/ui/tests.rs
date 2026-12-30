@@ -5001,6 +5001,21 @@ fn stats_overlay_renders_overview_model_list_detail_and_cost_prompt() {
             llm_ms: 3_000,
         })
         .unwrap();
+    usage_store
+        .record_harness(&entropy::HarnessUsageDelta {
+            usage: entropy::UsageDelta {
+                chat_id: "c3".into(),
+                model: "claude-haiku-5-5".into(),
+                turns: 1,
+                steps: 1,
+                prompt_tokens: 20_000,
+                completion_tokens: 2_000,
+                ..Default::default()
+            },
+            harness: "Claude Code".into(),
+            reported_cost_usd: Some(0.0026),
+        })
+        .unwrap();
 
     let chat = Chat::new("p-stats");
     let conn = Connection {
@@ -5042,18 +5057,90 @@ fn stats_overlay_renders_overview_model_list_detail_and_cost_prompt() {
     );
     state.open_stats_overlay();
 
-    let mut term = Terminal::new(TestBackend::new(110, 32)).unwrap();
+    let _theme_guard = THEME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let set_stats = |state: &mut AppState, t: crate::state::StatsTab, r: entropy::UsageRange| {
+        if let Some(Overlay::Stats { tab, range, .. }) = &mut state.overlay {
+            *tab = t;
+            *range = r;
+        }
+    };
+    // Finds the first cell of `needle` on screen and returns its foreground color.
+    let fg_of = |buf: &ratatui::buffer::Buffer, needle: &str| -> Option<ratatui::style::Color> {
+        let text = render_buf_text(buf);
+        text.lines().enumerate().find_map(|(y, line)| {
+            let col = line.find(needle).map(|b| line[..b].chars().count())?;
+            Some(buf[(col as u16, y as u16)].fg)
+        })
+    };
+
+    // Overview tab (default): totals, cost split, per-source breakdown, top models and graph.
+    let mut term = Terminal::new(TestBackend::new(124, 40)).unwrap();
     term.draw(|f| draw(f, &state)).unwrap();
     let screen = render_buf_text(term.backend().buffer());
     assert!(
         screen.contains("Token Stats")
+            && screen.contains("1 Overview")
+            && screen.contains("2 Models")
             && screen.contains("TOTAL USAGE")
-            && screen.contains("Models (2)")
+            && screen.contains("BY SOURCE")
+            && screen.contains("TOP MODELS")
+            && screen.contains("TOKENS PER DAY")
+            && screen.contains("last 7 days (UTC)")
+            && screen.contains("d/w/m or ←→ range")
+            && screen.contains("e export JSON")
+            && screen.contains("v export CSV"),
+        "expected Overview tab:\n{screen}"
+    );
+    // Harness cost is an estimate, never folded into API spend.
+    assert!(
+        screen.contains("≈$0.0026 via harnesses (estimated, may be covered by subscription)")
+            && screen.contains("≈$0.0026 est.")
+            && screen.contains("1 local unpriced"),
+        "expected API vs harness cost split:\n{screen}"
+    );
+    let cost_line = screen.lines().find(|l| l.contains("  Cost ")).unwrap();
+    assert!(!cost_line.contains("$0.0026 API"), "{cost_line}");
+    assert!(screen.contains("H Harness"), "{screen}");
+    assert_eq!(
+        fg_of(term.backend().buffer(), "H Harness"),
+        Some(c_warn()),
+        "harness rows use the provider picker's harness color"
+    );
+    // Today's bar is drawn and the short history is called out.
+    assert!(screen.contains('█') || screen.contains('▇'), "expected bars:\n{screen}");
+    assert!(screen.contains("History starts"), "{screen}");
+
+    // Day range buckets by UTC hour.
+    set_stats(&mut state, crate::state::StatsTab::Overview, entropy::UsageRange::Day);
+    term.draw(|f| draw(f, &state)).unwrap();
+    let day = render_buf_text(term.backend().buffer());
+    assert!(
+        day.contains("TOKENS PER HOUR") && day.contains("last 24 hours (UTC)"),
+        "expected hourly graph:\n{day}"
+    );
+
+    // Narrow terminals keep a readable (shorter) Month graph instead of breaking.
+    set_stats(&mut state, crate::state::StatsTab::Overview, entropy::UsageRange::Month);
+    let mut narrow = Terminal::new(TestBackend::new(40, 30)).unwrap();
+    narrow.draw(|f| draw(f, &state)).unwrap();
+    let narrow_screen = render_buf_text(narrow.backend().buffer());
+    assert!(
+        narrow_screen.contains("TOKENS/DAY · 30d UTC")
+            && narrow_screen.contains("≈$0.0026 harnesses (est.)")
+            && narrow_screen.contains("History since"),
+        "expected compact Overview:\n{narrow_screen}"
+    );
+
+    // Models tab: split pane with source tags.
+    set_stats(&mut state, crate::state::StatsTab::Models, entropy::UsageRange::Week);
+    term.draw(|f| draw(f, &state)).unwrap();
+    let screen = render_buf_text(term.backend().buffer());
+    assert!(
+        screen.contains("Models (3)")
             && screen.contains("qwen3-coder:30b")
             && screen.contains("claude-sonnet-4-5")
             && screen.contains("Local")
-            && screen.contains("e export JSON")
-            && screen.contains("v export CSV"),
+            && screen.contains("↑↓ select model"),
         "expected split-pane Token Stats overlay:\n{screen}"
     );
 
@@ -5064,9 +5151,38 @@ fn stats_overlay_renders_overview_model_list_detail_and_cost_prompt() {
     term.draw(|f| draw(f, &state)).unwrap();
     let api_screen = render_buf_text(term.backend().buffer());
     assert!(
-        api_screen.contains("built-in API") && api_screen.contains("anthropic"),
+        api_screen.contains("built-in API")
+            && api_screen.contains("anthropic")
+            && api_screen.contains(" API "),
         "expected API pricing detail when claude-sonnet-4-5 is selected:\n{api_screen}"
     );
+
+    // Harness row: `H` tag and HARNESS badge in the harness color, cost labelled an estimate.
+    if let Some(Overlay::Stats { selected, .. }) = &mut state.overlay {
+        *selected = 2;
+    }
+    term.draw(|f| draw(f, &state)).unwrap();
+    let harness_screen = render_buf_text(term.backend().buffer());
+    assert!(
+        harness_screen.contains("H claude-haiku-5-5 · Clau")
+            && harness_screen.contains(" HARNESS ")
+            && harness_screen.contains("reported by Claude Code")
+            && harness_screen.contains("≈$0.0026")
+            && harness_screen.contains("subscription use isn't billed per token"),
+        "expected harness detail:\n{harness_screen}"
+    );
+    assert!(!harness_screen.contains(" A claude-haiku"), "{harness_screen}");
+    let buf = term.backend().buffer();
+    assert_eq!(fg_of(buf, "H claude-haiku"), Some(c_warn()));
+    let badge = render_buf_text(buf)
+        .lines()
+        .enumerate()
+        .find_map(|(y, l)| {
+            l.find(" HARNESS ")
+                .map(|b| (l[..b].chars().count() as u16 + 1, y as u16))
+        })
+        .unwrap();
+    assert_eq!(buf[badge].bg, c_warn());
 
     let _ = std::fs::remove_dir_all(&root);
 }
