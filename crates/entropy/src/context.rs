@@ -2734,6 +2734,31 @@ pub fn plan_compaction(
     })
 }
 
+/// Plans a user-directed partial compaction ("summarize up to here") that folds every active
+/// message before the user turn starting at `before_index` into the summary checkpoint while
+/// keeping that turn and everything after it verbatim.
+///
+/// Returns `None` unless `before_index` is a `role: "user"` message strictly after the active
+/// start (`/clear` / previous compaction boundary), so there is something new to summarize and
+/// the retained tail never begins mid-turn or on an orphaned `tool` result.
+pub fn plan_compaction_before(chat: &Chat, before_index: usize) -> Option<CompactionPlan> {
+    let start = chat.active_start_index();
+    if before_index <= start || before_index >= chat.messages.len() {
+        return None;
+    }
+    if chat.messages[before_index]["role"].as_str() != Some("user") {
+        return None;
+    }
+    let (read_files, modified_files) = collect_compacted_files(chat, before_index);
+    Some(CompactionPlan {
+        split_index: before_index,
+        is_split_turn: false,
+        turn_user_index: None,
+        read_files,
+        modified_files,
+    })
+}
+
 /// Budget-aware compaction planner that sizes the retained tail via
 /// [`ContextBudget::compact_tail_budget`] so post-compaction usage (`system + tools + summary + tail`)
 /// lands at or below [`ContextBudget::compact_target`] (~72% of `compact_threshold()`), preserving

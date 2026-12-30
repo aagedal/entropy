@@ -6862,3 +6862,111 @@ mod composer_ergonomics {
         assert_eq!(suggest(&mut state, "/minimal-context st"), vec!["/minimal status"]);
     }
 }
+
+#[test]
+fn transcript_verbosity_resolves_config_and_toggles_grouping() {
+    use super::TranscriptVerbosity as V;
+    assert_eq!(V::from_config(None, None), V::Grouped);
+    assert_eq!(V::from_config(None, Some(false)), V::Grouped);
+    assert_eq!(
+        V::from_config(None, Some(true)),
+        V::Verbose,
+        "legacy expand_tools"
+    );
+    assert_eq!(V::from_config(Some("normal"), Some(true)), V::Normal);
+    assert_eq!(V::from_config(Some("bogus"), None), V::Grouped);
+
+    let mut state = test_state();
+    assert_eq!(state.transcript_verbosity(), V::Grouped);
+    assert!(state.activity_grouping_active());
+    // `Ctrl+E` expands everything; grouping comes back when toggled off again.
+    state.expand_tools = true;
+    assert_eq!(state.transcript_verbosity(), V::Verbose);
+    assert!(!state.activity_grouping_active());
+    state.expand_tools = false;
+    // Explicit tool filters and raw mode bypass grouping.
+    state.tool_visibility = ToolVisibility::HideSuccessful;
+    assert!(!state.activity_grouping_active());
+    let _ = state.handle_slash_command("/tools grouped");
+    assert_eq!(state.tool_visibility, ToolVisibility::ShowAll);
+    assert!(state.activity_grouping_active());
+    state.raw_mode = true;
+    assert!(!state.activity_grouping_active());
+    state.raw_mode = false;
+
+    assert!(state.toggle_activity_group(3));
+    let _ = state.handle_slash_command("/tools normal");
+    assert_eq!(state.transcript_verbosity(), V::Normal);
+    assert!(state.expanded_activity_groups.is_empty());
+    let _ = state.handle_slash_command("/tools verbose");
+    assert!(state.expand_tools && !state.group_tool_activity);
+}
+
+#[test]
+fn compact_before_turn_parses_validates_and_marks_compacted_turns() {
+    let mut state = test_state();
+    state.chat.messages = vec![
+        json!({ "role": "user", "content": "turn one" }),
+        json!({ "role": "assistant", "content": "ok one" }),
+        json!({ "role": "user", "content": "turn two" }),
+        json!({ "role": "assistant", "content": "ok two" }),
+        json!({ "role": "user", "content": "turn three" }),
+        json!({ "role": "assistant", "content": "ok three" }),
+    ];
+    let last_notice = |state: &AppState| {
+        state
+            .notices
+            .last()
+            .map(|n| n.text.clone())
+            .unwrap_or_default()
+    };
+
+    // `/compact before <N> [focus]` targets the user message of turn #N (rewind numbering).
+    match state.handle_slash_command("/compact before 3 keep the API notes") {
+        CommandAction::Compact {
+            focus,
+            before_index,
+        } => {
+            assert_eq!(before_index, Some(4));
+            assert_eq!(focus.as_deref(), Some("keep the API notes"));
+        }
+        other => panic!("expected partial compaction, got {other:?}"),
+    }
+    assert!(last_notice(&state).contains("turn #3 onward stays verbatim"));
+
+    // Turn #1 has nothing before it; out-of-range turns print usage.
+    assert!(matches!(
+        state.handle_slash_command("/compact before 1"),
+        CommandAction::None
+    ));
+    assert!(last_notice(&state).contains("Nothing to compact before turn #1"));
+    assert!(matches!(
+        state.handle_slash_command("/compact before 9"),
+        CommandAction::None
+    ));
+    assert!(last_notice(&state).contains("Usage: `/compact before <N>"));
+
+    // Plain focus text (even starting with "before") keeps the classic whole-history compaction.
+    match state.handle_slash_command("/compact before release, keep perf numbers") {
+        CommandAction::Compact {
+            focus,
+            before_index,
+        } => {
+            assert_eq!(before_index, None);
+            assert_eq!(focus.as_deref(), Some("before release, keep perf numbers"));
+        }
+        other => panic!("expected focused compaction, got {other:?}"),
+    }
+
+    // Once turns are behind the summary checkpoint the picker tags them and refuses to re-compact.
+    state.chat.set_compaction(2, "- summary".into());
+    let turns = state.collect_rewind_turns();
+    assert_eq!(
+        turns.iter().map(|t| t.compacted).collect::<Vec<_>>(),
+        vec![true, false, false]
+    );
+    assert!(state.prepare_compact_before_turn(2, None).is_none());
+    assert!(state.prepare_compact_before_turn(4, None).is_some());
+    state.busy = true;
+    assert!(state.prepare_compact_before_turn(4, None).is_none());
+}

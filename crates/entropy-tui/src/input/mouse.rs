@@ -725,6 +725,9 @@ pub(crate) fn handle_mouse_event(state: &mut AppState, mouse: MouseEvent) -> Mou
                             crate::state::TranscriptRowAction::ToggleToolExpand(call_id) => {
                                 state.toggle_tool_call_expanded(&call_id);
                             }
+                            crate::state::TranscriptRowAction::ToggleActivityGroup(start) => {
+                                state.toggle_activity_group(start);
+                            }
                         }
                     }
                     return MouseEffect::Redraw;

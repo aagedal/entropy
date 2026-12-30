@@ -102,6 +102,7 @@ pub struct BackgroundThread {
     pub persistent_mode: bool,
     pub folded_turns: HashSet<usize>,
     pub expanded_tool_calls: HashSet<String>,
+    pub expanded_activity_groups: HashSet<usize>,
     pub pending_images: Vec<ImageAttachment>,
     pub composer_draft: String,
     pub last_error: Option<String>,
@@ -510,6 +511,7 @@ impl AppState {
             persistent_mode: std::mem::replace(&mut self.persistent_mode, self.cli_overrides.persistent),
             folded_turns: std::mem::take(&mut self.folded_turns),
             expanded_tool_calls: std::mem::take(&mut self.expanded_tool_calls),
+            expanded_activity_groups: std::mem::take(&mut self.expanded_activity_groups),
             pending_images: std::mem::take(&mut self.pending_images),
             composer_draft,
             last_error: None,
@@ -574,6 +576,7 @@ impl AppState {
         self.persistent_mode = bg.persistent_mode;
         self.folded_turns = bg.folded_turns;
         self.expanded_tool_calls = bg.expanded_tool_calls;
+        self.expanded_activity_groups = bg.expanded_activity_groups;
         self.fold_state_gen = self.fold_state_gen.wrapping_add(1);
         self.pending_images = bg.pending_images;
         self.composer.reset_for_context_switch(&bg.composer_draft);
@@ -1534,6 +1537,7 @@ impl AppState {
                 bg.subagent_cost_usd = None;
                 bg.folded_turns.clear();
                 bg.expanded_tool_calls.clear();
+                bg.expanded_activity_groups.clear();
                 bg.last_error = None;
                 if !handoff.next_goal.is_empty() && bg.composer_draft.trim().is_empty() {
                     bg.composer_draft = handoff.next_goal;

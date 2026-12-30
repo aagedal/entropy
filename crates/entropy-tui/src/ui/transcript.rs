@@ -14,6 +14,7 @@ use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use crate::state::activity::{ActivityGroup, activity_summary_text, is_bash_nonzero_exit};
 use crate::state::{
     AppState, MAX_CACHED_TRANSCRIPT_LINES, MAX_CACHED_TRANSCRIPT_MESSAGES, NoticeEntry,
     PrefixSegment, SelectionPoint, StreamingRenderCache, StreamingThinkingCache,
@@ -62,6 +63,11 @@ enum TranscriptSegment {
         turn_idx: usize,
         lines: Vec<Line<'static>>,
     },
+    /// Clickable grouped tool-activity row (`transcript_verbosity = "grouped"`).
+    ActivityBanner {
+        group_start: usize,
+        lines: Vec<Line<'static>>,
+    },
     Owned(Vec<Line<'static>>),
 }
 
@@ -85,7 +91,8 @@ fn seg_len(seg: &TranscriptSegment, cache: &crate::state::TranscriptCache) -> us
         TranscriptSegment::StreamingThinkTail => cache.streaming_thinking.tail_lines.len(),
         TranscriptSegment::StreamingContentPrefix(end) => *end,
         TranscriptSegment::StreamingContentTail(end) => *end,
-        TranscriptSegment::FoldBanner { lines, .. } => lines.len(),
+        TranscriptSegment::FoldBanner { lines, .. }
+        | TranscriptSegment::ActivityBanner { lines, .. } => lines.len(),
         TranscriptSegment::Owned(v) => v.len(),
     }
 }
@@ -113,7 +120,8 @@ fn seg_slice<'a>(
         TranscriptSegment::StreamingThinkTail => cache.streaming_thinking.tail_lines.as_slice(),
         TranscriptSegment::StreamingContentPrefix(end) => &cache.streaming.prefix_lines[..*end],
         TranscriptSegment::StreamingContentTail(end) => &cache.streaming.tail_lines[..*end],
-        TranscriptSegment::FoldBanner { lines, .. } => lines.as_slice(),
+        TranscriptSegment::FoldBanner { lines, .. }
+        | TranscriptSegment::ActivityBanner { lines, .. } => lines.as_slice(),
         TranscriptSegment::Owned(v) => v.as_slice(),
     }
 }
@@ -188,7 +196,9 @@ fn prefix_seg_len(seg: &PrefixSegment, cache: &crate::state::TranscriptCache) ->
             .rendered_notices
             .get(*slot)
             .map_or(0, |(_, lines)| lines.len()),
-        PrefixSegment::FoldBanner { lines, .. } | PrefixSegment::Owned(lines) => lines.len(),
+        PrefixSegment::FoldBanner { lines, .. }
+        | PrefixSegment::ActivityBanner { lines, .. }
+        | PrefixSegment::Owned(lines) => lines.len(),
     }
 }
 
@@ -203,7 +213,9 @@ fn prefix_seg_slice<'a>(
             .rendered_notices
             .get(*slot)
             .map_or(&[], |(_, lines)| lines.as_slice()),
-        PrefixSegment::FoldBanner { lines, .. } | PrefixSegment::Owned(lines) => lines.as_slice(),
+        PrefixSegment::FoldBanner { lines, .. }
+        | PrefixSegment::ActivityBanner { lines, .. }
+        | PrefixSegment::Owned(lines) => lines.as_slice(),
     }
 }
 
@@ -230,6 +242,165 @@ fn ensure_prefix_msg_materialized(
     }
 }
 
+/// How a message renders while grouped tool activity (`transcript_verbosity = "grouped"`) is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroupedRender {
+    /// Not hidden behind a collapsed activity row: render exactly as in the ungrouped view.
+    Normal,
+    /// Successful tool result or completed assistant step folded into a collapsed row.
+    Hidden,
+    /// Collapsed assistant step whose calls are still running (or were interrupted): render only
+    /// those call status rows so the live action stays visible.
+    PendingCalls,
+}
+
+/// Placement of one message relative to its activity group (all `Copy` so no cache borrow leaks).
+#[derive(Debug, Clone, Copy)]
+struct GroupedPlacement {
+    start: usize,
+    end: usize,
+    /// Emit the clickable activity row before this message (first member of a group that has at
+    /// least one completed tool result).
+    banner: bool,
+    expanded: bool,
+    render: GroupedRender,
+}
+
+fn grouped_placement(
+    idx: usize,
+    msg: &Value,
+    state: &AppState,
+    cache: &crate::state::TranscriptCache,
+) -> Option<GroupedPlacement> {
+    let group = cache.activity.group_of(idx)?;
+    let expanded = state.expanded_activity_groups.contains(&group.start);
+    let render = if expanded {
+        GroupedRender::Normal
+    } else if msg["role"].as_str() == Some("tool") {
+        if cache.activity.is_failed(idx) {
+            GroupedRender::Normal
+        } else {
+            GroupedRender::Hidden
+        }
+    } else if assistant_has_pending_tool_calls(msg, &cache.completed_calls) {
+        GroupedRender::PendingCalls
+    } else {
+        GroupedRender::Hidden
+    };
+    Some(GroupedPlacement {
+        start: group.start,
+        end: group.end,
+        banner: idx == group.start && group.stats.tools > 0,
+        expanded,
+        render,
+    })
+}
+
+/// Builds the clickable one-line activity row (plus spacer) for `group`, e.g.
+/// `▸ Read 4 files, searched 2 patterns, ran 3 commands (1 failed) · 12s`.
+fn build_activity_banner_lines(
+    group: &ActivityGroup,
+    expanded: bool,
+    state: &AppState,
+    call_meta: &HashMap<String, (String, String)>,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let stats = &group.stats;
+    let single = stats
+        .first_call_id
+        .as_deref()
+        .and_then(|id| call_meta.get(id))
+        .map(|(name, summary)| (name.as_str(), summary.as_str()));
+    let text = sanitize_terminal_text(&activity_summary_text(stats, single));
+    let end = group.end.min(state.chat.messages.len());
+    let total_ms: u64 = state.chat.messages[group.start.min(end)..end]
+        .iter()
+        .filter(|m| m["role"].as_str() == Some("tool"))
+        .filter_map(|m| m["tool_call_id"].as_str())
+        .filter_map(|id| state.tool_durations_ms.get(id).copied())
+        .sum();
+    let failed = if stats.failed > 0 {
+        format!(" ({} failed)", stats.failed)
+    } else {
+        String::new()
+    };
+    let duration = if total_ms >= 200 {
+        format!(" · {}", crate::state::fmt_duration_ms(total_ms))
+    } else {
+        String::new()
+    };
+    let budget = width
+        .saturating_sub(5 + failed.width() + duration.width())
+        .max(8);
+    let mut spans = vec![
+        Span::raw("  "),
+        Span::styled(
+            if expanded { "▾ " } else { "▸ " },
+            Style::default()
+                .fg(c_tool_accent())
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            truncate_display(&text, budget),
+            Style::default().fg(c_muted()),
+        ),
+    ];
+    if !failed.is_empty() {
+        spans.push(Span::styled(
+            failed,
+            Style::default().fg(c_err()).add_modifier(Modifier::BOLD),
+        ));
+    }
+    if !duration.is_empty() {
+        spans.push(Span::styled(duration, Style::default().fg(c_muted())));
+    }
+    vec![Line::from(spans), Line::default()]
+}
+
+/// Renders only the still-running (or interrupted) call rows of a collapsed assistant step: the
+/// live header (spinner + elapsed) for streaming tools, or a pending/`⚙` row otherwise.
+fn render_grouped_pending_call_lines(
+    msg: &Value,
+    state: &AppState,
+    call_meta: &HashMap<String, (String, String)>,
+    completed_calls: &HashSet<String>,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    for call in msg["tool_calls"].as_array().into_iter().flatten() {
+        let id = call["id"].as_str().unwrap_or("");
+        if !id.is_empty() && completed_calls.contains(id) {
+            continue;
+        }
+        let name = call["function"]["name"].as_str().unwrap_or("tool");
+        let summary: std::borrow::Cow<'_, str> = call_meta
+            .get(id)
+            .map(|(_, s)| std::borrow::Cow::Borrowed(s.as_str()))
+            .unwrap_or_else(|| {
+                let args = call["function"]["arguments"].as_str().unwrap_or("");
+                std::borrow::Cow::Owned(summarize_tool_args(name, args))
+            });
+        if state.live_tool_outputs.contains_key(id) {
+            let spin = SPINNER[(state.tick as usize) % SPINNER.len()];
+            let elapsed_ms = state
+                .tool_started_at
+                .get(id)
+                .map(|s| s.elapsed().as_millis() as u64);
+            out.push(build_live_tool_header_line(
+                spin, name, &summary, elapsed_ms, width,
+            ));
+        } else {
+            out.push(render_pending_tool_call_line(
+                name, &summary, state.busy, state.tick, width,
+            ));
+        }
+    }
+    if !out.is_empty() {
+        out.push(Line::default());
+    }
+    out
+}
+
 /// Ensures `cache.prefix_segments` covers the finalized prefix of `state.chat.messages` in O(1)
 /// steady state (or O(delta) when new messages arrive), and builds only the tiny live tail.
 fn build_transcript_layout(
@@ -250,6 +421,26 @@ fn build_transcript_layout(
     };
     cache.sync_metadata(&state.chat.messages);
     cache.prepare_layout(layout_key, state.chat.messages.len());
+
+    let grouped = state.activity_grouping_active();
+    if grouped {
+        cache.activity.sync(
+            &state.chat.messages,
+            state.chat.clear_before_index,
+            state.chat.compaction.as_ref().map(|c| c.before_index),
+            &cache.call_owner,
+        );
+        // A trailing group committed to the finalized prefix while idle may have grown since
+        // (e.g. a resumed turn appended more tool calls): rebuild so its row stays accurate.
+        if let Some((g_start, g_end)) = cache.prefix_activity_guard
+            && cache
+                .activity
+                .group_of(g_start)
+                .is_none_or(|g| g.start != g_start || g.end != g_end)
+        {
+            cache.clear_prefix_segments();
+        }
+    }
 
     // If a turn is running again, invalidate any assistant messages that were cached with
     // static `⚙` dangling tool calls while idle so they immediately animate/update.
@@ -308,6 +499,7 @@ fn build_transcript_layout(
         notices_count: state.notices.len(),
         busy: state.busy,
         empty_welcome,
+        grouped,
     };
 
     let notice_bucket_count = cache.rendered_notices.len();
@@ -376,7 +568,35 @@ fn build_transcript_layout(
     let mut notice_cursor = cache.prefix_notice_cursor;
     while idx < state.chat.messages.len() {
         let msg = &state.chat.messages[idx];
-        let seg_len_opt = if let Some(cached) = cache.rendered_messages[idx].as_ref() {
+        let mut grouped_render = GroupedRender::Normal;
+        let mut grouped_place: Option<GroupedPlacement> = None;
+        if grouped && let Some(place) = grouped_placement(idx, msg, state, cache) {
+            // While busy, the trailing (still growing) group and any step with running calls stay
+            // in the per-frame tail so their row and live call lines update.
+            if state.busy
+                && (place.end >= state.chat.messages.len()
+                    || assistant_has_pending_tool_calls(msg, &cache.completed_calls))
+            {
+                break;
+            }
+            grouped_render = place.render;
+            grouped_place = Some(place);
+        }
+        // Owned lines are only pushed once this message is known to be committed to the prefix
+        // (the normal render path below may still `break` on an unfinalized message).
+        let mut pending_call_lines: Option<Vec<Line<'static>>> = None;
+        let seg_len_opt = if grouped_render == GroupedRender::Hidden {
+            Some(0)
+        } else if grouped_render == GroupedRender::PendingCalls {
+            pending_call_lines = Some(render_grouped_pending_call_lines(
+                msg,
+                state,
+                &cache.call_meta,
+                &cache.completed_calls,
+                width,
+            ));
+            Some(0)
+        } else if let Some(cached) = cache.rendered_messages[idx].as_ref() {
             Some(cached.len())
         } else if let Some(line_count) = cache.cached_line_counts[idx] {
             Some(line_count)
@@ -417,6 +637,34 @@ fn build_transcript_layout(
         let Some(msg_len) = seg_len_opt else {
             break;
         };
+
+        if let Some(place) = grouped_place {
+            if place.banner
+                && let Some(group) = cache.activity.group_of(idx)
+            {
+                let lines = build_activity_banner_lines(
+                    group,
+                    place.expanded,
+                    state,
+                    &cache.call_meta,
+                    width,
+                );
+                cache.prefix_seg_starts.push(cache.prefix_total_lines);
+                cache.prefix_total_lines += lines.len();
+                cache.prefix_segments.push(PrefixSegment::ActivityBanner {
+                    group_start: place.start,
+                    lines,
+                });
+            }
+            if place.end >= state.chat.messages.len() {
+                cache.prefix_activity_guard = Some((place.start, place.end));
+            }
+        }
+        if let Some(lines) = pending_call_lines.filter(|l| !l.is_empty()) {
+            cache.prefix_seg_starts.push(cache.prefix_total_lines);
+            cache.prefix_total_lines += lines.len();
+            cache.prefix_segments.push(PrefixSegment::Owned(lines));
+        }
 
         if msg_len > 0 {
             if msg["role"].as_str() == Some("user") {
@@ -554,7 +802,44 @@ fn build_transcript_layout(
             }
             skip_until_idx = None;
         }
-        if let Some((pre_idx, pre_lines)) = first_unfinalized_render.take()
+        let mut grouped_render = GroupedRender::Normal;
+        if grouped && let Some(place) = grouped_placement(t_idx, msg, state, cache) {
+            if place.banner
+                && let Some(group) = cache.activity.group_of(t_idx)
+            {
+                let lines = build_activity_banner_lines(
+                    group,
+                    place.expanded,
+                    state,
+                    &cache.call_meta,
+                    width,
+                );
+                let len = lines.len();
+                push_seg(
+                    &mut segments,
+                    &mut seg_starts,
+                    &mut total_lines,
+                    TranscriptSegment::ActivityBanner {
+                        group_start: place.start,
+                        lines,
+                    },
+                    len,
+                );
+            }
+            grouped_render = place.render;
+        }
+        if grouped_render == GroupedRender::Hidden {
+            // Folded into the activity row above.
+        } else if grouped_render == GroupedRender::PendingCalls {
+            let lines = render_grouped_pending_call_lines(
+                msg,
+                state,
+                &cache.call_meta,
+                &cache.completed_calls,
+                width,
+            );
+            push_owned(&mut segments, &mut seg_starts, &mut total_lines, lines);
+        } else if let Some((pre_idx, pre_lines)) = first_unfinalized_render.take()
             && pre_idx == t_idx
         {
             if !pre_lines.is_empty() && msg["role"].as_str() == Some("user") {
@@ -1072,12 +1357,22 @@ fn global_seg_action(
     let (fold_turn, msg_idx_opt) = if global_idx < prefix_len {
         match &cache.prefix_segments[global_idx] {
             PrefixSegment::FoldBanner { turn_idx, .. } => (Some(*turn_idx), None),
+            PrefixSegment::ActivityBanner { group_start, .. } => {
+                return Some(crate::state::TranscriptRowAction::ToggleActivityGroup(
+                    *group_start,
+                ));
+            }
             PrefixSegment::Message(msg_idx) => (None, Some(*msg_idx)),
             _ => (None, None),
         }
     } else {
         match &tail.segments[global_idx - prefix_len] {
             TranscriptSegment::FoldBanner { turn_idx, .. } => (Some(*turn_idx), None),
+            TranscriptSegment::ActivityBanner { group_start, .. } => {
+                return Some(crate::state::TranscriptRowAction::ToggleActivityGroup(
+                    *group_start,
+                ));
+            }
             TranscriptSegment::Cached(msg_idx) => (None, Some(*msg_idx)),
             _ => (None, None),
         }
@@ -1259,7 +1554,9 @@ pub(super) fn draw_transcript(
                             match_lines.extend(rel.iter().map(|&r| line_base + r));
                         }
                     }
-                    PrefixSegment::FoldBanner { lines, .. } | PrefixSegment::Owned(lines) => {
+                    PrefixSegment::FoldBanner { lines, .. }
+                    | PrefixSegment::ActivityBanner { lines, .. }
+                    | PrefixSegment::Owned(lines) => {
                         for (off, line) in lines.iter().enumerate() {
                             scratch.clear();
                             for s in &line.spans {
@@ -4285,36 +4582,6 @@ fn build_live_tool_body_lines(
     out.push(Line::from(cap));
     out.push(Line::default());
     out
-}
-
-fn is_bash_nonzero_exit(trimmed: &str) -> bool {
-    for line in trimmed
-        .lines()
-        .rev()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with("[ctx:") && !l.starts_with("[sandbox]"))
-        .take(3)
-    {
-        if let Some(inner) = line.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
-            let inner_t = inner.trim();
-            let status_part = inner_t
-                .strip_prefix("no output,")
-                .map(str::trim_start)
-                .unwrap_or(inner_t);
-            let lower = status_part.to_ascii_lowercase();
-            if lower == "exit code 0" {
-                return false;
-            }
-            if lower.starts_with("exit code ")
-                || lower == "killed by a signal"
-                || lower.starts_with("timed out")
-                || lower.ends_with("timed out")
-            {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 /// Extracts a concise 1-line metadata note for completed read-only tool calls (`read`/`glob`/`grep`)

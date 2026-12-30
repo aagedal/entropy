@@ -193,6 +193,7 @@ show_thinking = false
         r#"
 show_thinking = true
 expand_tools = true
+transcript_verbosity = "normal"
 web_fetch = false
 
 [permissions]
@@ -215,6 +216,10 @@ max_steps = 6
     assert_eq!(loaded.config.model.as_deref(), Some("global-model"));
     assert_eq!(loaded.config.show_thinking, Some(true));
     assert_eq!(loaded.config.expand_tools, Some(true));
+    assert_eq!(
+        loaded.config.transcript_verbosity.as_deref(),
+        Some("normal")
+    );
     assert_eq!(loaded.config.web_fetch, Some(false));
     assert_eq!(loaded.config.permissions.deny_commands, vec!["terraform destroy"]);
     assert!(!loaded.config.permissions.default_allow_safe);

@@ -9,8 +9,9 @@ mod turn;
 mod tests;
 
 pub use compact::{
-    HandoffResult, compact_chat, compact_chat_with_config, compact_chat_with_focus, handoff_chat,
-    normalize_side_chat_history, side_chat_reply, side_chat_reply_with_masker,
+    HandoffResult, compact_chat, compact_chat_before, compact_chat_with_config,
+    compact_chat_with_focus, handoff_chat, normalize_side_chat_history, side_chat_reply,
+    side_chat_reply_with_masker,
 };
 pub use session::SessionManager;
 pub use sse::{

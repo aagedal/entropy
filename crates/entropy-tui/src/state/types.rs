@@ -241,14 +241,62 @@ impl ToolVisibility {
     }
 }
 
+/// How much tool activity the transcript shows (`transcript_verbosity`, `/tools grouped|normal|verbose`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TranscriptVerbosity {
+    /// Consecutive tool calls (and interleaved reasoning) within a turn collapse into one
+    /// expandable activity row; failures stay individually visible.
+    #[default]
+    Grouped,
+    /// One compact card per tool call.
+    Normal,
+    /// Fully expanded tool cards (`expand_tools = true`).
+    Verbose,
+}
+
+impl TranscriptVerbosity {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "grouped" | "group" | "activity" | "quiet" => Some(Self::Grouped),
+            "normal" | "cards" | "compact" => Some(Self::Normal),
+            "verbose" | "expanded" | "full" => Some(Self::Verbose),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Grouped => "grouped",
+            Self::Normal => "normal",
+            Self::Verbose => "verbose",
+        }
+    }
+
+    /// Resolves the configured verbosity, honouring legacy `expand_tools = true` when
+    /// `transcript_verbosity` is unset or unrecognised.
+    pub fn from_config(verbosity: Option<&str>, expand_tools: Option<bool>) -> Self {
+        verbosity
+            .and_then(Self::parse)
+            .unwrap_or(if expand_tools == Some(true) {
+                Self::Verbose
+            } else {
+                Self::default()
+            })
+    }
+}
+
 /// Clickable action associated with a rendered transcript screen row.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
 pub enum TranscriptRowAction {
     /// Click on a folded-turn summary banner toggles that turn's fold state.
     ToggleTurnFold(usize),
     /// Click on a tool result row (including items inside stacked read-only groups) toggles
     /// individual expansion for that specific tool call ID.
     ToggleToolExpand(String),
+    /// Click on a grouped tool-activity row toggles expansion of the group starting at this
+    /// message index.
+    ToggleActivityGroup(usize),
 }
 
 /// CLI flag overrides preserved so accepting workspace trust mid-session does not clobber explicit CLI flags.
@@ -1425,6 +1473,8 @@ pub struct RewindTurn {
     pub turn_number: usize,
     pub prompt: String,
     pub has_checkpoint: bool,
+    /// Already folded into the active summary checkpoint (or hidden behind `/clear`).
+    pub compacted: bool,
 }
 
 /// Ephemeral status notice shown inline in the transcript (not persisted to `chat.messages`).
@@ -1981,6 +2031,9 @@ pub enum CommandAction {
     },
     Compact {
         focus: Option<String>,
+        /// Partial compaction: summarize only the turns before the user message at this index,
+        /// keeping it and everything after verbatim (rewind picker `c` / `/compact before <N>`).
+        before_index: Option<usize>,
     },
     Handoff {
         goal: String,

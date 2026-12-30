@@ -3,7 +3,7 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use entropy::{compact_chat_with_config, git, handoff_chat};
+use entropy::{compact_chat_before, compact_chat_with_config, git, handoff_chat};
 use tokio::sync::mpsc;
 
 use crate::connect::resolve_connection_spec_with_tools;
@@ -926,8 +926,11 @@ pub(crate) fn dispatch_action(
                 }
             });
         }
-        CommandAction::Compact { focus } => {
-            start_compact_task(state, focus, tx);
+        CommandAction::Compact {
+            focus,
+            before_index,
+        } => {
+            start_compact_task_with(state, focus, before_index, tx);
         }
         CommandAction::Handoff { goal } => {
             let store = state.store.clone();
@@ -1466,6 +1469,17 @@ pub(crate) fn start_compact_task(
     focus: Option<String>,
     tx: &mpsc::UnboundedSender<TuiEvent>,
 ) {
+    start_compact_task_with(state, focus, None, tx);
+}
+
+/// [`start_compact_task`] with an optional partial-compaction cut: when `before_index` is set,
+/// only the turns before that user message are summarized and later turns stay verbatim.
+pub(crate) fn start_compact_task_with(
+    state: &mut AppState,
+    focus: Option<String>,
+    before_index: Option<usize>,
+    tx: &mpsc::UnboundedSender<TuiEvent>,
+) {
     let chat = state.chat.clone();
     let chat_id = chat.id.clone();
     let sessions = state.sessions.clone();
@@ -1492,6 +1506,7 @@ pub(crate) fn start_compact_task(
             .effective_compaction(state.connection.profile.as_deref()),
         chat,
         focus,
+        before_index,
         seq,
         stopped,
         tx.clone(),
@@ -1546,6 +1561,7 @@ pub(crate) fn start_background_compact_task(
             .effective_compaction(conn.profile.as_deref()),
         chat,
         focus,
+        None,
         seq,
         stopped,
         tx.clone(),
@@ -1563,6 +1579,7 @@ fn spawn_compact_task_for_chat(
     compaction_cfg: entropy::CompactionConfig,
     mut chat: entropy::Chat,
     focus: Option<String>,
+    before_index: Option<usize>,
     seq: u64,
     mut stopped: tokio::sync::watch::Receiver<bool>,
     tx: mpsc::UnboundedSender<TuiEvent>,
@@ -1639,8 +1656,26 @@ fn spawn_compact_task_for_chat(
             chat_id: chat_id.clone(),
             tx: Some(tx.clone()),
         };
+        let compaction = async {
+            match before_index {
+                Some(idx) => {
+                    compact_chat_before(&store, &endpoint, &mut chat, idx, focus.as_deref()).await
+                }
+                None => {
+                    compact_chat_with_config(
+                        &store,
+                        &endpoint,
+                        &mut chat,
+                        4,
+                        focus.as_deref(),
+                        &compaction_cfg,
+                    )
+                    .await
+                }
+            }
+        };
         let res = tokio::select! {
-            r = compact_chat_with_config(&store, &endpoint, &mut chat, 4, focus.as_deref(), &compaction_cfg) => {
+            r = compaction => {
                 r.map_err(|e| format!("{e:#}"))
             }
             _ = stopped.wait_for(|s| *s) => Err("Compaction cancelled.".into()),

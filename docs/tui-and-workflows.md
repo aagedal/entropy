@@ -33,8 +33,9 @@
   - `/handoff`: Create a linked-child session handoff with carried context.
   - `/export [md|json] [path]`: Export the full session transcript (including turns prior to compaction or `/clear`, with configured secrets redacted) to Markdown or JSON.
   - `/compact [focus|cancel]`: Compact earlier turns into a summary checkpoint; if entered while a turn is busy, queues automatically for right after the turn finishes.
+  - `/compact before <N> [focus]` (or `c` in the `Esc×2` / `/rewind` picker): "Summarize up to here" — folds only the turns *before* turn #N (numbered as in the picker) into the same summary checkpoint and keeps turn #N onward verbatim, without touching files. Resume, `/export`, `/undo` and `/continue` keep working as with a regular `/compact`; the model's prompt prefix changes once (as with any compaction). Turns already behind the checkpoint show `[compacted]` in the picker. Requires an idle turn and isn't available for external CLI harnesses.
 - **Per-turn file checkpoints**: Persisted across restarts (including async Git snapshots around `bash` commands):
-  - `/undo`, `/redo`, and `Esc×2` (`/rewind`).
+  - `/undo`, `/redo`, and `Esc×2` (`/rewind`: `Enter` fork + edit, `r` rewind + restore files, `f` fork, `c` compact everything before the selected turn).
 - **Workspace switching (`/cd <dir>`)**: Switch project directories mid-session with directory autocomplete and full security-boundary isolation (resets workspace trust, approvals, and workspace-scoped MCP/LSP servers).
 - **Inspect & copy**:
   - `/status`: Tabbed status overview with quick hotkeys (`[p]` provider, `[m]` model, `[t]` theme, `[e]` edit config with live hot-reload) plus live provider rate-limit telemetry.
@@ -42,7 +43,8 @@
   - `/doctor` (or CLI `entropy --doctor`): Deterministic workspace audit (instruction bloat, emphatic anti-patterns, unprotected `.env*` files, duplicate memory notes, trust & Stop gate health).
   - `/btw <question>`: Quick tool-free side question using the current session context without adding to chat history.
   - **Structured clarification cards (`ask_user`)**: Interactive single/multi-select + custom `"Other…"` prompts above the composer when the model needs a user decision (`Tab`/`Shift+Tab` between questions, `Space`/`1`–`6` select, `Enter` advance/submit, `Esc` skip).
-  - `/tools [default|lean|minimal|read-only|chat-only|all-tools|all|errors|none|zen|expand <id>]`: Open the interactive Tools & Presets overlay (toggle tools, switch presets, press `i` on any tool to inspect the exact active wire-protocol JSON schema, token/byte cost, and gated system-prompt guidance, `f` to compare wire vs. canonical schema, `c` to copy JSON), or filter transcript tool visibility (including Zen mode).
+  - `/tools [default|lean|minimal|read-only|chat-only|all-tools|grouped|normal|verbose|all|errors|none|zen|expand <id>]`: Open the interactive Tools & Presets overlay (toggle tools, switch presets, press `i` on any tool to inspect the exact active wire-protocol JSON schema, token/byte cost, and gated system-prompt guidance, `f` to compare wire vs. canonical schema, `c` to copy JSON), switch transcript tool-activity verbosity, or filter transcript tool visibility (including Zen mode).
+  - **Grouped tool activity (default)**: Each run of consecutive tool calls in a turn (plus the reasoning between them) collapses into one clickable activity row, e.g. `▸ Read 4 files, searched 2 patterns, ran 3 commands (1 failed) · 12s`; single calls get a specific label (`▸ Ran cargo test`). While a turn runs, the row updates live and the in-flight call shows as one spinner line (its streaming output stays in `Ctrl+B`). Assistant prose, the final reply, failed/declined tool results, interrupted calls, and approval prompts (with their diff previews) always stay visible. Click a row to expand it in place (click the `▾` header to collapse), press `Ctrl+E` to expand every card, or type a `Ctrl+F` query (groups open while searching so matches inside tool output are found). Switch with `/tools grouped|normal|verbose` or `transcript_verbosity = "grouped" | "normal" | "verbose"` in `config.toml` (`normal` = one compact card per call, `verbose` = fully expanded cards; legacy `expand_tools = true` maps to `verbose`). Grouping is skipped in `--inline` mode, raw mode, and under `/tools errors|none|zen`.
   - `/fold [all|none|N]`: Fold completed multi-step turns into clickable summary banners while preserving user prompts and final replies.
   - `/stash [pop]` & `/sidebar [show|hide|files]` (`F7`): Stash/restore composer drafts, toggle the live Changed-Files Git sidebar, and collapse/restore docked right-hand sidebars.
   - `/memory review [approve <id>|dismiss <id>|clear]`: Review and approve staged memory or skill suggestions (opt-in `background_review = true`).
@@ -89,7 +91,7 @@
 | `Ctrl+Enter` *(kitty protocol)* / `Ctrl+X` | Send now: stop the turn and send queued follow-ups + draft as one message *(while busy)* / submit *(idle)* |
 | `Opt+R` / `Alt+R` *(or `F4`)* | Open plain scrollback view *(or toggle borderless raw mode under `--inline`)* |
 | `Ctrl+T` | Toggle reasoning / thinking blocks |
-| `Ctrl+E` *(empty composer)* | Expand / collapse tool cards |
+| `Ctrl+E` *(empty composer)* | Expand / collapse tool activity rows & cards |
 | `Ctrl+A` *(empty composer)* | Open sub-agent monitor & patch review (`x` cancel one, `X` stop all running) |
 | `Ctrl+B` / `F6` | Expand ongoing & recent `bash` commands (full command + live output; `Tab`/`1`-`9` switch between concurrent commands, `b` moves an active foreground command to background, `x` stops a background job; docked right sidebar on wide terminals) |
 | `F7` | Collapse / restore docked right-hand Sub-agents & Commands sidebars (`/sidebar`) |
@@ -103,4 +105,4 @@
 | `Alt+C` / `F5` | Open `/copy` picker |
 | `Alt+V` / `F8` | Enter keyboard-only Vim transcript copy/browse mode (`/select`) |
 | `Esc` *(while busy)* | Stop turn (restores last prompt into empty composer for quick edit if no files mutated yet) |
-| `Esc×2` | Rewind to an earlier turn checkpoint (`/rewind`) |
+| `Esc×2` | Rewind to, fork from, or compact up to an earlier turn (`/rewind`) |
