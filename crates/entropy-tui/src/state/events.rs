@@ -1198,11 +1198,8 @@ impl AppState {
                                         existing.text.push_str("\n\n");
                                     }
                                     existing.text.push_str(trimmed);
-                                    for img in std::mem::take(&mut bg.pending_images) {
-                                        if existing.images.len() < entropy::MAX_IMAGES_PER_MESSAGE {
-                                            existing.images.push(img);
-                                        }
-                                    }
+                                    // The send path keeps images past the per-message limit in the composer.
+                                    existing.images.extend(std::mem::take(&mut bg.pending_images));
                                 } else {
                                     let images = std::mem::take(&mut bg.pending_images);
                                     bg.queued_prompt = Some(super::QueuedPrompt {
@@ -1236,11 +1233,8 @@ impl AppState {
                                 existing.text.push_str("\n\n");
                             }
                             existing.text.push_str(trimmed);
-                            for img in std::mem::take(&mut self.pending_images) {
-                                if existing.images.len() < entropy::MAX_IMAGES_PER_MESSAGE {
-                                    existing.images.push(img);
-                                }
-                            }
+                            // The send path keeps images past the per-message limit in the composer.
+                            existing.images.extend(std::mem::take(&mut self.pending_images));
                             self.set_toast(format!("Queued MCP prompt /{label}"));
                         } else {
                             let images = std::mem::take(&mut self.pending_images);

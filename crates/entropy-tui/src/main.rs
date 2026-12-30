@@ -4329,11 +4329,8 @@ pub(crate) fn submit_user_message(
                 }
                 existing.text.push_str(&text);
             }
-            for img in images {
-                if existing.images.len() < entropy::MAX_IMAGES_PER_MESSAGE {
-                    existing.images.push(img);
-                }
-            }
+            // No cap here: the send path keeps images past the per-message limit in the composer.
+            existing.images.extend(images);
         } else {
             state.queued_prompt = Some(QueuedPrompt { text, images });
         }
