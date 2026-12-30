@@ -6157,6 +6157,7 @@ fn commit_split_turn_finish_arms_verification_only_for_its_turn() {
             head: None,
             tree: "t".into(),
             commit: "c".into(),
+            left_untracked: Vec::new(),
         },
     };
     state.commit_split_pending = Some(pending);

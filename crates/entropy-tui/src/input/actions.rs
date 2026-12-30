@@ -1972,7 +1972,7 @@ pub(crate) fn spawn_commit_split_verification(
         let (message, is_error) = match res {
             Ok(report) => (
                 report.to_markdown(),
-                report.outcome != git::CommitSplitOutcome::Success,
+                report.has_problems(),
             ),
             Err(e) => (
                 format!(
