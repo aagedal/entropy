@@ -1011,6 +1011,26 @@ pub(crate) fn dispatch_action(
                 });
             });
         }
+        CommandAction::CommitSplit { focus } => start_commit_split(state, focus, tx),
+        CommandAction::SuggestChatTitle => {
+            let endpoint = state.connection.endpoint();
+            let title_ep = state
+                .config
+                .resolve_classifier_endpoint(&endpoint)
+                .unwrap_or(endpoint);
+            let masker = crate::build_secret_masker(&state.config, &title_ep);
+            let digest = masker
+                .mask(&entropy::workflows::chat_title_digest(&state.chat, 2_000))
+                .into_owned();
+            let chat_id = state.chat.id.clone();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let result = entropy::workflows::suggest_chat_title(&title_ep, &digest)
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(TuiEvent::ChatTitleSuggested { chat_id, result });
+            });
+        }
         CommandAction::ImportSkills { options } => {
             let root = state.workspace_root.clone();
             let ws_seq = state.workspace_seq;
@@ -1790,4 +1810,98 @@ pub(super) fn spawn_stats_refresh(state: &AppState, tx: &mpsc::UnboundedSender<T
             });
         });
     }
+}
+
+/// Snapshots the working tree (synchronously; a temporary-index `git add -A` + `write-tree`) and
+/// launches the `/commit split` agent turn, arming post-turn verification against the snapshot.
+fn start_commit_split(
+    state: &mut AppState,
+    focus: Option<String>,
+    tx: &mpsc::UnboundedSender<TuiEvent>,
+) {
+    if state.busy {
+        state.push_notice(
+            "Wait for the current turn to finish before running `/commit split`.",
+            true,
+        );
+        return;
+    }
+    let root = state.workspace_root.clone();
+    let snapshot = match git::snapshot_working_tree(&root) {
+        Ok(s) => s,
+        Err(e) => {
+            state.push_notice(format!("`/commit split`: {e:#}"), true);
+            return;
+        }
+    };
+    state.push_notice(
+        format!(
+            "Saved working-tree snapshot `{}` (`{}`); the agent will split changes into commits and the result is verified against it.",
+            &snapshot.commit[..snapshot.commit.len().min(10)],
+            git::COMMIT_SPLIT_BACKUP_REF
+        ),
+        false,
+    );
+    let prompt = entropy::workflows::commit_split_prompt(&snapshot, focus.as_deref());
+    let chat_id = state.chat.id.clone();
+    submit_user_message(state, prompt, tx);
+    if state.busy && state.chat.id == chat_id {
+        state.commit_split_pending = Some(crate::state::CommitSplitPending {
+            chat_id,
+            turn_id: state.active_turn_id,
+            workspace_seq: state.workspace_seq,
+            root,
+            snapshot,
+        });
+    } else {
+        state.push_notice("`/commit split` did not start; nothing was changed.", true);
+    }
+}
+
+/// Spawns verification for a finished `/commit split` turn (if any) and reports the outcome.
+pub(crate) fn spawn_commit_split_verification(
+    state: &mut AppState,
+    tx: &mpsc::UnboundedSender<TuiEvent>,
+) {
+    let Some(pending) = state.commit_split_verify.take() else {
+        return;
+    };
+    let tx = tx.clone();
+    tokio::spawn(async move {
+        let root = pending.root.clone();
+        let snapshot = pending.snapshot.clone();
+        let res = tokio::task::spawn_blocking(move || git::verify_commit_split(&root, &snapshot))
+            .await
+            .map_err(|e| anyhow::anyhow!("verification task failed: {e}"))
+            .and_then(|r| r);
+        let (message, is_error) = match res {
+            Ok(report) => (
+                report.to_markdown(),
+                report.outcome != git::CommitSplitOutcome::Success,
+            ),
+            Err(e) => (
+                format!(
+                    "`/commit split` verification failed: {e:#}. Your original working tree is saved as commit `{}` (`{}`); inspect with `git diff {}`.",
+                    &pending.snapshot.commit[..pending.snapshot.commit.len().min(10)],
+                    git::COMMIT_SPLIT_BACKUP_REF,
+                    &pending.snapshot.commit[..pending.snapshot.commit.len().min(10)],
+                ),
+                true,
+            ),
+        };
+        let (summary, changed_files) = match git::status_summary_with_files(&pending.root).await {
+            Some((s, files)) => (Some(s), files),
+            None => (None, Vec::new()),
+        };
+        let _ = tx.send(TuiEvent::GitUpdated {
+            seq: pending.workspace_seq,
+            summary,
+            changed_files,
+        });
+        let _ = tx.send(TuiEvent::GitActionFinished {
+            seq: pending.workspace_seq,
+            message,
+            is_error,
+        });
+    });
 }

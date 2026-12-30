@@ -2378,6 +2378,8 @@ impl AppState {
                 self.push_notice("Distilling durable project lessons into `.entropy/MEMORY.md`…", false);
                 CommandAction::LearnMemory { focus }
             }
+            "init" => self.handle_init_command(rest),
+            "rename" | "title" => self.handle_rename_command(rest),
             "rewind" => {
                 self.open_rewind_overlay();
                 CommandAction::None
@@ -3113,6 +3115,9 @@ impl AppState {
                 if self.busy {
                     self.push_notice("Wait for the current turn to finish before committing.", true);
                     return CommandAction::None;
+                }
+                if let Some(focus) = parse_commit_split_args(rest) {
+                    return self.handle_commit_split_command(focus);
                 }
                 let (stage_all, msg_raw) = if let Some(after) = rest
                     .strip_prefix("--all")
@@ -4055,6 +4060,133 @@ impl AppState {
         }
     }
 
+    /// Whether the active mode/toolset can write files (refuses Plan mode, `--no-edits`, and
+    /// read-only/chat-only tool presets; minimal bash-only mode can still write via `bash`).
+    fn can_write_files(&self) -> bool {
+        if self.plan_mode || !self.capabilities.edits {
+            return false;
+        }
+        if self.connection.is_external_harness() {
+            return true;
+        }
+        let ts = self.effective_toolset();
+        ts.write || ts.edit || ts.apply_patch || (ts.bash && ts.is_bash_only())
+    }
+
+    /// `/init [focus]`: runs a normal agent turn that writes or improves `AGENTS.md`.
+    fn handle_init_command(&mut self, rest: &str) -> CommandAction {
+        if self.busy {
+            self.push_notice(
+                "Wait for the current turn to finish before running `/init`.",
+                true,
+            );
+            return CommandAction::None;
+        }
+        if !self.can_write_files() {
+            let why = if self.plan_mode {
+                "Plan mode is read-only — run `/build` (Shift+Tab) first"
+            } else {
+                "file edits are disabled in the current mode/toolset — enable `write`/`edit` via `/tools` first"
+            };
+            self.push_notice(
+                format!("`/init` needs to write `AGENTS.md`, but {why}."),
+                true,
+            );
+            return CommandAction::None;
+        }
+        let existing = entropy::workflows::existing_instruction_files(&self.workspace_root);
+        let focus = (!rest.trim().is_empty()).then(|| rest.trim());
+        let note = match existing.as_slice() {
+            [] => "Generating a starter `AGENTS.md` for this workspace…".to_string(),
+            files => format!(
+                "Found {} — the agent will improve it in place rather than overwrite.",
+                files
+                    .iter()
+                    .map(|f| format!("`{f}`"))
+                    .collect::<Vec<_>>()
+                    .join(" and ")
+            ),
+        };
+        self.push_notice(note, false);
+        CommandAction::SendPrompt(entropy::workflows::init_agents_md_prompt(&existing, focus))
+    }
+
+    /// `/rename [title]`: renames the current session, or drafts an AI title suggestion.
+    fn handle_rename_command(&mut self, rest: &str) -> CommandAction {
+        if self.busy {
+            self.push_notice(
+                "Wait for the current turn to finish before renaming this session.",
+                true,
+            );
+            return CommandAction::None;
+        }
+        let raw = rest.trim();
+        if raw.is_empty() {
+            let can_suggest = !self.connection.is_external_harness()
+                && self.connection.has_native_endpoint()
+                && self.connection.is_ready()
+                && !self.chat.messages.is_empty();
+            if !can_suggest {
+                self.push_notice(
+                    format!(
+                        "Current title: \"{}\". Usage: `/rename <title>` (run it without a title after chatting to get an AI suggestion).",
+                        self.chat.title
+                    ),
+                    false,
+                );
+                return CommandAction::None;
+            }
+            self.push_notice("Suggesting a session title…", false);
+            return CommandAction::SuggestChatTitle;
+        }
+        let Some(title) = entropy::workflows::sanitize_chat_title(raw) else {
+            self.push_notice(
+                "Usage: `/rename <title>` — the title cannot be empty.",
+                true,
+            );
+            return CommandAction::None;
+        };
+        self.chat.title = title.clone();
+        // Brand-new chats are persisted (with this title) on their first turn.
+        if !self.chat.messages.is_empty()
+            && let Err(e) = self.store.save(&mut self.chat)
+        {
+            self.push_notice(format!("Renamed in memory, but saving failed: {e:#}"), true);
+            return CommandAction::None;
+        }
+        self.push_notice(format!("Renamed session to \"{title}\"."), false);
+        CommandAction::None
+    }
+
+    /// `/commit split` / `/commit --split [guidance]`: validates the mode, then hands off to the
+    /// dispatcher, which snapshots the working tree and launches the split turn.
+    fn handle_commit_split_command(&mut self, focus: Option<String>) -> CommandAction {
+        if self.plan_mode {
+            self.push_notice(
+                "`/commit split` creates commits, but Plan mode is read-only — run `/build` (Shift+Tab) first.",
+                true,
+            );
+            return CommandAction::None;
+        }
+        if !self.connection.is_external_harness()
+            && (!self.capabilities.bash || !self.effective_toolset().bash)
+        {
+            self.push_notice(
+                "`/commit split` needs the `bash` tool to run git, but it is disabled in the current mode/toolset.",
+                true,
+            );
+            return CommandAction::None;
+        }
+        if self.connection.connecting || !self.connection.is_ready() {
+            self.push_notice(
+                "No model ready yet. Wait for the connection or run `/model` first.",
+                true,
+            );
+            return CommandAction::None;
+        }
+        CommandAction::CommitSplit { focus }
+    }
+
     fn handle_import_skills(&mut self, args: &str) -> CommandAction {
         let opts = match entropy::parse_skill_import_args(args) {
             Ok(o) => o,
@@ -4389,4 +4521,18 @@ fn split_quoted_args(raw: &str) -> Result<Vec<String>, String> {
         out.push(cur);
     }
     Ok(out)
+}
+
+/// Parses `/commit` arguments for split mode. Only the exact argument `split` or a leading
+/// `--split` flag (optionally followed by guidance) selects it, so `/commit split the parser`
+/// still commits with that literal message. Returns `Some(guidance)` for split mode.
+pub(super) fn parse_commit_split_args(rest: &str) -> Option<Option<String>> {
+    let rest = rest.trim();
+    if rest == "split" || rest == "--split" {
+        return Some(None);
+    }
+    let after = rest.strip_prefix("--split")?;
+    after
+        .starts_with(char::is_whitespace)
+        .then(|| Some(after.trim().to_string()).filter(|g| !g.is_empty()))
 }
