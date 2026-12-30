@@ -85,9 +85,9 @@ pub use config::{
     validate_profile_name,
 };
 pub use config::settings::{
-    ResolvedSetting, SETTINGS, SettingApply, SettingDescriptor, SettingKind, SettingLayers,
-    SettingSource, SettingValue, filter_settings, find_setting, resolve_setting,
-    write_user_setting,
+    ConfigTable, ResolvedSetting, SETTINGS, SettingApply, SettingDescriptor, SettingKind,
+    SettingLayers, SettingSource, SettingValue, filter_settings, find_setting, read_config_table,
+    resolve_setting, write_user_setting,
 };
 pub use context::{
     ANTHROPIC_1M_SOFT_COMPACT_TOKENS, COMPACT_TARGET_FRACTION, CompactionPlan, ContextBudget,

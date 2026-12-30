@@ -287,6 +287,9 @@ pub(crate) fn handle_overlay_mouse_scroll(state: &mut AppState, up: bool) {
                 *selected = (*selected + 1).min(len - 1);
             }
         }
+        Overlay::Settings(st) => {
+            st.move_selection(if up { -1 } else { 1 });
+        }
         Overlay::Models { items, filter, selected, .. } => {
             let len = filtered_models(items, filter).len();
             if up {

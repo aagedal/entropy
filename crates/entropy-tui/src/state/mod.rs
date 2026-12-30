@@ -7,6 +7,7 @@ mod composer;
 mod copy;
 mod events;
 mod helpers;
+mod settings;
 mod threads;
 mod tools_inspect;
 mod tree;
@@ -29,6 +30,7 @@ pub use copy::{
 };
 #[cfg(test)]
 pub use copy::extract_fenced_code_blocks;
+pub use settings::SettingsOverlayState;
 pub use helpers::{approval_label, fmt_duration_ms, parse_context_window_arg, truncate_inline};
 pub(crate) use helpers::{
     canonicalize_workspace_path, mutate_global_config_file, parse_mcp_command_line,

@@ -3748,15 +3748,24 @@ impl AppState {
                     return CommandAction::EditConfig;
                 } else if matches!(rest.to_ascii_lowercase().as_str(), "project" | "save-project") {
                     self.save_project_config();
-                } else if !rest.is_empty() && !rest.eq_ignore_ascii_case("save") {
+                } else if rest.is_empty() || rest.eq_ignore_ascii_case("settings") {
+                    self.open_settings_overlay();
+                } else if !rest.eq_ignore_ascii_case("save") {
                     self.push_notice(
-                        "Usage: `/config [show | save | edit | project]`.",
+                        "Usage: `/config [show | save | edit | project]` (bare `/config` opens `/settings`).",
                         true,
                     );
                 } else if let Some(path) = path {
                     self.save_global_config_to(&path);
                 } else {
                     self.push_notice("Couldn't determine home directory for config.toml.", true);
+                }
+                CommandAction::None
+            }
+            "settings" | "preferences" | "prefs" => {
+                self.open_settings_overlay();
+                if let Some(Overlay::Settings(st)) = self.overlay.as_mut() {
+                    st.filter = rest.trim().to_string();
                 }
                 CommandAction::None
             }

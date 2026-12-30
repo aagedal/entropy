@@ -35,7 +35,7 @@ impl SettingKind {
             Self::Bool => "on | off".into(),
             Self::Enum(values) => values.join(" | "),
             Self::Int { min, max } => format!("integer {min}..={max}"),
-            Self::Text { presets } if presets.is_empty() => "text".into(),
+            Self::Text { presets: [] } => "text".into(),
             Self::Text { presets } => format!("{} | <custom>", presets.join(" | ")),
         }
     }
@@ -306,6 +306,20 @@ pub fn resolve_setting(
     }
 }
 
+/// A parsed `config.toml` layer (see [`SettingLayers`]).
+pub type ConfigTable = toml::Table;
+
+/// Reads and parses a config file as a raw table (`Ok(None)` when the file doesn't exist).
+pub fn read_config_table(path: &Path) -> Result<Option<ConfigTable>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => toml::from_str::<ConfigTable>(&raw)
+            .map(Some)
+            .map_err(|e| format!("{} couldn't be parsed ({e})", path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("couldn't read {} ({err})", path.display())),
+    }
+}
+
 /// Looks up a dotted key path (e.g. `"web_search.enabled"`) in a TOML table.
 pub fn lookup_toml_path<'a>(table: &'a toml::Table, dotted: &str) -> Option<&'a toml::Value> {
     let mut parts = dotted.split('.');
@@ -436,6 +450,9 @@ const ON_OFF_DEFAULT_MAC: &str = if cfg!(target_os = "macos") {
 };
 
 /// Commonly changed scalar settings shown in the `/settings` overlay (in display order).
+///
+/// Modes with their own confirmation flows (e.g. `minimal_context` via `/minimal`) and secrets
+/// (`api_key`, endpoint URLs) are deliberately not listed here.
 pub const SETTINGS: &[SettingDescriptor] = &[
     // ── Safety ─────────────────────────────────────────────────────────────────────────────
     SettingDescriptor {
@@ -470,17 +487,6 @@ pub const SETTINGS: &[SettingDescriptor] = &[
         apply: SettingApply::Live,
         sensitive: true,
         keywords: "/sandbox seatbelt bubblewrap landlock bwrap",
-    },
-    SettingDescriptor {
-        key: "minimal_context",
-        label: "Minimal context (bash-only)",
-        category: "Safety",
-        kind: SettingKind::Bool,
-        default: "off",
-        description: "Opt-in minimal context mode: exposes only `bash` and defaults approvals to `never` (catastrophic and recursive `rm` guards stay active).",
-        apply: SettingApply::Live,
-        sensitive: true,
-        keywords: "/minimal bash only",
     },
     SettingDescriptor {
         key: "git_checkpoints",

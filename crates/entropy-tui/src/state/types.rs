@@ -1711,6 +1711,8 @@ pub enum Overlay {
     Shortcuts {
         scroll: usize,
     },
+    /// Searchable `/settings` editor for common scalar settings.
+    Settings(Box<super::SettingsOverlayState>),
     Entropy {
         anim_tick: usize,
         /// Remaining frames for one-shot playback (`None` loops infinitely in fullscreen mode).

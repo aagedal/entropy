@@ -1175,7 +1175,8 @@ const BUILTIN_SLASH_COMMANDS: &[(&str, &str, &str, bool)] = &[
     ("stash", "[pop]", "Stash or restore the current composer draft", false),
     ("mcp", "[auth <server>|reconnect]", "Inspect, OAuth-login, or reconnect MCP servers", false),
     ("import", "[skills] [source] [--apply|--adapt]", "Import MCP servers or skills from other harnesses, local paths, or Git", false),
-    ("config", "[save|project|show|edit]", "Save defaults, pin project config, inspect, or edit config.toml", false),
+    ("settings", "[search]", "Search & edit common settings inline (saved to config.toml, applied live)", false),
+    ("config", "[save|project|show|edit]", "Open settings, save defaults, pin project config, inspect, or edit config.toml", false),
     ("trust", "[status|revoke]", "Review, trust, or revoke sensitive .entropy/config.toml settings", false),
     ("skills", "[show <name>|auto on|off|import ...]", "Browse/read skills, toggle auto-loading into context, or import skills", false),
     ("think", "<level>", "Set model reasoning budget: auto | off | low | medium | high | xhigh", true),
@@ -1205,6 +1206,7 @@ const SANDBOX_OPTIONS: &[(&str, &str)] = &[
 ];
 
 const CONFIG_OPTIONS: &[(&str, &str)] = &[
+    ("settings", "Search & edit common settings inline (same as /settings)"),
     ("save", "Save current defaults to ~/.config/entropy/config.toml"),
     ("project", "Pin active profile/provider/model to .entropy/config.toml (no secrets)"),
     ("show", "Show active endpoint, profile, approvals, and extensions"),

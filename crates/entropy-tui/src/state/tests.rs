@@ -2,7 +2,7 @@ use super::*;
 use entropy::ReasoningEffort;
 use serde_json::json;
 
-fn test_state() -> AppState {
+pub(super) fn test_state() -> AppState {
     static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!("entropy-tui-state-{}-{n}", std::process::id()));
