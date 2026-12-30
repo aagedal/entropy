@@ -985,7 +985,7 @@ pub(super) fn draw_shortcuts_overlay(frame: &mut Frame, popup: Rect, state: &App
                 ("Alt+Up / Alt+S", "Pop queued · stash/pop draft (/stash)"),
                 (ALT_ARROWS_LABEL, "Jump backward / forward by word (also Ctrl+← / Ctrl+→)"),
                 ("Ctrl+W / Alt+D", "Delete previous / next word (also Ctrl+Backspace, Ctrl+K, Ctrl+U)"),
-                ("Ctrl+Z / Ctrl+Y", "Undo / redo composer edits (recovers accidental Esc clear + pastes)"),
+                ("Ctrl+Z / Ctrl+Y", "Undo / redo composer edits · ↑ on empty input restores a cleared draft"),
                 ("Ctrl+V", "Paste image directly from OS clipboard (also drag-and-drop path)"),
                 ("Ctrl+G", "Edit current draft in external $VISUAL / $EDITOR"),
                 ("/ · @ · !", "Slash autocomplete · @file / @file#start-end · !local shell"),

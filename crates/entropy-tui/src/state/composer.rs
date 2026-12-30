@@ -62,6 +62,9 @@ pub struct Composer {
     next_paste_id: usize,
     text_gen: u64,
     layout_cache: RefCell<ComposerLayoutCache>,
+    /// Draft wiped by `Esc` / `Ctrl+C` (text + large-paste chips), restorable with `Up` on an
+    /// empty composer until the next submit or context switch.
+    cleared_draft: Option<ComposerSnapshot>,
 }
 
 impl Composer {
@@ -628,6 +631,38 @@ impl Composer {
         self.bump_text_gen();
     }
 
+    /// Clears the draft like [`Self::clear`] but remembers it so [`Self::restore_cleared_draft`]
+    /// (`Up` on an empty composer) can bring it back. Returns `true` if a draft was kept.
+    pub fn clear_recoverable(&mut self) -> bool {
+        let kept = (!self.text.trim().is_empty()).then(|| ComposerSnapshot {
+            text: self.text.clone(),
+            cursor: self.cursor,
+            pasted_blocks: self.pasted_blocks.clone(),
+        });
+        self.clear();
+        let had_draft = kept.is_some();
+        if had_draft {
+            self.cleared_draft = kept;
+        }
+        had_draft
+    }
+
+    /// Restores the draft last wiped by [`Self::clear_recoverable`] into an empty composer.
+    pub fn restore_cleared_draft(&mut self) -> bool {
+        if !self.text.is_empty() || self.history_idx.is_some() {
+            return false;
+        }
+        let Some(snap) = self.cleared_draft.take() else {
+            return false;
+        };
+        self.push_undo_snapshot();
+        self.text = snap.text;
+        self.cursor = snap.cursor.min(self.text.len());
+        self.pasted_blocks = snap.pasted_blocks;
+        self.bump_text_gen();
+        true
+    }
+
     /// Resets the composer for a thread or workspace context switch, replacing the draft without
     /// pushing an undo snapshot and clearing `undo_stack`/`redo_stack` so unsent drafts or paste
     /// chips from another thread/workspace can never be restored via `Ctrl+Z`.
@@ -641,6 +676,7 @@ impl Composer {
         self.pasted_blocks.clear();
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.cleared_draft = None;
         self.bump_text_gen();
     }
 
@@ -733,6 +769,7 @@ impl Composer {
     }
 
     pub fn take_and_record(&mut self) -> String {
+        self.cleared_draft = None;
         let submitted = self.expanded_text().trim().to_string();
         let mut was_sensitive = false;
         if !submitted.is_empty() {

@@ -11,6 +11,7 @@
 - **Autonomous Goal mode** (`/goal <objective>`): Persisted 250-step autonomous loop with completion/blocked verification nudges (`/goal status`, `/goal clear`).
 - **Lightweight Persistent mode** (`/persistent [on|off]`, `--persistent`): Verifies file edits with real build/test checks before stopping a turn.
 - **Modal Vim composer & history ghost-text** (`/vim [on|off]`, `vim_composer = true`): Full Normal/Insert Vim editing in the prompt box (`hjkl`/`wb`/`0$`/`x`/`dd`/`dw`/`u`/`Ctrl+R`), Fish-style inline prompt history ghost-text (`Right`/`End` to accept), and `Q` in `Alt+V` copy mode to quote lines straight into the composer.
+- **Cleared-draft recovery**: Clearing a non-empty draft with `Esc` or `Ctrl+C` keeps it (text and collapsed `[Pasted #N]` chips); press `↑` on the empty composer to restore it before falling back to prompt history. The draft is forgotten once you submit another prompt. `Ctrl+Z` / `Ctrl+Y` composer undo/redo also recovers it; pending image attachments are never cleared by `Esc`/`Ctrl+C` (use `/detach`).
 - **Slash-command argument completion**: After `/command `, the same popup offers `Tab`-completable arguments for `/think` (levels plus `first <level|clear>` and `summary <mode>`), `/theme`, `/provider` & `/connect` (profiles + presets), `/model` (loaded model list), `/tools`, `/approvals`, `/sandbox`, `/sidebar`, `/fold`, `/vim`, `/persistent`, `/minimal`, `/export`, `/context`, `/skills`, `/agent <name>`, `/automations run <name>`, `/mcp auth <server>`, `/web-search on <provider>`, `/check`, `/trust`, `/width`, `/diff`, `/config`, `/copy`, `/goal`, `/stats`, `/import`, `/memory`, `/review`, `/update`, and `/cd` directories.
 - **Accessible / screen-reader mode** (`--accessible`, `screen_reader = "on"`): Disables animations/spinners and uses plain borders.
 - **Reasoning effort** (`/think auto|off|low|medium|high|xhigh`, `/think first <level>`, `/think summary <mode>`): Control thinking budgets on cloud and local reasoning models.
@@ -88,6 +89,7 @@
 | `F7` | Collapse / restore docked right-hand Sub-agents & Commands sidebars (`/sidebar`) |
 | `Alt+Up` | Pop queued prompt back into composer for editing |
 | `Alt+S` *(or `/stash [draft]`)* | Stash / pop the current composer draft |
+| `↑` *(empty composer)* | Restore the draft last cleared by `Esc` / `Ctrl+C`, then browse prompt history |
 | `?` *(during `bash` approval)* | Open plain-English command breakdown & risk warnings |
 | `Ctrl+F` | Search in transcript |
 | `Ctrl+R` | Reverse prompt history search |

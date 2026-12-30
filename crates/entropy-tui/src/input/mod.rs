@@ -270,10 +270,14 @@ pub(crate) fn handle_key_event(
             return LoopEffect::None;
         }
         if state.pending_approval.is_none() && !state.composer.text.is_empty() {
-            state.composer.clear();
+            let kept = state.composer.clear_recoverable();
             state.on_composer_edited();
             state.last_ctrl_c_at = None;
-            state.set_info_toast("Cleared prompt draft. Press Ctrl+C twice to quit.");
+            state.set_info_toast(if kept {
+                "Draft cleared — ↑ to restore · Ctrl+C twice to quit."
+            } else {
+                "Cleared prompt draft. Press Ctrl+C twice to quit."
+            });
             return LoopEffect::None;
         }
         if let Some(prev) = state.last_ctrl_c_at
@@ -916,7 +920,9 @@ pub(crate) fn handle_key_event(
                 state.composer_vim_pending_d = false;
                 state.last_esc_at = None;
             } else if !state.composer.text.is_empty() {
-                state.composer.clear();
+                if state.composer.clear_recoverable() {
+                    state.set_info_toast("Draft cleared — ↑ to restore");
+                }
                 state.on_composer_edited();
                 state.last_esc_at = None;
             } else {
@@ -1133,6 +1139,9 @@ pub(crate) fn handle_key_event(
                 }
             } else if key.modifiers.contains(KeyModifiers::SHIFT) {
                 state.scroll_up(3);
+            } else if state.composer.restore_cleared_draft() {
+                state.on_composer_edited();
+                state.set_toast("Restored cleared draft.");
             } else if state.composer.history_idx.is_some()
                 || !state.composer.move_visual_up(state.composer_width.get())
             {

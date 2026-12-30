@@ -6072,6 +6072,54 @@ fn plan_explicit_args_vim_normal_global_keys_empty_ask_user_custom_and_stats_alt
 
 mod composer_ergonomics {
     use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn cleared_draft_is_restored_by_up_on_empty_composer() {
+        let mut state = test_state();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        state.composer.history = vec!["older prompt".into()];
+
+        // Esc clears a draft (including a collapsed large paste); Up brings it back intact.
+        let big_paste = (1..=8).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        state.composer.insert_str("review this: ");
+        state.composer.insert_paste(&big_paste);
+        let original_text = state.composer.text.clone();
+        let original_expanded = state.composer.expanded_text();
+        assert!(original_text.contains("[Pasted #1"));
+        crate::input::handle_key_event(&mut state, key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        assert!(state.composer.text.is_empty());
+        assert!(state.toast.as_ref().is_some_and(|(msg, ..)| msg.contains("↑ to restore")));
+        crate::input::handle_key_event(&mut state, key(KeyCode::Up, KeyModifiers::NONE), &tx);
+        assert_eq!(state.composer.text, original_text);
+        assert_eq!(state.composer.expanded_text(), original_expanded);
+        assert!(state.composer.history_idx.is_none());
+
+        // Ctrl+C on an idle composer also keeps the draft; the next Up falls back to history.
+        crate::input::handle_key_event(&mut state, key(KeyCode::Char('c'), KeyModifiers::CONTROL), &tx);
+        assert!(state.composer.text.is_empty());
+        crate::input::handle_key_event(&mut state, key(KeyCode::Up, KeyModifiers::NONE), &tx);
+        assert_eq!(state.composer.text, original_text);
+        state.composer.clear();
+        crate::input::handle_key_event(&mut state, key(KeyCode::Up, KeyModifiers::NONE), &tx);
+        assert_eq!(state.composer.text, "older prompt");
+
+        // Submitting a new prompt forgets the cleared draft.
+        let mut c = Composer::default();
+        c.insert_str("stale draft");
+        assert!(c.clear_recoverable());
+        c.insert_str("new prompt");
+        assert_eq!(c.take_and_record(), "new prompt");
+        assert!(!c.restore_cleared_draft());
+        // Whitespace-only drafts are not worth keeping.
+        c.insert_str("   ");
+        assert!(!c.clear_recoverable());
+        assert!(!c.restore_cleared_draft());
+    }
 
     #[test]
     fn slash_argument_completion_covers_subforms_and_new_commands() {
