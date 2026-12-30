@@ -1844,6 +1844,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     fn unique_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "entropy-hooks-{tag}-{}-{}",
@@ -1857,6 +1858,7 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)]
     fn rewrite_hook(command: &str, on_failure: HookFailurePolicy) -> HookConfig {
         let mut h = HookConfig::new(HookEvent::PostTool, command);
         h.rewrite = true;
