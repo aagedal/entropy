@@ -12,7 +12,7 @@ pub(crate) use actions::parse_mcp_prompt_cli_args;
 #[cfg(test)]
 pub(crate) use mouse::handle_overlay_mouse_scroll;
 pub(crate) use actions::{
-    dispatch_action, parse_review_overrides, spawn_commit_split_verification,
+    dispatch_action, launch_commit_split, parse_review_overrides, spawn_commit_split_verification,
     start_background_compact_task, start_compact_task,
 };
 pub(crate) use keymap::Keymap;

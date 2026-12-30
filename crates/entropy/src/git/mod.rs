@@ -31,7 +31,8 @@ pub use patch::{
     apply_prepared_patch, check_prepared_patch, patch_contains_symlink_entries, prepare_patch_file,
 };
 pub use split::{
-    COMMIT_SPLIT_BACKUP_REF, CommitSplitOutcome, CommitSplitReport, WorkingTreeSnapshot,
+    COMMIT_SPLIT_BACKUP_REF, COMMIT_SPLIT_MAX_UNTRACKED_BINARY_BYTES, COMMIT_SPLIT_MAX_UNTRACKED_BYTES,
+    CommitSplitOutcome, CommitSplitReport, LeftUntrackedFile, LeftUntrackedReason, WorkingTreeSnapshot,
     repo_operation_in_progress, snapshot_working_tree, verify_commit_split,
 };
 #[cfg(test)]

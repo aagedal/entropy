@@ -1927,8 +1927,9 @@ pub(super) fn spawn_stats_refresh(state: &AppState, tx: &mpsc::UnboundedSender<T
     }
 }
 
-/// Snapshots the working tree (synchronously; a temporary-index `git add -A` + `write-tree`) and
-/// launches the `/commit split` agent turn, arming post-turn verification against the snapshot.
+/// Starts `/commit split`: takes the working-tree snapshot on a blocking task (it runs several
+/// git commands and hashes untracked files) and reports back via
+/// [`TuiEvent::CommitSplitSnapshotted`]; [`launch_commit_split`] then starts the agent turn.
 fn start_commit_split(
     state: &mut AppState,
     focus: Option<String>,
@@ -1941,31 +1942,86 @@ fn start_commit_split(
         );
         return;
     }
+    if let Some(other) = state.commit_split_in_progress() {
+        let where_ = if other == state.chat.id {
+            "in this thread".to_string()
+        } else {
+            let title = state
+                .background_threads
+                .get(&other)
+                .map(|bg| crate::state::truncate_inline(&bg.chat.title, 28))
+                .unwrap_or_else(|| "another thread".into());
+            format!("in thread \"{title}\"")
+        };
+        state.push_notice(
+            format!(
+                "Another `/commit split` is still in progress {where_}. Wait for it to finish and be verified before starting a new one."
+            ),
+            true,
+        );
+        return;
+    }
     let root = state.workspace_root.clone();
-    let snapshot = match git::snapshot_working_tree(&root) {
-        Ok(s) => s,
-        Err(e) => {
-            state.push_notice(format!("`/commit split`: {e:#}"), true);
-            return;
-        }
-    };
-    state.push_notice(
-        format!(
-            "Saved working-tree snapshot `{}` (`{}`); the agent will split changes into commits and the result is verified against it.",
-            &snapshot.commit[..snapshot.commit.len().min(10)],
-            git::COMMIT_SPLIT_BACKUP_REF
-        ),
-        false,
-    );
-    let prompt = entropy::workflows::commit_split_prompt(&snapshot, focus.as_deref());
     let chat_id = state.chat.id.clone();
+    let seq = state.workspace_seq;
+    state.commit_split_starting = Some(chat_id.clone());
+    state.push_notice("`/commit split`: saving a snapshot of the working tree…", false);
+    let tx = tx.clone();
+    tokio::spawn(async move {
+        let snap_root = root.clone();
+        let result = tokio::task::spawn_blocking(move || git::snapshot_working_tree(&snap_root))
+            .await
+            .map_err(|e| anyhow::anyhow!("snapshot task failed: {e}"))
+            .and_then(|r| r)
+            .map(Box::new)
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(TuiEvent::CommitSplitSnapshotted {
+            seq,
+            chat_id,
+            root,
+            focus,
+            result,
+        });
+    });
+}
+
+/// Launches the `/commit split` agent turn once its snapshot is ready (called from the main loop),
+/// arming post-turn verification against the snapshot.
+pub(crate) fn launch_commit_split(state: &mut AppState, tx: &mpsc::UnboundedSender<TuiEvent>) {
+    let Some(launch) = state.commit_split_launch.take() else {
+        return;
+    };
+    if launch.chat_id != state.chat.id || state.busy {
+        state.push_notice_to_chat(
+            &launch.chat_id,
+            "`/commit split` was not started because another turn began while the snapshot was taken; nothing was changed. Run it again.",
+            true,
+        );
+        return;
+    }
+    let snapshot = launch.snapshot;
+    let mut notice = format!(
+        "Saved working-tree snapshot `{}` (`{}`); the agent will split changes into commits and the result is verified against it.",
+        &snapshot.commit[..snapshot.commit.len().min(10)],
+        git::COMMIT_SPLIT_BACKUP_REF
+    );
+    if !snapshot.left_untracked.is_empty() {
+        notice.push_str(&format!(
+            " {} untracked file{} (likely secrets, junk, large files, or `git rm --cached`) will be left untracked.",
+            snapshot.left_untracked.len(),
+            if snapshot.left_untracked.len() == 1 { "" } else { "s" }
+        ));
+    }
+    state.push_notice(notice, false);
+    let prompt = entropy::workflows::commit_split_prompt(&snapshot, launch.focus.as_deref());
+    let chat_id = launch.chat_id;
     submit_user_message(state, prompt, tx);
     if state.busy && state.chat.id == chat_id {
         state.commit_split_pending = Some(crate::state::CommitSplitPending {
             chat_id,
             turn_id: state.active_turn_id,
             workspace_seq: state.workspace_seq,
-            root,
+            root: launch.root,
             snapshot,
         });
     } else {
@@ -1981,6 +2037,8 @@ pub(crate) fn spawn_commit_split_verification(
     let Some(pending) = state.commit_split_verify.take() else {
         return;
     };
+    // Hold this thread's queued work until the check has run (see `flush_queued_work`).
+    state.commit_split_verifying = Some(pending.chat_id.clone());
     let tx = tx.clone();
     tokio::spawn(async move {
         let root = pending.root.clone();
@@ -1990,10 +2048,7 @@ pub(crate) fn spawn_commit_split_verification(
             .map_err(|e| anyhow::anyhow!("verification task failed: {e}"))
             .and_then(|r| r);
         let (message, is_error) = match res {
-            Ok(report) => (
-                report.to_markdown(),
-                report.outcome != git::CommitSplitOutcome::Success,
-            ),
+            Ok(report) => (report.to_markdown(), report.has_problems()),
             Err(e) => (
                 format!(
                     "`/commit split` verification failed: {e:#}. Your original working tree is saved as commit `{}` (`{}`); inspect with `git diff {}`.",
@@ -2013,8 +2068,8 @@ pub(crate) fn spawn_commit_split_verification(
             summary,
             changed_files,
         });
-        let _ = tx.send(TuiEvent::GitActionFinished {
-            seq: pending.workspace_seq,
+        let _ = tx.send(TuiEvent::CommitSplitVerified {
+            chat_id: pending.chat_id,
             message,
             is_error,
         });

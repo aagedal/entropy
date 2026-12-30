@@ -6145,6 +6145,130 @@ fn commit_split_parsing_keeps_literal_messages() {
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
 
+fn test_split_snapshot() -> entropy::git::WorkingTreeSnapshot {
+    entropy::git::WorkingTreeSnapshot {
+        head: None,
+        tree: "t".into(),
+        commit: "c".into(),
+        left_untracked: Vec::new(),
+    }
+}
+
+#[test]
+fn commit_split_is_tracked_across_thread_parking_and_blocks_a_second_split() {
+    let mut state = test_state();
+    let id_a = state.chat.id.clone();
+    let turn_a = state.allocate_turn_id();
+    state.busy = true;
+    state.commit_split_pending = Some(CommitSplitPending {
+        chat_id: id_a.clone(),
+        turn_id: turn_a,
+        workspace_seq: state.workspace_seq,
+        root: state.workspace_root.clone(),
+        snapshot: test_split_snapshot(),
+    });
+    // Park thread A (its split turn keeps running) and work in a new foreground thread.
+    state.open_new_thread(true);
+    assert_ne!(state.chat.id, id_a);
+    assert!(!state.busy);
+    // A second split anywhere is refused while A's is running.
+    assert_eq!(state.commit_split_in_progress().as_deref(), Some(id_a.as_str()));
+
+    // A's TurnFinished arrives while parked: verification is armed for A, not lost.
+    state.apply_event(TuiEvent::TurnFinished {
+        project_id: state.project_id.clone(),
+        chat_id: id_a.clone(),
+        turn_id: turn_a,
+        error: None,
+        checkpoint: None,
+        chat: None,
+    });
+    assert!(state.commit_split_pending.is_none());
+    assert_eq!(
+        state.commit_split_verify.as_ref().map(|p| p.chat_id.as_str()),
+        Some(id_a.as_str())
+    );
+    // Still in progress until verification has been spawned and reported back.
+    let verify = state.commit_split_verify.take().unwrap();
+    state.commit_split_verifying = Some(verify.chat_id.clone());
+    assert_eq!(state.commit_split_in_progress().as_deref(), Some(id_a.as_str()));
+    state.apply_event(TuiEvent::CommitSplitVerified {
+        chat_id: id_a.clone(),
+        message: "verified".into(),
+        is_error: false,
+    });
+    assert!(state.commit_split_verifying.is_none());
+    assert_eq!(state.commit_split_in_progress(), None);
+    let bg = state.background_threads.get(&id_a).unwrap();
+    assert!(bg.unread);
+    assert_eq!(bg.notices.last().unwrap().text, "verified");
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn stale_commit_split_pending_does_not_block_forever() {
+    let mut state = test_state();
+    state.commit_split_pending = Some(CommitSplitPending {
+        chat_id: "closed-thread".into(),
+        turn_id: 3,
+        workspace_seq: state.workspace_seq,
+        root: state.workspace_root.clone(),
+        snapshot: test_split_snapshot(),
+    });
+    assert_eq!(state.commit_split_in_progress(), None);
+    assert!(state.commit_split_pending.is_none());
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
+fn commit_split_snapshot_event_arms_launch_only_for_the_same_thread() {
+    let mut state = test_state();
+    let id_a = state.chat.id.clone();
+    let root = state.workspace_root.clone();
+    state.commit_split_starting = Some(id_a.clone());
+    state.apply_event(TuiEvent::CommitSplitSnapshotted {
+        seq: state.workspace_seq,
+        chat_id: id_a.clone(),
+        root: root.clone(),
+        focus: Some("docs first".into()),
+        result: Ok(Box::new(test_split_snapshot())),
+    });
+    assert!(state.commit_split_starting.is_none());
+    let launch = state.commit_split_launch.take().expect("launch armed");
+    assert_eq!(launch.chat_id, id_a);
+    assert_eq!(launch.focus.as_deref(), Some("docs first"));
+
+    // Errors are reported and nothing is armed.
+    state.commit_split_starting = Some(id_a.clone());
+    state.apply_event(TuiEvent::CommitSplitSnapshotted {
+        seq: state.workspace_seq,
+        chat_id: id_a.clone(),
+        root: root.clone(),
+        focus: None,
+        result: Err("No uncommitted changes to split.".into()),
+    });
+    assert!(state.commit_split_starting.is_none());
+    assert!(state.commit_split_launch.is_none());
+    assert!(state.notices.last().unwrap().is_error);
+
+    // Thread switched while snapshotting: not launched, reported in the original thread.
+    state.chat.messages.push(json!({"role": "user", "content": "hi"}));
+    state.commit_split_starting = Some(id_a.clone());
+    state.open_new_thread(true);
+    state.apply_event(TuiEvent::CommitSplitSnapshotted {
+        seq: state.workspace_seq,
+        chat_id: id_a.clone(),
+        root,
+        focus: None,
+        result: Ok(Box::new(test_split_snapshot())),
+    });
+    assert!(state.commit_split_launch.is_none());
+    assert!(state.commit_split_starting.is_none());
+    let bg = state.background_threads.get(&id_a).unwrap();
+    assert!(bg.notices.last().unwrap().text.contains("was not started"));
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
 #[test]
 fn commit_split_turn_finish_arms_verification_only_for_its_turn() {
     let mut state = test_state();
@@ -6153,11 +6277,7 @@ fn commit_split_turn_finish_arms_verification_only_for_its_turn() {
         turn_id: 42,
         workspace_seq: state.workspace_seq,
         root: state.workspace_root.clone(),
-        snapshot: entropy::git::WorkingTreeSnapshot {
-            head: None,
-            tree: "t".into(),
-            commit: "c".into(),
-        },
+        snapshot: test_split_snapshot(),
     };
     state.commit_split_pending = Some(pending);
     state.apply_event(TuiEvent::TurnFinished {

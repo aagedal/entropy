@@ -71,9 +71,20 @@ pub(super) async fn emit_available_commands(
     .await;
 }
 
+/// Error returned when `/init` is used while file edits are off.
+pub(super) const ACP_INIT_EDITS_DISABLED: &str =
+    "`/init` writes AGENTS.md and is disabled when file edits are off (`--no-edits` or `plan` mode)";
+
 /// Expands `/init [focus]` into the focused `AGENTS.md` generation prompt (a normal agent turn).
-/// Plan mode / `--no-edits` refusal happens earlier in [`try_handle_acp_slash_command`].
-pub(super) fn expand_acp_init_prompt(trimmed: &str, cwd: &std::path::Path) -> Option<String> {
+///
+/// Returns `None` when `trimmed` is not `/init`, and `Some(Err(_))` when it is but file edits are
+/// off (`edits_allowed == false`: plan mode or `--no-edits`). The refusal lives here as well as in
+/// [`try_handle_acp_slash_command`] because that handler is skipped for prompts with images.
+pub(super) fn expand_acp_init_prompt(
+    trimmed: &str,
+    cwd: &std::path::Path,
+    edits_allowed: bool,
+) -> Option<Result<String, &'static str>> {
     let without = trimmed.strip_prefix('/')?;
     let (cmd, rest) = match without.split_once(char::is_whitespace) {
         Some((c, r)) => (c.trim(), r.trim()),
@@ -82,11 +93,14 @@ pub(super) fn expand_acp_init_prompt(trimmed: &str, cwd: &std::path::Path) -> Op
     if !cmd.eq_ignore_ascii_case("init") {
         return None;
     }
+    if !edits_allowed {
+        return Some(Err(ACP_INIT_EDITS_DISABLED));
+    }
     let existing = entropy::workflows::existing_instruction_files(cwd);
-    Some(entropy::workflows::init_agents_md_prompt(
+    Some(Ok(entropy::workflows::init_agents_md_prompt(
         &existing,
         (!rest.is_empty()).then_some(rest),
-    ))
+    )))
 }
 
 /// Expands a `/skill_name [args]` invocation into its full prompt if `trimmed` matches a
@@ -413,7 +427,7 @@ pub(super) async fn try_handle_acp_slash_command(
                     writer,
                     Some(req_id),
                     JSONRPC_INVALID_PARAMS,
-                    "`/init` writes AGENTS.md and is disabled when file edits are off (`--no-edits` or `plan` mode)",
+                    ACP_INIT_EDITS_DISABLED,
                 )
                 .await;
                 return true;

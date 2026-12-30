@@ -51,7 +51,8 @@ pub use tree::{build_session_tree, filtered_models, filtered_providers};
 pub(crate) use types::{merge_queued_prompts, pop_consumed_queued_item};
 pub use types::{
     ActiveSubagent, AgentDetailView, ApplyEventOutcome, BashCommandStatus, CliConfigOverrides,
-    CommandAction, CommandDetailView, CommandViewItem, CommitSplitPending, MainAgentActivity,
+    CommandAction, CommandDetailView, CommandViewItem, CommitSplitLaunch, CommitSplitPending,
+    MainAgentActivity,
     McpAddForm, McpOverlayState, McpServerDetailView, NoticeEntry, Overlay, PendingApproval,
     PendingQuestionState, PendingWorkspaceTrust, ProviderApiKeyPrompt, ProviderOption,
     ProviderTarget, QueuedPrompt, QueuedTurnItem, RewindTurn, ScreenSelection, SelectionMode,
@@ -220,10 +221,19 @@ pub struct AppState {
     /// Queued `/compact [focus]` entered while a turn is running; runs automatically as soon as
     /// the current turn finishes (prior to flushing any queued follow-up prompt).
     pub queued_compact: Option<Option<String>>,
+    /// Chat id whose `/commit split` working-tree snapshot is being taken in the background.
+    pub commit_split_starting: Option<String>,
+    /// Snapshot taken; the main loop launches the split turn next.
+    pub commit_split_launch: Option<CommitSplitLaunch>,
     /// In-flight `/commit split` turn awaiting verification against its working-tree snapshot.
+    /// Keyed by its `chat_id`/`turn_id` (matched on `TurnFinished` even while that thread is
+    /// parked); only one split may be in flight across all threads.
     pub commit_split_pending: Option<CommitSplitPending>,
     /// Finished `/commit split` turn whose verification the main loop should spawn next.
     pub commit_split_verify: Option<CommitSplitPending>,
+    /// Chat id whose `/commit split` verification is running; queued work for that thread is
+    /// held until it finishes so follow-ups cannot edit files before the check.
+    pub commit_split_verifying: Option<String>,
     /// Set by "send now" (`Ctrl+Enter` / `Ctrl+X`): when the stopped turn finishes, any queued
     /// follow-ups withdrawn from the engine are merged into `queued_prompt` (or restored to the
     /// composer if that was cancelled meanwhile).
@@ -573,8 +583,11 @@ impl AppState {
             step_started_at: None,
             queued_prompt: None,
             queued_compact: None,
+            commit_split_starting: None,
+            commit_split_launch: None,
             commit_split_pending: None,
             commit_split_verify: None,
+            commit_split_verifying: None,
             send_now_armed: false,
             queued_turn_items: Vec::new(),
             streaming_content: String::new(),
@@ -1648,6 +1661,41 @@ impl AppState {
         if self.auto_follow {
             self.scroll_from_bottom = 0;
         }
+    }
+
+    /// Pushes a notice into `chat_id`'s thread: the foreground thread, or a parked background
+    /// thread (marked unread). Dropped when the thread is no longer open.
+    pub fn push_notice_to_chat(&mut self, chat_id: &str, text: impl Into<String>, is_error: bool) {
+        if chat_id == self.chat.id {
+            self.push_notice(text, is_error);
+        } else if let Some(bg) = self.background_threads.get_mut(chat_id) {
+            bg.push_notice(text.into(), is_error);
+            bg.unread = true;
+        }
+    }
+
+    /// Returns the chat id of a `/commit split` in progress in any thread (snapshotting, running,
+    /// or verifying). A pending split whose turn is no longer running (e.g. its thread was
+    /// closed before `TurnFinished` arrived) is stale and dropped here.
+    pub fn commit_split_in_progress(&mut self) -> Option<String> {
+        if let Some(p) = &self.commit_split_pending {
+            let running = if p.chat_id == self.chat.id {
+                self.busy && self.active_turn_id == p.turn_id
+            } else {
+                self.background_threads
+                    .get(&p.chat_id)
+                    .is_some_and(|bg| bg.busy && bg.active_turn_id == p.turn_id)
+            };
+            if !running {
+                self.commit_split_pending = None;
+            }
+        }
+        self.commit_split_starting
+            .clone()
+            .or_else(|| self.commit_split_launch.as_ref().map(|l| l.chat_id.clone()))
+            .or_else(|| self.commit_split_pending.as_ref().map(|p| p.chat_id.clone()))
+            .or_else(|| self.commit_split_verify.as_ref().map(|p| p.chat_id.clone()))
+            .or_else(|| self.commit_split_verifying.clone())
     }
 
     /// Updates `streaming_content` and `streaming_reasoning` from a cumulative `HarnessEvent::Delta`,
