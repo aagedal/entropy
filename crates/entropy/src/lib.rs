@@ -79,7 +79,7 @@ pub use checkpoint::{
 };
 pub use config::{
     BudgetConfig, CompactionConfig, CustomModelPricing, CustomToolConfig, DEFAULT_MAX_CONVERSATION_WIDTH,
-    EntropyConfig, LoadedConfig, McpOAuthConfig,
+    EntropyConfig, KeybindingSpec, LoadedConfig, McpOAuthConfig,
     ApprovalsReviewer, ClassifierConfig, McpServerConfig, ModesConfig, OracleConfig,
     ProfileConfig, ProjectConfigSplit,
     ResolvedEndpointConfig, SubagentConfig, TerminalConfig, TerminalNotifications,

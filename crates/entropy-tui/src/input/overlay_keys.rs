@@ -1757,10 +1757,12 @@ pub(super) fn handle_overlay_key(
             }
         }
         Overlay::Commands { selected, detail } => {
-            // `Ctrl+B` or `F6` cleanly toggles the Commands overlay closed.
-            if (is_ctrl_shortcut(key.modifiers) && key.code == KeyCode::Char('b'))
-                || key.code == KeyCode::F(6)
-            {
+            // The `open_commands_view` binding (`Ctrl+B` / `F6`) cleanly toggles the overlay closed.
+            if state.keymap.is_bound(
+                key,
+                "open_commands_view",
+                state.config.macos_option_shortcuts_enabled(),
+            ) {
                 return LoopEffect::None;
             }
             let items = state.command_summaries();
@@ -2592,10 +2594,12 @@ pub(super) fn handle_overlay_key(
             archived,
             confirm_action,
         } => {
-            // Pressing `Opt+T` / `Alt+T` again closes the Threads overview cleanly.
-            if match_alt_shortcut_with(key, state.config.macos_option_shortcuts_enabled())
-                == Some(AltShortcut::Threads)
-            {
+            // Pressing the `open_threads` binding (`Opt+T` / `Alt+T`) again closes the overview.
+            if state.keymap.is_bound(
+                key,
+                "open_threads",
+                state.config.macos_option_shortcuts_enabled(),
+            ) {
                 return LoopEffect::None;
             }
             if is_ctrl_shortcut(key.modifiers) {
@@ -3196,12 +3200,16 @@ pub(super) fn handle_overlay_key(
             }
         }
         Overlay::Models { items, filter, selected, loading, error } => {
-            match match_alt_shortcut_with(key, state.config.macos_option_shortcuts_enabled()) {
-                Some(AltShortcut::Provider) => {
+            match state
+                .keymap
+                .lookup_modified(key, state.config.macos_option_shortcuts_enabled())
+                .map(|action| action.id)
+            {
+                Some("open_provider_picker") => {
                     state.open_providers_overlay();
                     return LoopEffect::None;
                 }
-                Some(AltShortcut::Model) => {
+                Some("open_model_picker") => {
                     state.overlay = None;
                     return LoopEffect::None;
                 }
@@ -3396,12 +3404,16 @@ pub(super) fn handle_overlay_key(
                     }
                 }
             } else {
-                match match_alt_shortcut_with(key, state.config.macos_option_shortcuts_enabled()) {
-                    Some(AltShortcut::Model) => {
+                match state
+                    .keymap
+                    .lookup_modified(key, state.config.macos_option_shortcuts_enabled())
+                    .map(|action| action.id)
+                {
+                    Some("open_model_picker") => {
                         let action = state.open_models_overlay();
                         return dispatch_action(state, action, tx);
                     }
-                    Some(AltShortcut::Provider) => {
+                    Some("open_provider_picker") => {
                         state.overlay = None;
                         return LoopEffect::None;
                     }
@@ -3956,9 +3968,10 @@ pub(super) fn handle_overlay_key(
             filter,
             selected,
         } => {
-            if matches!(
-                match_alt_shortcut_with(key, state.config.macos_option_shortcuts_enabled()),
-                Some(AltShortcut::CopyPicker)
+            if state.keymap.is_bound(
+                key,
+                "open_copy_picker",
+                state.config.macos_option_shortcuts_enabled(),
             ) {
                 state.screen_selection = None;
                 return LoopEffect::None;

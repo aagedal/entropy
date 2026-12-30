@@ -109,3 +109,57 @@
 | `Alt+V` / `F8` | Enter keyboard-only Vim transcript copy/browse mode (`/select`) |
 | `Esc` *(while busy)* | Stop turn (restores last prompt into empty composer for quick edit if no files mutated yet) |
 | `Esc×2` | Rewind to, fork from, or compact up to an earlier turn (`/rewind`) |
+
+All keys above are defaults. Most single-action shortcuts can be remapped; see [Remapping Keys](#remapping-keys).
+
+### Remapping Keys
+
+Add a `[keybindings]` table to your **user** config (`~/.config/entropy/config.toml`; `/config edit` opens it) to map an action id to one chord or a list of chords. Your list replaces that action's defaults. Use `[]` or `"none"` to unbind an action:
+
+```toml
+[keybindings]
+open_commands_view = ["ctrl+shift+b", "f6"]  # free up Ctrl+B for the tmux prefix
+open_subagents = "alt+a"                     # free up Ctrl+A for the GNU screen prefix
+toggle_sidebar = []                          # unbind F7
+open_theme_picker = "f10"                    # bind an action that has no default key
+```
+
+- **Chord syntax**: modifiers `ctrl`, `alt` (also `opt` / `option` / `meta`), `shift`, and `super` (also `cmd`) joined with `+` to a key. Keys are letters, digits, symbols (`?`, `/`, `+` as `plus` or `ctrl++`), `enter`, `tab`, `esc`, `space`, `backspace`, `delete`, `insert`, `up` / `down` / `left` / `right`, `home` / `end`, `pageup` / `pagedown`, and `f1`–`f24`. Matching ignores case (`Ctrl+B` = `ctrl+b`), and the labels shown in `/keys` and the palette parse back as chords. Use the character a shifted key produces (`?`, not `shift+/`).
+- **Terminal limits**: `ctrl+shift+<letter>`, `ctrl+enter`, and `super+…` need a terminal with the kitty keyboard protocol (kitty, WezTerm, Ghostty, foot, recent iTerm2) or `modifyOtherKeys`. Other terminals send them as the plain chord. Function keys work everywhere. With `macos_option_shortcuts`, the composed Option characters (`π`, `µ`, `®`, `†`) follow whichever action owns the matching `alt+<letter>` chord.
+- **Context rules stay the same**: `open_subagents` and `toggle_tool_cards` only fire with an empty composer, so `Ctrl+A` / `Ctrl+E` still move to line start / end while you type. Plain-character chords (like the default `?`) also only fire with an empty composer. Autocomplete popups keep `↑` / `↓` / `Tab` / `Shift+Tab` / `Ctrl+P` / `Ctrl+N`, and Vim Normal mode keeps `Ctrl+R` for redo.
+- **Validation**: an unknown action id, a malformed chord, or a wrongly typed value keeps that action's defaults and shows a warning. `Enter`, `Esc`, and `Ctrl+C` are reserved and can't be bound. If one of your chords is also another action's default, your binding wins and the other action loses that chord. If two of your own entries use the same chord, the action listed first in the table below keeps it. Binding a built-in editing key (for example `ctrl+k` or `alt+b`) works, but you get a warning that it shadows the editing key. Warnings appear at startup, on config reload, in `/doctor`, at the top of `/keys`, and as a count on the `/status` **Keybindings** row.
+- **Where it applies**: `/keys`, the command palette's key column, footer hints, the sub-agent strip, and the queued-prompt "send now" hint all show your effective bindings. Edits made with `/config edit` (or `[e]` in `/status`) apply right away.
+- **User-level only**: `[keybindings]` in a project `.entropy/config.toml` is ignored with a warning, even in a trusted workspace, so a cloned repository can never change your keys.
+
+**Not remappable (built in)**: `Enter` (submit / steer), `Esc` (stop, cancel, `Esc×2` rewind), `Ctrl+C`, `Alt+Enter` (queue follow-up / newline), `Shift+Enter` / `Ctrl+J` (newline), and composer editing keys: cursor and word movement, `Ctrl+K` / `Ctrl+U` / `Ctrl+W` / `Ctrl+D` deletes, `Ctrl+Z` / `Ctrl+Y` undo / redo, history `↑` / `↓`, scrolling (`PgUp` / `PgDn`, `Shift+↑` / `Shift+↓`), plus keys inside overlays, approval prompts, and Vim copy mode.
+
+| Action id | Default | Action |
+| :--- | :--- | :--- |
+| `toggle_plan_mode` | `Shift+Tab` | Toggle Plan / Build mode |
+| `open_provider_picker` | `Alt+P` / `F2` | Provider / profile picker |
+| `open_model_picker` | `Alt+M` / `F3` | Model picker |
+| `toggle_thinking` | `Ctrl+T` | Toggle reasoning blocks |
+| `toggle_tool_cards` | `Ctrl+E` | Expand / collapse tool cards *(empty composer only)* |
+| `open_subagents` | `Ctrl+A` | Sub-agent monitor *(empty composer only)* |
+| `open_commands_view` | `Ctrl+B` / `F6` | Bash commands view |
+| `toggle_sidebar` | `F7` | Collapse / restore docked sidebars |
+| `open_sessions` | `Ctrl+S` | Sessions tree |
+| `open_threads` | `Alt+T` / `F9` | Threads overview |
+| `open_transcript_search` | `Ctrl+F` | Search in transcript |
+| `open_history_search` | `Ctrl+R` | Reverse prompt history search |
+| `open_copy_picker` | `Alt+C` / `F5` | `/copy` picker |
+| `enter_copy_mode` | `Alt+V` / `F8` | Vim transcript copy mode |
+| `copy_last_response` | `Ctrl+O` | Copy last response |
+| `open_rewind` | *(none; `Esc×2` is built in)* | Rewind / fork overlay |
+| `open_theme_picker` | *(none)* | Theme picker |
+| `open_shortcuts` | `?` / `F1` | Keyboard shortcuts viewer (`/keys`) |
+| `stash_draft` | `Alt+S` | Stash / pop composer draft |
+| `pop_queued_prompt` | `Alt+↑` | Pop queued prompt into the composer |
+| `jump_prev_user_message` | `Ctrl+↑` | Jump to previous user message |
+| `jump_next_user_message` | `Ctrl+↓` | Jump to next user message |
+| `open_raw_scrollback` | `Alt+R` / `F4` | Plain scrollback view |
+| `edit_in_external_editor` | `Ctrl+G` | Edit draft in `$VISUAL` / `$EDITOR` |
+| `paste_clipboard_image` | `Ctrl+V` | Paste clipboard image |
+| `open_command_palette` | `Ctrl+P` | Command palette (`Ctrl+P` still moves up inside an open `/` or `@` popup) |
+| `send_now` | `Ctrl+Enter` / `Ctrl+X` | Send now (busy) / submit (idle) |
+| `quit` | `Ctrl+Q` | Quit Entropy |

@@ -418,6 +418,7 @@ impl AppState {
         self.files_sidebar_enabled = merged.show_files_sidebar_enabled();
         self.config = merged;
         self.sync_budget_from_config();
+        let keymap_reloaded = self.sync_keymap();
         self.slash_suggest_cache.borrow_mut().valid = false;
         let was_trusted = self.is_workspace_trusted();
         self.pending_trust = match (&loaded.trust, loaded.project) {
@@ -449,6 +450,9 @@ impl AppState {
             "Reloaded {} (changes active immediately; run `/provider` or `/mcp reconnect` if you changed endpoints or MCP servers).",
             path.display()
         );
+        if keymap_reloaded {
+            msg.push_str("\nKeybindings reloaded from `[keybindings]`.");
+        }
         if let Some(warn) = sandbox_warning {
             msg.push('\n');
             msg.push_str(&warn);
@@ -2193,6 +2197,14 @@ impl AppState {
                     &self.workspace_trust,
                 );
                 self.push_notice(report.to_markdown(), false);
+                if !self.keymap.warnings.is_empty() {
+                    let mut keys_report = String::from("Keybindings (`[keybindings]`):");
+                    for warn in &self.keymap.warnings {
+                        keys_report.push_str("\n- ");
+                        keys_report.push_str(warn);
+                    }
+                    self.push_notice(keys_report, true);
+                }
                 CommandAction::None
             }
             "btw" | "side" => {

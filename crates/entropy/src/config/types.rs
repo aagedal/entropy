@@ -479,6 +479,34 @@ impl TerminalNotifications {
     }
 }
 
+/// One `[keybindings]` entry in the user `config.toml`: a single chord string (`"alt+a"`), a list
+/// of chords (`["ctrl+shift+b", "f6"]`), or an empty list / `"none"` to unbind the action.
+///
+/// Values are kept as raw strings here; the interactive TUI parses and validates chords (the core
+/// library stays UI-agnostic). Any other TOML value type is preserved as [`Self::Invalid`] so a
+/// typo in one binding produces a warning instead of rejecting the whole config file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum KeybindingSpec {
+    One(String),
+    Many(Vec<String>),
+    Invalid(toml::Value),
+}
+
+impl KeybindingSpec {
+    /// Chord strings for this entry, or a description of the unsupported value type.
+    pub fn chords(&self) -> Result<Vec<&str>, String> {
+        match self {
+            Self::One(chord) => Ok(vec![chord.as_str()]),
+            Self::Many(chords) => Ok(chords.iter().map(String::as_str).collect()),
+            Self::Invalid(value) => Err(format!(
+                "expected a chord string or a list of chord strings, found {}",
+                value.type_str()
+            )),
+        }
+    }
+}
+
 /// Terminal attention signals emitted by the interactive TUI (`[terminal]` in `config.toml`):
 /// desktop notifications, window title, `OSC 9;4` progress, and `OSC 7501` program status.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

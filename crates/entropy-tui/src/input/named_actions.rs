@@ -1,13 +1,14 @@
 //! Named action registry shared by keybindings and the fuzzy command palette (`Ctrl+P`).
 //!
-//! Every row has a stable snake_case `id` (e.g. `toggle_plan_mode`, `open_model_picker`) so a
-//! future user-remappable keybindings feature can refer to the same actions. Key handlers in
-//! `input/mod.rs` call the same handler functions as the palette, so both paths stay identical.
+//! Every row has a stable snake_case `id` (e.g. `toggle_plan_mode`, `open_model_picker`) that
+//! users reference in the `[keybindings]` config table to remap its chords (see
+//! [`super::keymap`]). Key handlers in `input/mod.rs` resolve chords through the effective keymap
+//! and call the same handler functions as the palette, so both paths stay identical.
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tokio::sync::mpsc;
 
 use crate::state::{AppState, TuiEvent};
-use crate::ui::{ALT_C_LABEL, ALT_M_LABEL, ALT_P_LABEL, ALT_R_LABEL, ALT_T_LABEL};
 
 use super::LoopEffect;
 use super::actions::{dispatch_action, spawn_worktrees_refresh};
@@ -15,28 +16,35 @@ use super::actions::{dispatch_action, spawn_worktrees_refresh};
 /// Handler invoked when a named action runs (from its keybinding or the command palette).
 pub(crate) type ActionHandler = fn(&mut AppState, &mpsc::UnboundedSender<TuiEvent>) -> LoopEffect;
 
+/// When a bound chord may trigger its action from the composer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyContext {
+    /// Whenever the composer is focused.
+    Anywhere,
+    /// Only while the composer is empty; otherwise the chord keeps its editing meaning
+    /// (e.g. `Ctrl+A` / `Ctrl+E` move to line start / end).
+    EmptyComposer,
+}
+
 /// One named, keybindable action.
 pub(crate) struct NamedAction {
-    /// Stable identifier (never rename: reserved for user keybinding remaps).
+    /// Stable identifier used by `[keybindings]` (never rename).
     pub id: &'static str,
     /// Short human label shown in the palette.
     pub label: &'static str,
     /// One-line description shown in the palette footer / description column.
     pub detail: &'static str,
-    /// Default key chords (display form), e.g. `["Ctrl+B", "F6"]`.
+    /// Default key chords in config syntax, e.g. `["ctrl+b", "f6"]` (remappable).
     pub keys: &'static [&'static str],
+    /// Built-in, non-remappable key sequences shown alongside the chords (e.g. `Esc×2`).
+    pub fixed_keys: &'static [&'static str],
+    /// When a bound chord may fire from the composer.
+    pub context: KeyContext,
     /// Equivalent no-argument slash command (its palette row is folded into this action).
     pub slash: Option<&'static str>,
     /// Extra search synonyms (not displayed).
     pub keywords: &'static str,
     pub handler: ActionHandler,
-}
-
-impl NamedAction {
-    /// Keybinding display joined with ` / ` (empty when unbound).
-    pub(crate) fn keys_display(&self) -> String {
-        self.keys.join(" / ")
-    }
 }
 
 /// Looks up a named action by its stable id.
@@ -50,7 +58,9 @@ pub(crate) const NAMED_ACTIONS: &[NamedAction] = &[
         id: "toggle_plan_mode",
         label: "Toggle Plan / Build mode",
         detail: "Switch between read-only Plan mode and Build mode",
-        keys: &["Shift+Tab"],
+        keys: &["shift+tab"],
+        fixed_keys: &[],
+        context: KeyContext::Anywhere,
         slash: Some("plan"),
         keywords: "build read-only mode",
         handler: toggle_plan_mode,
@@ -59,7 +69,9 @@ pub(crate) const NAMED_ACTIONS: &[NamedAction] = &[
         id: "open_provider_picker",
         label: "Switch provider / profile",
         detail: "Pick a local server, cloud API provider, or saved profile; manage custom endpoints",
-        keys: &[ALT_P_LABEL, "F2"],
+        keys: &["alt+p", "f2"],
+        fixed_keys: &[],
+        context: KeyContext::Anywhere,
         slash: Some("provider"),
         keywords: "backend endpoint connect profile",
         handler: open_provider_picker,
@@ -68,7 +80,9 @@ pub(crate) const NAMED_ACTIONS: &[NamedAction] = &[
         id: "open_model_picker",
         label: "Switch model",
         detail: "Filter and switch the active model",
-        keys: &[ALT_M_LABEL, "F3"],
+        keys: &["alt+m", "f3"],
+        fixed_keys: &[],
+        context: KeyContext::Anywhere,
         slash: Some("model"),
         keywords: "models llm",
         handler: open_model_picker,
@@ -77,7 +91,9 @@ pub(crate) const NAMED_ACTIONS: &[NamedAction] = &[
         id: "toggle_thinking",
         label: "Toggle reasoning / thinking blocks",
         detail: "Collapse or expand model reasoning blocks in the transcript",
-        keys: &["Ctrl+T"],
+        keys: &["ctrl+t"],
+        fixed_keys: &[],
+        context: KeyContext::Anywhere,
         slash: Some("thinking"),
         keywords: "reasoning show hide",
         handler: toggle_thinking,
@@ -86,7 +102,9 @@ pub(crate) const NAMED_ACTIONS: &[NamedAction] = &[
         id: "toggle_tool_cards",
         label: "Expand / collapse tool cards",
         detail: "Toggle compact vs. full tool output in the transcript",
-        keys: &["Ctrl+E"],
+        keys: &["ctrl+e"],
+        fixed_keys: &[],
+        context: KeyContext::EmptyComposer,
         slash: None,
         keywords: "tools output expand collapse",
         handler: toggle_tool_cards,
@@ -95,7 +113,9 @@ pub(crate) const NAMED_ACTIONS: &[NamedAction] = &[
         id: "open_subagents",
         label: "Open sub-agents monitor",
         detail: "Inspect, cancel, or review/apply sub-agent worktree patches",
-        keys: &["Ctrl+A"],
+        keys: &["ctrl+a"],
+        fixed_keys: &[],
+        context: KeyContext::EmptyComposer,
         slash: Some("agents"),
         keywords: "subagents agents patches",
         handler: open_subagents,
@@ -104,7 +124,9 @@ pub(crate) const NAMED_ACTIONS: &[NamedAction] = &[
         id: "open_commands_view",
         label: "Open bash commands view",
         detail: "Expand ongoing & recent bash commands with live output",
-        keys: &["Ctrl+B", "F6"],
+        keys: &["ctrl+b", "f6"],
+        fixed_keys: &[],
+        context: KeyContext::Anywhere,
         slash: Some("commands"),
         keywords: "bash shell background jobs output",
         handler: open_commands_view,
@@ -113,7 +135,9 @@ pub(crate) const NAMED_ACTIONS: &[NamedAction] = &[
         id: "toggle_sidebar",
         label: "Collapse / restore docked sidebars",
         detail: "Hide or show the right-hand Sub-agents & Commands sidebars",
-        keys: &["F7"],
+        keys: &["f7"],
+        fixed_keys: &[],
+        context: KeyContext::Anywhere,
         slash: Some("sidebar"),
         keywords: "sidebar panel dock",
         handler: toggle_sidebar,
@@ -122,7 +146,9 @@ pub(crate) const NAMED_ACTIONS: &[NamedAction] = &[
         id: "open_sessions",
         label: "Browse sessions",
         detail: "Open the hierarchical sessions tree (resume, delete, worktrees)",
-        keys: &["Ctrl+S"],
+        keys: &["ctrl+s"],
+        fixed_keys: &[],
+        context: KeyContext::Anywhere,
         slash: Some("sessions"),
         keywords: "resume history chats",
         handler: open_sessions,
@@ -131,7 +157,9 @@ pub(crate) const NAMED_ACTIONS: &[NamedAction] = &[
         id: "open_threads",
         label: "Threads overview",
         detail: "Switch, close, or archive open threads",
-        keys: &[ALT_T_LABEL, "F9"],
+        keys: &["alt+t", "f9"],
+        fixed_keys: &[],
+        context: KeyContext::Anywhere,
         slash: Some("threads"),
         keywords: "tabs threads",
         handler: open_threads,
@@ -140,7 +168,9 @@ pub(crate) const NAMED_ACTIONS: &[NamedAction] = &[
         id: "open_transcript_search",
         label: "Search in transcript",
         detail: "Find text in the current conversation (Enter / Shift+Enter to jump)",
-        keys: &["Ctrl+F"],
+        keys: &["ctrl+f"],
+        fixed_keys: &[],
+        context: KeyContext::Anywhere,
         slash: None,
         keywords: "find search",
         handler: open_transcript_search,
@@ -149,7 +179,9 @@ pub(crate) const NAMED_ACTIONS: &[NamedAction] = &[
         id: "open_history_search",
         label: "Search prompt history",
         detail: "Reverse-search previously sent prompts",
-        keys: &["Ctrl+R"],
+        keys: &["ctrl+r"],
+        fixed_keys: &[],
+        context: KeyContext::Anywhere,
         slash: None,
         keywords: "history reverse previous prompts",
         handler: open_history_search,
@@ -158,7 +190,9 @@ pub(crate) const NAMED_ACTIONS: &[NamedAction] = &[
         id: "open_copy_picker",
         label: "Open copy picker",
         detail: "Copy latest bash commands, outputs, code blocks, or replies",
-        keys: &[ALT_C_LABEL, "F5"],
+        keys: &["alt+c", "f5"],
+        fixed_keys: &[],
+        context: KeyContext::Anywhere,
         slash: Some("copy"),
         keywords: "clipboard yank",
         handler: open_copy_picker,
@@ -167,7 +201,9 @@ pub(crate) const NAMED_ACTIONS: &[NamedAction] = &[
         id: "enter_copy_mode",
         label: "Enter transcript copy mode",
         detail: "Keyboard-only Vim copy & link-open mode over the transcript",
-        keys: &["Alt+V", "F8"],
+        keys: &["alt+v", "f8"],
+        fixed_keys: &[],
+        context: KeyContext::Anywhere,
         slash: Some("select"),
         keywords: "vim select visual yank",
         handler: enter_copy_mode,
@@ -176,7 +212,9 @@ pub(crate) const NAMED_ACTIONS: &[NamedAction] = &[
         id: "copy_last_response",
         label: "Copy last response",
         detail: "Copy the last assistant response to the clipboard",
-        keys: &["Ctrl+O"],
+        keys: &["ctrl+o"],
+        fixed_keys: &[],
+        context: KeyContext::Anywhere,
         slash: None,
         keywords: "clipboard reply answer",
         handler: copy_last_response,
@@ -185,7 +223,9 @@ pub(crate) const NAMED_ACTIONS: &[NamedAction] = &[
         id: "open_rewind",
         label: "Rewind / fork to an earlier turn",
         detail: "Rewind or fork from any prior user turn (restores checkpoints)",
-        keys: &["Esc×2"],
+        keys: &[],
+        fixed_keys: &["Esc×2"],
+        context: KeyContext::Anywhere,
         slash: Some("rewind"),
         keywords: "undo checkpoint fork",
         handler: open_rewind,
@@ -195,6 +235,8 @@ pub(crate) const NAMED_ACTIONS: &[NamedAction] = &[
         label: "Open theme picker",
         detail: "Live-preview and switch color themes, or create a custom theme",
         keys: &[],
+        fixed_keys: &[],
+        context: KeyContext::Anywhere,
         slash: Some("theme"),
         keywords: "colors palette appearance",
         handler: open_theme_picker,
@@ -203,7 +245,9 @@ pub(crate) const NAMED_ACTIONS: &[NamedAction] = &[
         id: "open_shortcuts",
         label: "Keyboard shortcuts",
         detail: "Open the keyboard shortcuts viewer",
-        keys: &["?", "F1"],
+        keys: &["?", "f1"],
+        fixed_keys: &[],
+        context: KeyContext::Anywhere,
         slash: Some("keys"),
         keywords: "keybindings help hotkeys",
         handler: open_shortcuts,
@@ -212,7 +256,9 @@ pub(crate) const NAMED_ACTIONS: &[NamedAction] = &[
         id: "stash_draft",
         label: "Stash / pop composer draft",
         detail: "Stash the current draft, or restore the stashed one",
-        keys: &["Alt+S"],
+        keys: &["alt+s"],
+        fixed_keys: &[],
+        context: KeyContext::Anywhere,
         slash: Some("stash"),
         keywords: "draft save restore",
         handler: stash_draft,
@@ -221,7 +267,9 @@ pub(crate) const NAMED_ACTIONS: &[NamedAction] = &[
         id: "pop_queued_prompt",
         label: "Edit queued prompt",
         detail: "Pop the queued follow-up prompt back into the composer",
-        keys: &["Alt+↑"],
+        keys: &["alt+up"],
+        fixed_keys: &[],
+        context: KeyContext::Anywhere,
         slash: None,
         keywords: "queue follow-up",
         handler: pop_queued_prompt,
@@ -230,7 +278,9 @@ pub(crate) const NAMED_ACTIONS: &[NamedAction] = &[
         id: "jump_prev_user_message",
         label: "Jump to previous user message",
         detail: "Scroll the transcript to the previous user message",
-        keys: &["Ctrl+↑"],
+        keys: &["ctrl+up"],
+        fixed_keys: &[],
+        context: KeyContext::Anywhere,
         slash: None,
         keywords: "scroll navigate",
         handler: jump_prev_user_message,
@@ -239,7 +289,9 @@ pub(crate) const NAMED_ACTIONS: &[NamedAction] = &[
         id: "jump_next_user_message",
         label: "Jump to next user message",
         detail: "Scroll the transcript to the next user message",
-        keys: &["Ctrl+↓"],
+        keys: &["ctrl+down"],
+        fixed_keys: &[],
+        context: KeyContext::Anywhere,
         slash: None,
         keywords: "scroll navigate",
         handler: jump_next_user_message,
@@ -248,7 +300,9 @@ pub(crate) const NAMED_ACTIONS: &[NamedAction] = &[
         id: "open_raw_scrollback",
         label: "Open plain scrollback view",
         detail: "Native-scrollback dump for terminal text selection (raw mode under --inline)",
-        keys: &[ALT_R_LABEL, "F4"],
+        keys: &["alt+r", "f4"],
+        fixed_keys: &[],
+        context: KeyContext::Anywhere,
         slash: None,
         keywords: "raw native select",
         handler: open_raw_scrollback,
@@ -257,7 +311,9 @@ pub(crate) const NAMED_ACTIONS: &[NamedAction] = &[
         id: "edit_in_external_editor",
         label: "Edit draft in external editor",
         detail: "Open the composer draft in $VISUAL / $EDITOR",
-        keys: &["Ctrl+G"],
+        keys: &["ctrl+g"],
+        fixed_keys: &[],
+        context: KeyContext::Anywhere,
         slash: None,
         keywords: "vim nano editor compose",
         handler: edit_in_external_editor,
@@ -266,21 +322,64 @@ pub(crate) const NAMED_ACTIONS: &[NamedAction] = &[
         id: "paste_clipboard_image",
         label: "Paste clipboard image",
         detail: "Attach an image from the OS clipboard to the next message",
-        keys: &["Ctrl+V"],
+        keys: &["ctrl+v"],
+        fixed_keys: &[],
+        context: KeyContext::Anywhere,
         slash: None,
         keywords: "image screenshot attach",
         handler: paste_clipboard_image,
     },
     NamedAction {
+        id: "open_command_palette",
+        label: "Open command palette",
+        detail: "Fuzzy-search every command, skill, agent & keybinding action",
+        keys: &["ctrl+p"],
+        fixed_keys: &[],
+        context: KeyContext::Anywhere,
+        slash: None,
+        keywords: "palette commands actions",
+        handler: open_command_palette,
+    },
+    NamedAction {
+        id: "send_now",
+        label: "Send now",
+        detail: "Stop the turn and send queued follow-ups + draft as one message (submits when idle)",
+        keys: &["ctrl+enter", "ctrl+x"],
+        fixed_keys: &[],
+        context: KeyContext::Anywhere,
+        slash: None,
+        keywords: "queue follow-up interrupt submit",
+        handler: send_now,
+    },
+    NamedAction {
         id: "quit",
         label: "Quit Entropy",
         detail: "Exit Entropy (or double-tap Ctrl+C)",
-        keys: &["Ctrl+Q"],
+        keys: &["ctrl+q"],
+        fixed_keys: &[],
+        context: KeyContext::Anywhere,
         slash: Some("quit"),
         keywords: "exit close",
         handler: quit,
     },
 ];
+
+pub(super) fn open_command_palette(
+    state: &mut AppState,
+    _tx: &mpsc::UnboundedSender<TuiEvent>,
+) -> LoopEffect {
+    state.open_command_palette();
+    LoopEffect::None
+}
+
+pub(super) fn send_now(state: &mut AppState, tx: &mpsc::UnboundedSender<TuiEvent>) -> LoopEffect {
+    // While busy: stop the turn and send queued follow-ups + the draft as one message. Idle: a
+    // plain `Enter` submit (`Enter` itself is reserved, so this never recurses).
+    if state.send_now() {
+        return LoopEffect::None;
+    }
+    super::handle_key_event(state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), tx)
+}
 
 pub(super) fn toggle_plan_mode(
     state: &mut AppState,

@@ -211,6 +211,10 @@ impl AppState {
         let mut claimed_slash: Vec<&str> = Vec::new();
 
         for action in crate::input::NAMED_ACTIONS {
+            // Opening the palette from inside the palette is pointless.
+            if action.id == "open_command_palette" {
+                continue;
+            }
             let hint = action.slash.map_or_else(String::new, |name| {
                 claimed_slash.push(name);
                 let arg = commands
@@ -231,7 +235,7 @@ impl AppState {
                     action.label.to_string(),
                     hint,
                     action.detail.to_string(),
-                    action.keys_display(),
+                    self.keymap.label(action.id),
                     PaletteTarget::Action(action.id),
                 )
                 .with_keywords(&format!("{} {}", action.id, action.keywords)),

@@ -2721,3 +2721,80 @@ fn untrusted_project_budget_can_only_lower_the_spending_cap() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn keybindings_parse_from_user_config_and_never_from_project_config() {
+    let dir = std::env::temp_dir().join(format!("entropy-cfg-keys-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let ws = dir.join("ws");
+    std::fs::create_dir_all(ws.join(".entropy")).unwrap();
+    let global_path = dir.join("config.toml");
+    let trust_path = dir.join("trusted.json");
+    std::fs::write(
+        &global_path,
+        r#"
+model = "global-model"
+
+[keybindings]
+open_commands_view = ["ctrl+shift+b", "f6"]
+open_subagents = "alt+a"
+toggle_sidebar = []
+quit = 5
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join(".entropy/config.toml"),
+        "show_thinking = true\n\n[keybindings]\nquit = \"q\"\nopen_sessions = \"ctrl+a\"\n",
+    )
+    .unwrap();
+
+    // Even a fully trusted project config cannot remap keys.
+    let loaded =
+        EntropyConfig::load_from_paths(Some(&global_path), Some(&ws), Some(&trust_path), true);
+    let keys = &loaded.config.keybindings;
+    assert_eq!(
+        keys.get("open_commands_view").unwrap().chords().unwrap(),
+        vec!["ctrl+shift+b", "f6"]
+    );
+    assert_eq!(
+        keys.get("open_subagents").unwrap().chords().unwrap(),
+        vec!["alt+a"]
+    );
+    assert!(
+        keys.get("toggle_sidebar")
+            .unwrap()
+            .chords()
+            .unwrap()
+            .is_empty()
+    );
+    // A wrongly-typed value does not reject the whole file.
+    let err = keys.get("quit").unwrap().chords().unwrap_err();
+    assert!(err.contains("integer"), "{err}");
+    assert!(!keys.contains_key("open_sessions"));
+    assert_eq!(loaded.config.model.as_deref(), Some("global-model"));
+    assert_eq!(loaded.config.show_thinking, Some(true));
+    assert!(loaded.project.as_ref().unwrap().keybindings.is_empty());
+    assert!(
+        loaded
+            .warnings
+            .iter()
+            .any(|w| w.contains("`[keybindings]`") && w.contains("user config")),
+        "{:?}",
+        loaded.warnings
+    );
+    assert!(
+        !loaded
+            .warnings
+            .iter()
+            .any(|w| w.contains("Unknown config key"))
+    );
+
+    // Round-trips through `save_file` (used by `/config save`, `/theme`, …) unchanged.
+    let saved = dir.join("saved.toml");
+    loaded.global.save_file(&saved).unwrap();
+    let reloaded = EntropyConfig::load_file(&saved).unwrap();
+    assert_eq!(reloaded.keybindings, loaded.global.keybindings);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

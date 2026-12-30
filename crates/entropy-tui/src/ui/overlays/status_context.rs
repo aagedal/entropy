@@ -325,7 +325,36 @@ pub(super) fn draw_status_overlay(
                     state.transcript_verbosity().as_str(),
                 ),
                 c_surface_fg(),
-                "Ctrl+T (/thinking) · Ctrl+E (/tools)",
+                &[
+                    ("toggle_thinking", "/thinking"),
+                    ("toggle_tool_cards", "/tools"),
+                ]
+                .iter()
+                .map(|&(id, slash)| match state.keymap.hint(id) {
+                    Some(key) => format!("{key} ({slash})"),
+                    None => slash.to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(" · "),
+            ));
+            let custom_keys = state.config.keybindings.len();
+            let key_warnings = state.keymap.warnings.len();
+            lines.push(kv_hint(
+                "Keybindings",
+                match (custom_keys, key_warnings) {
+                    (0, _) => "defaults".to_string(),
+                    (n, 0) => format!("{n} remapped action{}", if n == 1 { "" } else { "s" }),
+                    (n, w) => format!(
+                        "{n} remapped · {w} warning{} (see /doctor)",
+                        if w == 1 { "" } else { "s" }
+                    ),
+                },
+                if key_warnings > 0 {
+                    c_warn()
+                } else {
+                    c_surface_fg()
+                },
+                "[keybindings] in config.toml · /keys",
             ));
             lines.push(kv_hint(
                 "Persistent shell",

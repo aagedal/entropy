@@ -64,16 +64,6 @@ pub const ALT_M_LABEL: &str = "Opt+M";
 pub const ALT_M_LABEL: &str = "Alt+M";
 
 #[cfg(target_os = "macos")]
-pub const ALT_R_LABEL: &str = "Opt+R";
-#[cfg(not(target_os = "macos"))]
-pub const ALT_R_LABEL: &str = "Alt+R";
-
-#[cfg(target_os = "macos")]
-pub const ALT_C_LABEL: &str = "Opt+C";
-#[cfg(not(target_os = "macos"))]
-pub const ALT_C_LABEL: &str = "Alt+C";
-
-#[cfg(target_os = "macos")]
 pub const ALT_T_LABEL: &str = "Opt+T";
 #[cfg(not(target_os = "macos"))]
 pub const ALT_T_LABEL: &str = "Alt+T";
@@ -82,9 +72,6 @@ pub const ALT_T_LABEL: &str = "Alt+T";
 pub const ALT_ENTER_LABEL: &str = "Opt+Enter";
 #[cfg(not(target_os = "macos"))]
 pub const ALT_ENTER_LABEL: &str = "Alt+Enter";
-
-/// "Send now" fallback chord (`Ctrl+Enter` also works on kitty-protocol terminals).
-pub const SEND_NOW_LABEL: &str = "Ctrl+X";
 
 #[cfg(target_os = "macos")]
 pub const ALT_ARROWS_LABEL: &str = "Opt+← / Opt+→";
@@ -721,8 +708,10 @@ fn draw_queued_prompt_strip(frame: &mut Frame, area: Rect, state: &AppState) {
             " · waiting for backend (Esc cancels)".to_string()
         } else if state.send_now_armed {
             " · sends as soon as the turn stops (Esc cancels)".to_string()
+        } else if let Some(send_now) = state.keymap.hint("send_now") {
+            format!(" · runs after this turn · {send_now} send now")
         } else {
-            format!(" · runs after this turn · {SEND_NOW_LABEL} send now")
+            " · runs after this turn".to_string()
         };
         let max_preview = area
             .width
@@ -758,8 +747,9 @@ fn draw_queued_prompt_strip(frame: &mut Frame, area: Rect, state: &AppState) {
             .queued_turn_items
             .iter()
             .any(|item| item.follow_up.is_some())
+            && let Some(send_now) = state.keymap.hint("send_now")
         {
-            extra.push_str(&format!(" · {SEND_NOW_LABEL} send now"));
+            extra.push_str(&format!(" · {send_now} send now"));
         }
         let max_preview = area.width.saturating_sub(36 + extra.chars().count() as u16) as usize;
         let spans = vec![
@@ -892,10 +882,11 @@ fn draw_subagent_pill(frame: &mut Frame, area: Rect, state: &AppState) {
             Style::default().fg(c_muted()),
         ));
     }
-    spans.push(Span::styled(
-        "  (Ctrl+A /agents)",
-        Style::default().fg(c_branch()),
-    ));
+    let agents_hint = match state.keymap.hint("open_subagents") {
+        Some(key) => format!("  ({key} /agents)"),
+        None => "  (/agents)".to_string(),
+    };
+    spans.push(Span::styled(agents_hint, Style::default().fg(c_branch())));
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
@@ -1004,7 +995,15 @@ fn draw_subagent_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
                 .add_modifier(Modifier::BOLD),
         )))
         .title_top(
-            Line::from(Span::styled(" Ctrl+A ", Style::default().fg(c_muted()))).right_aligned(),
+            Line::from(Span::styled(
+                state
+                    .keymap
+                    .hint("open_subagents")
+                    .map(|key| format!(" {key} "))
+                    .unwrap_or_default(),
+                Style::default().fg(c_muted()),
+            ))
+            .right_aligned(),
         )
         .title_bottom(
             Line::from(Span::styled(
@@ -3013,8 +3012,13 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState, has_ongoing_comm
         state.scroll_from_bottom.min(max_scroll)
     };
     let mut left: Vec<Span<'static>> = vec![Span::raw(" ")];
+    // Effective (possibly remapped) key for an action; empty when unbound (hint is skipped).
+    let key_hint = |id: &str| state.keymap.hint(id).unwrap_or_default();
 
     let push_hint = |spans: &mut Vec<Span<'static>>, key: &str, label: &str| {
+        if key.is_empty() {
+            return;
+        }
         if spans.len() > 1 {
             spans.push(Span::styled(" · ", Style::default().fg(c_border_subtle())));
         }
@@ -3055,25 +3059,25 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &AppState, has_ongoing_comm
         push_hint(&mut left, "Enter", "steer");
         push_hint(&mut left, ALT_ENTER_LABEL, "follow-up");
         if has_ongoing_commands {
-            push_hint(&mut left, "Ctrl+B", "commands");
+            push_hint(&mut left, &key_hint("open_commands_view"), "commands");
         }
         push_hint(&mut left, "Esc", "stop");
     } else if state.queued_prompt.is_some() {
         push_hint(&mut left, "Esc", "cancel queued");
-        push_hint(&mut left, ALT_P_LABEL, "provider");
+        push_hint(&mut left, &key_hint("open_provider_picker"), "provider");
     } else {
         push_hint(
             &mut left,
-            "Shift+Tab",
+            &key_hint("toggle_plan_mode"),
             if state.plan_mode { "build" } else { "plan" },
         );
-        push_hint(&mut left, ALT_P_LABEL, "provider");
-        push_hint(&mut left, ALT_M_LABEL, "model");
-        push_hint(&mut left, "Ctrl+S", "sessions");
+        push_hint(&mut left, &key_hint("open_provider_picker"), "provider");
+        push_hint(&mut left, &key_hint("open_model_picker"), "model");
+        push_hint(&mut left, &key_hint("open_sessions"), "sessions");
         if area.width >= 155 {
-            push_hint(&mut left, "Ctrl+P", "palette");
-            push_hint(&mut left, ALT_T_LABEL, "threads");
-            push_hint(&mut left, "Ctrl+F", "find");
+            push_hint(&mut left, &key_hint("open_command_palette"), "palette");
+            push_hint(&mut left, &key_hint("open_threads"), "threads");
+            push_hint(&mut left, &key_hint("open_transcript_search"), "find");
         }
     }
 

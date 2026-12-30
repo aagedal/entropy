@@ -141,6 +141,8 @@ pub struct AppState {
     pub persistent_mode: bool,
     /// Staged memory/skill suggestions awaiting explicit user review (`/memory review`).
     pub pending_reviews: entropy::PendingReviewQueue,
+    /// Effective keybindings: `NAMED_ACTIONS` defaults overlaid with user `[keybindings]`.
+    pub keymap: crate::input::Keymap,
     /// Opt-in modal Vim editing inside the prompt composer (`/vim` or `vim_composer = true`).
     pub vim_composer_enabled: bool,
     /// True when modal Vim composer is currently in Normal mode (false = Insert mode).
@@ -496,6 +498,14 @@ impl AppState {
         // `rebuild_lsp_manager()` enables LSP once workspace trust is applied via
         // `with_workspace_trust`, `with_cli_launch_flags`, or `/trust`.
         let lsp_manager = None;
+        let keymap = crate::input::Keymap::from_config(&config.keybindings);
+        for warn in &keymap.warnings {
+            notices.push(NoticeEntry {
+                after_message: initial_chat.messages.len(),
+                is_error: true,
+                text: warn.clone(),
+            });
+        }
         let vim_composer_enabled = config.vim_composer_enabled();
         let accessible_mode = config.screen_reader_enabled();
         let files_sidebar_enabled = config.show_files_sidebar_enabled();
@@ -520,6 +530,7 @@ impl AppState {
             plan_mode,
             persistent_mode: false,
             pending_reviews: entropy::PendingReviewQueue::default(),
+            keymap,
             vim_composer_enabled,
             composer_vim_normal: false,
             composer_vim_pending_d: false,
@@ -1590,6 +1601,19 @@ impl AppState {
                 false,
             );
         }
+    }
+
+    /// Rebuilds the effective keymap when `config.keybindings` changed (config reloads), pushing
+    /// any keybinding warnings as notices. Returns `true` when the keymap was rebuilt.
+    pub fn sync_keymap(&mut self) -> bool {
+        if self.keymap.is_built_from(&self.config.keybindings) {
+            return false;
+        }
+        self.keymap = crate::input::Keymap::from_config(&self.config.keybindings);
+        for warn in self.keymap.warnings.clone() {
+            self.push_notice(warn, true);
+        }
+        true
     }
 
     pub fn push_notice(&mut self, text: impl Into<String>, is_error: bool) {
