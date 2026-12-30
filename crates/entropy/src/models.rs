@@ -31,6 +31,42 @@ pub struct RequestOverrides {
     /// `HTTP-Referer`, `X-Title`). Reserved hop-by-hop transport headers are ignored.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, String>,
+    /// Per-reasoning-effort sampling overrides (`[profiles.<name>.sampling_by_effort.<level>]`),
+    /// layered over `temperature` / `top_p` / `extra_body` whenever the effective effort of a
+    /// request (including `first_step_effort`) equals that level.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sampling_by_effort: BTreeMap<ReasoningEffort, SamplingOverrides>,
+}
+
+/// Sampling parameters applied for one reasoning effort level (see
+/// [`RequestOverrides::sampling_by_effort`]).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SamplingOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    /// Extra top-level request fields (e.g. `top_k`, `min_p`) merged over the base `extra_body`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_body: BTreeMap<String, Value>,
+}
+
+impl SamplingOverrides {
+    pub fn is_empty(&self) -> bool {
+        self.temperature.is_none() && self.top_p.is_none() && self.extra_body.is_empty()
+    }
+
+    fn merge_from(&mut self, other: &Self) {
+        if let Some(t) = other.temperature.filter(|v| v.is_finite()) {
+            self.temperature = Some(t);
+        }
+        if let Some(p) = other.top_p.filter(|v| v.is_finite()) {
+            self.top_p = Some(p);
+        }
+        for (k, v) in &other.extra_body {
+            self.extra_body.insert(k.clone(), v.clone());
+        }
+    }
 }
 
 impl std::fmt::Debug for RequestOverrides {
@@ -41,6 +77,7 @@ impl std::fmt::Debug for RequestOverrides {
             .field("top_p", &self.top_p)
             .field("extra_body", &self.extra_body)
             .field("header_keys", &header_keys)
+            .field("sampling_by_effort", &self.sampling_by_effort)
             .finish()
     }
 }
@@ -51,6 +88,36 @@ impl RequestOverrides {
             && self.top_p.is_none()
             && self.extra_body.is_empty()
             && self.headers.is_empty()
+            && self.sampling_by_effort.values().all(SamplingOverrides::is_empty)
+    }
+
+    /// Effective `(temperature, top_p, extra_body)` for a request at `effort`: the matching
+    /// `sampling_by_effort` level (if any) layered over the base overrides.
+    pub fn sampling_for_effort(
+        &self,
+        effort: ReasoningEffort,
+    ) -> (Option<f64>, Option<f64>, std::borrow::Cow<'_, BTreeMap<String, Value>>) {
+        let Some(level) = self.sampling_by_effort.get(&effort) else {
+            return (
+                self.temperature,
+                self.top_p,
+                std::borrow::Cow::Borrowed(&self.extra_body),
+            );
+        };
+        let extra_body = if level.extra_body.is_empty() {
+            std::borrow::Cow::Borrowed(&self.extra_body)
+        } else {
+            let mut merged = self.extra_body.clone();
+            for (k, v) in &level.extra_body {
+                merged.insert(k.clone(), v.clone());
+            }
+            std::borrow::Cow::Owned(merged)
+        };
+        (
+            level.temperature.filter(|t| t.is_finite()).or(self.temperature),
+            level.top_p.filter(|p| p.is_finite()).or(self.top_p),
+            extra_body,
+        )
     }
 
     /// Returns `true` if any configured custom HTTP header carries a non-empty authentication
@@ -74,6 +141,12 @@ impl RequestOverrides {
         for (k, v) in &other.headers {
             self.headers.insert(k.clone(), v.clone());
         }
+        for (effort, level) in &other.sampling_by_effort {
+            self.sampling_by_effort
+                .entry(*effort)
+                .or_default()
+                .merge_from(level);
+        }
     }
 }
 
@@ -85,7 +158,9 @@ impl RequestOverrides {
 /// - [`ReasoningEffort::Low`] / [`ReasoningEffort::Medium`] / [`ReasoningEffort::High`] /
 ///   [`ReasoningEffort::XHigh`] configure native thinking budgets across OpenAI Completions,
 ///   Anthropic Messages, Google GenAI, and OpenAI Responses (including `llama.cpp` chat templates).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReasoningEffort {
     #[default]

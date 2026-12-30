@@ -432,6 +432,22 @@
           "temperature": { "type": "number", "minimum": 0, "maximum": 2 },
           "top_p": { "type": "number", "minimum": 0, "maximum": 1 },
           "extra_body": { "type": "object" },
+          "sampling_by_effort": {
+            "type": "object",
+            "description": "Per-reasoning-effort sampling overrides applied when a request's effective effort (including first_step_effort) matches the key.",
+            "propertyNames": {
+              "enum": ["auto", "off", "low", "medium", "high", "xhigh", "x-high", "extra-high", "extra_high"]
+            },
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "temperature": { "type": "number", "minimum": 0, "maximum": 2 },
+                "top_p": { "type": "number", "minimum": 0, "maximum": 1 },
+                "extra_body": { "type": "object" }
+              }
+            }
+          },
           "headers": {
             "type": "object",
             "additionalProperties": { "type": "string" }

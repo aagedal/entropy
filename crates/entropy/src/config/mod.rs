@@ -1049,6 +1049,12 @@ impl EntropyConfig {
             if !prof.extra_body.is_empty() {
                 details.push(format!("extra_body={} key(s)", prof.extra_body.len()));
             }
+            if !prof.sampling_by_effort.is_empty() {
+                details.push(format!(
+                    "sampling_by_effort={} level(s)",
+                    prof.sampling_by_effort.len()
+                ));
+            }
             if !prof.toolset.is_empty() {
                 details.push("toolset=<custom>".into());
             }
@@ -2179,6 +2185,7 @@ impl EntropyConfig {
             top_p: self.top_p,
             extra_body: self.extra_body.clone(),
             headers: self.headers.clone(),
+            sampling_by_effort: BTreeMap::new(),
         }
     }
 

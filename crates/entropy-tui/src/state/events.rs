@@ -1254,6 +1254,7 @@ impl AppState {
                 chat_id,
                 connection: conn,
             } => {
+                let conn = *conn;
                 let is_broadcast = chat_id.is_none();
                 if let Some(ref target_chat_id) = chat_id {
                     let expected = self

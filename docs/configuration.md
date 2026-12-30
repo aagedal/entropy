@@ -106,7 +106,29 @@ You can drive external subscription-backed CLI coding harnesses through the Entr
   ```
 - **Clear TUI indication & feature differences**: Whenever an external CLI harness is active, Entropy shows an `EXT · <HARNESS>` badge in the top bar, a persistent `⇄ External harness` banner strip, a welcome-card notice, and external-backend details in `/status`. Tools, context pruning/compaction, MCP/LSP servers, and sandboxing are owned by the external CLI; Entropy-native features such as `/tools` presets, `/minimal`, `/btw`, `/oracle`, `/review`, and idle cache warming are unavailable while an external harness is active (visual toggles like `/tools expand`, themes, diff/copy/vim, approvals, and git checkpoints continue to work).
 
-Per-profile options also include `base_url`, `wire`, `api_key_env`, `context_window`, `reasoning_effort`, `first_step_effort`, `reasoning_summary`, `verbosity` (`"auto"` | `"low"` | `"medium"` | `"high"`), `cache_warming` (`"off"` | `"idle"`), `stream_idle_timeout_secs`, `temperature`, `top_p`, `minimal_context`, `[profiles.<name>.toolset]`, `[profiles.<name>.extra_body]`, `[profiles.<name>.headers]`, and external CLI harness fields (`harness`, `command`, `args`, `env`).
+Per-profile options also include `base_url`, `wire`, `api_key_env`, `context_window`, `reasoning_effort`, `first_step_effort`, `reasoning_summary`, `verbosity` (`"auto"` | `"low"` | `"medium"` | `"high"`), `cache_warming` (`"off"` | `"idle"`), `stream_idle_timeout_secs`, `temperature`, `top_p`, `minimal_context`, `[profiles.<name>.toolset]`, `[profiles.<name>.extra_body]`, `[profiles.<name>.sampling_by_effort.<level>]`, `[profiles.<name>.headers]`, and external CLI harness fields (`harness`, `command`, `args`, `env`).
+
+#### Sampling per reasoning effort
+
+Many local thinking models recommend different sampling settings with thinking on and off. `[profiles.<name>.sampling_by_effort.<level>]` overrides `temperature`, `top_p` and `extra_body` keys (such as `top_k` or `min_p`) whenever a request runs at that effort. The key is the request's effective effort: `first_step_effort` on the first request of a prompt, `reasoning_effort` (or `--think` / the TUI toggle) after that. Fields you leave out fall back to the profile's own `temperature` / `top_p` / `extra_body`, and levels without an entry use the base values unchanged. Valid keys are `auto`, `off`, `low`, `medium`, `high` and `xhigh`.
+
+```toml
+[profiles.local]
+provider = "llama-server"
+reasoning_effort = "high"
+temperature = 0.7          # base / fallback
+
+[profiles.local.sampling_by_effort.high]
+temperature = 0.6
+top_p = 0.95
+extra_body = { top_k = 20, min_p = 0.0 }
+
+[profiles.local.sampling_by_effort.off]
+temperature = 0.7
+top_p = 0.8
+```
+
+Sampling fields only change request parameters, never the prompt, so switching effort keeps the llama.cpp KV cache and cloud prompt caches warm. Provider guards still apply: for example, `temperature` and `top_p` are dropped while Anthropic extended thinking or OpenAI reasoning is active. Like the rest of a profile, this is withheld from a repository `.entropy/config.toml` until the workspace is trusted.
 
 ---
 

@@ -148,7 +148,8 @@ pub use mentions::{
 pub use models::{
     BUILTIN_HARNESS_PRESETS, BUILTIN_PROVIDERS, CacheWarmingMode, ExternalHarnessKind,
     ExternalHarnessPreset, ExternalHarnessSpec, ModelInfo, ModelLoadStatus, ModelPricing,
-    ProviderPreset, ReasoningEffort, ReasoningSummary, RequestOverrides, TextVerbosity,
+    ProviderPreset, ReasoningEffort, ReasoningSummary, RequestOverrides, SamplingOverrides,
+    TextVerbosity,
     WireProtocol, completions_url, default_stream_idle_timeout, endpoint_url, estimate_cost_usd,
     estimate_model_pricing, fetch_models, find_binary_on_path, find_harness_preset,
     find_provider_by_url, find_provider_preset, format_usd, infer_context_window, is_local_url,

@@ -2758,7 +2758,7 @@ async fn tui_event_loop<W: io::Write>(
             let _ = tx.send(TuiEvent::Connected {
                 seq: connect_seq,
                 chat_id: None,
-                connection: conn,
+                connection: Box::new(conn),
             });
         });
     }

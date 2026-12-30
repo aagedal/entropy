@@ -647,6 +647,7 @@ fn apply_profile(out: &mut ResolvedEndpointConfig, prof: &ProfileConfig, name: &
         top_p: prof.top_p,
         extra_body: prof.extra_body.clone(),
         headers: prof.headers.clone(),
+        sampling_by_effort: prof.sampling_by_effort.clone(),
     });
     out.label = Some(match &out.label {
         Some(provider_label) => format!("{name} ({provider_label})"),
