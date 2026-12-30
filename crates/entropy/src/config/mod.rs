@@ -6,6 +6,7 @@
 
 mod edit;
 mod resolve;
+pub mod settings;
 mod trust;
 mod types;
 
