@@ -3,6 +3,7 @@
 mod agents_commands;
 mod mcp;
 mod palette;
+mod settings;
 mod stats_copy_diff;
 mod status_context;
 mod threads;
@@ -37,6 +38,7 @@ use agents_commands::{
 };
 use mcp::draw_mcp_overlay;
 use palette::draw_command_palette;
+use settings::draw_settings_overlay;
 use stats_copy_diff::{
     draw_copy_overlay, draw_diff_overlay, draw_entropy_overlay, draw_provider_api_key_prompt,
     draw_shortcuts_overlay, draw_skill_detail_overlay, draw_stats_overlay,
@@ -108,6 +110,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
         | Overlay::Shortcuts { .. }
         | Overlay::Search { .. }
         | Overlay::HistorySearch { .. }
+        | Overlay::Settings(_)
         | Overlay::Copy { .. } => {
             centered_rect(84, 78, area)
         }
@@ -1164,6 +1167,9 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
         } => {
             draw_copy_overlay(frame, popup, state, items, *tab, filter, *selected);
         }
+        Overlay::Settings(st) => {
+            draw_settings_overlay(frame, popup, state, st);
+        }
         Overlay::Mcp(mcp) => {
             draw_mcp_overlay(frame, popup, state, mcp);
         }
@@ -1382,6 +1388,7 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
                 help_row("/sandbox [mode]", "OS shell sandbox: workspace | workspace-net | off"),
                 help_row("/approvals <mode>", "Approval policy: commands | everything | never"),
                 help_row("/trust [status|revoke]", "Review or manage trusted .entropy/config.toml settings"),
+                help_row("/settings [search]", "Search & edit common settings inline (saved, applied live)"),
                 help_row("/config [save|edit|project]", "Save defaults, edit TOML (auto-reloads), or pin workspace"),
                 help_row("/theme [preset]", "Open live-preview theme picker (dark, tokyo, catppuccin, gruvbox, synthwave, nord, rose-pine, light, ansi, mono)"),
                 Line::default(),

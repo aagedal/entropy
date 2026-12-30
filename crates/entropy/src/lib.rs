@@ -86,6 +86,11 @@ pub use config::{
     config_sha256_hex, format_headers_spec, parse_header_entry, parse_headers_spec,
     validate_profile_name,
 };
+pub use config::settings::{
+    ConfigTable, ResolvedSetting, SETTINGS, SettingApply, SettingDescriptor, SettingKind,
+    SettingLayers, SettingSource, SettingValue, filter_settings, find_setting, read_config_table,
+    resolve_setting, write_user_setting,
+};
 pub use context::{
     ANTHROPIC_1M_SOFT_COMPACT_TOKENS, COMPACT_TARGET_FRACTION, CompactionPlan, ContextBudget,
     PruneReport, PruneState, TokenCalibrator, parse_compaction_buffer, plan_compaction_for_budget,

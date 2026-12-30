@@ -2,7 +2,7 @@ use super::*;
 use entropy::ReasoningEffort;
 use serde_json::json;
 
-fn test_state() -> AppState {
+pub(super) fn test_state() -> AppState {
     static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!("entropy-tui-state-{}-{n}", std::process::id()));
@@ -1922,6 +1922,16 @@ fn mutate_global_config_refuses_corrupt_toml_and_reload_applies_settings() {
     .unwrap_err();
     assert!(err.contains("couldn't be parsed"), "{err}");
     assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), broken);
+
+    // 1b. Slash-command persistence keeps the user's comments and formatting intact.
+    std::fs::write(&cfg_path, "# mine\nvim_composer = true # keep\n").unwrap();
+    super::mutate_global_config_file(&cfg_path, |cfg| {
+        cfg.max_conversation_width = Some(100);
+    })
+    .unwrap();
+    let kept = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(kept.starts_with("# mine\nvim_composer = true # keep\n"), "{kept}");
+    assert!(kept.contains("max_conversation_width = 100"), "{kept}");
 
     // 2. Valid global config mutates cleanly and hot-reloads into `AppState` while honoring CLI overrides.
     std::fs::write(

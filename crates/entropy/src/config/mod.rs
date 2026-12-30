@@ -4,7 +4,9 @@
 //! user-defined custom shell tools. Project `.entropy/config.toml` overrides global scalar fields
 //! and merges MCP servers / custom tools on top of global ones.
 
+mod edit;
 mod resolve;
+pub mod settings;
 mod trust;
 mod types;
 

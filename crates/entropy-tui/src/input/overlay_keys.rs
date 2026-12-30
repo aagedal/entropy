@@ -182,6 +182,16 @@ pub(super) fn handle_overlay_key(
                 state.overlay = Some(overlay);
                 return LoopEffect::None;
             }
+            Overlay::Settings(st) if st.input.is_some() || !st.filter.is_empty() => {
+                if st.input.is_some() {
+                    st.input = None;
+                } else {
+                    st.filter.clear();
+                    st.selected = 0;
+                }
+                state.overlay = Some(overlay);
+                return LoopEffect::None;
+            }
             Overlay::TrustWorkspace => {
                 state.overlay_scroll = 0;
                 state.screen_selection = None;
@@ -2517,6 +2527,11 @@ pub(super) fn handle_overlay_key(
                 _ => {}
             }
         }
+        Overlay::Settings(st) => {
+            if let Some(effect) = handle_settings_key(state, st, key) {
+                return effect;
+            }
+        }
         Overlay::Rewind { turns, selected } => {
             match key.code {
                 KeyCode::Up => {
@@ -4062,6 +4077,101 @@ fn run_palette_entry(
     }
 }
 
+/// Keys for the `/settings` overlay. Returns `Some(effect)` when the overlay should close (or
+/// hand off to another overlay) instead of being restored.
+fn handle_settings_key(
+    state: &mut AppState,
+    st: &mut crate::state::SettingsOverlayState,
+    key: KeyEvent,
+) -> Option<LoopEffect> {
+    let ctrl = is_ctrl_shortcut(key.modifiers);
+    if let Some(input) = st.input.as_mut() {
+        if ctrl {
+            match key.code {
+                KeyCode::Char('u') => {
+                    input.buffer.clear();
+                    input.error = None;
+                }
+                KeyCode::Char('w') => {
+                    pop_filter_word(&mut input.buffer);
+                    input.error = None;
+                }
+                _ => {}
+            }
+        } else {
+            match key.code {
+                KeyCode::Enter => state.submit_setting_input(st),
+                KeyCode::Backspace => {
+                    pop_grapheme(&mut input.buffer);
+                    input.error = None;
+                }
+                KeyCode::Char(ch) if is_text_char_modifiers(key.modifiers) => {
+                    input.buffer.push(ch);
+                    input.error = None;
+                }
+                _ => {}
+            }
+        }
+        return None;
+    }
+    let selected_kind = st.selected_setting().map(|i| entropy::SETTINGS[i].kind);
+    let is_int = matches!(selected_kind, Some(entropy::SettingKind::Int { .. }));
+    if ctrl {
+        match key.code {
+            KeyCode::Char('e') => return Some(LoopEffect::EditConfig),
+            KeyCode::Char('d') => state.reset_selected_setting(st),
+            KeyCode::Char('p') => st.move_selection(-1),
+            KeyCode::Char('n') => st.move_selection(1),
+            KeyCode::Char('u') => {
+                st.filter.clear();
+                st.selected = 0;
+            }
+            KeyCode::Char('w') => {
+                pop_filter_word(&mut st.filter);
+                st.selected = 0;
+            }
+            _ => {}
+        }
+        return None;
+    }
+    match key.code {
+        KeyCode::Up => st.move_selection(-1),
+        KeyCode::Down => st.move_selection(1),
+        KeyCode::PageUp => st.move_selection(-10),
+        KeyCode::PageDown => st.move_selection(10),
+        KeyCode::Home => st.selected = 0,
+        KeyCode::End => st.move_selection(isize::MAX / 2),
+        KeyCode::Left if !is_int => state.cycle_selected_setting(st, false),
+        KeyCode::Right if !is_int => state.cycle_selected_setting(st, true),
+        KeyCode::Enter => {
+            let key_name = st.selected_setting().map(|i| entropy::SETTINGS[i].key);
+            match selected_kind {
+                Some(_) if key_name == Some("theme") => {
+                    state.open_themes_overlay();
+                    return Some(LoopEffect::None);
+                }
+                Some(entropy::SettingKind::Int { .. } | entropy::SettingKind::Text { .. }) => {
+                    AppState::begin_setting_input(st);
+                }
+                Some(_) => state.cycle_selected_setting(st, true),
+                None => {}
+            }
+        }
+        KeyCode::Char(' ') => state.cycle_selected_setting(st, true),
+        KeyCode::Delete => state.reset_selected_setting(st),
+        KeyCode::Backspace => {
+            pop_grapheme(&mut st.filter);
+            st.selected = 0;
+        }
+        KeyCode::Char(ch) if is_text_char_modifiers(key.modifiers) => {
+            st.filter.push(ch);
+            st.selected = 0;
+        }
+        _ => {}
+    }
+    None
+}
+
 /// Routes bracketed-paste text into filterable/searchable overlays instead of silently dropping it.
 pub(crate) fn handle_overlay_paste(
     state: &mut AppState,
@@ -4165,6 +4275,16 @@ pub(crate) fn handle_overlay_paste(
             }
         }
         Overlay::ThemeEditor(editor) => editor.handle_paste(&single),
+        Overlay::Settings(st) => {
+            if let Some(input) = st.input.as_mut() {
+                input.buffer.push_str(&single);
+                input.error = None;
+            } else {
+                st.filter.push_str(&single);
+                st.selected = 0;
+            }
+            true
+        }
         Overlay::HistorySearch { query, selected } => {
             query.push_str(&single);
             *selected = 0;

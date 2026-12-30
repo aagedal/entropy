@@ -4,6 +4,26 @@ Entropy loads global settings from `~/.config/entropy/config.toml` and optional 
 
 Security-sensitive settings in a repository's `.entropy/config.toml` (MCP/LSP servers, hooks, custom tools, `post_edit_check`, `done_check`, `worktree_setup_command`, `git_checkpoints = true`, `minimal_context`, `[toolset]` / `[model_tools]` widening or bash-only overrides, `[modes]`, `[oracle]`, `[web_search]`, `[extra_body]`, `[headers]`, approvals/sandbox overrides, custom endpoints, or `stream_idle_timeout_secs` outside `30..=600`) are withheld until you approve the workspace with `/trust` or `--trust-workspace`.
 
+### Editing settings from the TUI (`/settings`)
+
+Run `/settings` (or bare `/config`) to open a fuzzy-searchable editor for the commonly changed scalar settings instead of hand-editing TOML. Every row shows the effective value and its source:
+
+| Source | Meaning |
+| :--- | :--- |
+| `default` | Unset everywhere; the built-in default applies. |
+| `user` | Set in `~/.config/entropy/config.toml`. |
+| `project` | Set in `<workspace>/.entropy/config.toml`, which overrides the user value in this workspace. |
+| `cli` | A command-line flag overrides it for this run (e.g. `--approvals`, `--sandbox`, `--think`). |
+| `session` | The running session differs from the saved config (an unsaved slash command such as `/vim on`, plan/minimal mode, or the active profile's own value). |
+
+- Edits are written **only** to the user config `~/.config/entropy/config.toml`, never to a project config. Untouched keys, comments, blank lines and key order are preserved. Resetting a setting (`Del` / `Ctrl+D`) removes the key so the default (or project value) applies again.
+- Settings marked **applies live** go through the same hot-reload path as `/config edit` (UI changes take effect immediately, turn settings on the next turn). Settings marked **needs restart** (e.g. `auto_update_check`) take effect on next launch. Like `/config edit`, a hot-reload re-syncs any unsaved session toggles to the saved config.
+- Project values are shown as overriding instead of being edited silently. Project values for security-sensitive keys (marked "project value needs /trust") are listed as *withheld* until you `/trust` the workspace.
+- A user config that doesn't parse is shown read-only. Press `Ctrl+E` to fix it in `$EDITOR`.
+- Settings changed by other slash commands (`/width`, `/theme`, `/think`, `/skills auto`, `/entropy loop`, `/provider`, `/tools` saves) are also persisted without dropping your comments or formatting.
+
+The list is driven by a single descriptor table (`entropy::SETTINGS` in `crates/entropy/src/config/settings.rs`) that a unit test checks against [`config.schema.json`](config.schema.json). Nested or structured settings (profiles, MCP servers, hooks, permissions) still live in the file. Edit them with `/config edit` or `Ctrl+E` from the overlay.
+
 ---
 
 ## Profiles & Providers

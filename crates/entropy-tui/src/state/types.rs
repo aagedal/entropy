@@ -1854,6 +1854,8 @@ pub enum Overlay {
     },
     /// Fuzzy command palette (`Ctrl+P` / `/palette`).
     Palette(Box<super::CommandPaletteState>),
+    /// Searchable `/settings` editor for common scalar settings.
+    Settings(Box<super::SettingsOverlayState>),
     Entropy {
         anim_tick: usize,
         /// Remaining frames for one-shot playback (`None` loops infinitely in fullscreen mode).
