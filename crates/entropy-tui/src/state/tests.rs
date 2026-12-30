@@ -6069,3 +6069,45 @@ fn plan_explicit_args_vim_normal_global_keys_empty_ask_user_custom_and_stats_alt
 
     let _ = std::fs::remove_dir_all(&state.workspace_root);
 }
+
+mod composer_ergonomics {
+    use super::*;
+
+    #[test]
+    fn slash_argument_completion_covers_subforms_and_new_commands() {
+        let mut state = test_state();
+        state.overlay = None;
+        let suggest = |state: &mut AppState, text: &str| -> Vec<String> {
+            state.composer.clear();
+            state.composer.insert_str(text);
+            state.slash_suggestions().into_iter().map(|s| s.insert).collect()
+        };
+
+        let think = suggest(&mut state, "/think ");
+        assert!(think.contains(&"/think high".to_string()));
+        assert!(think.contains(&"/think first ".to_string()));
+        assert!(think.contains(&"/think summary ".to_string()));
+        let first = suggest(&mut state, "/think first ");
+        assert!(first.contains(&"/think first xhigh".to_string()));
+        assert!(first.contains(&"/think first clear".to_string()));
+        assert_eq!(suggest(&mut state, "/think summary c"), vec!["/think summary concise"]);
+        // Tab on a partial subform fills it in and keeps completing.
+        state.composer.clear();
+        state.composer.insert_str("/think su");
+        let chosen = state.apply_slash_suggestion().unwrap();
+        assert!(chosen.needs_more_input);
+        assert_eq!(state.composer.text, "/think summary ");
+
+        assert_eq!(suggest(&mut state, "/fold "), vec!["/fold all", "/fold none"]);
+        assert_eq!(suggest(&mut state, "/check l"), vec!["/check lsp"]);
+        assert!(suggest(&mut state, "/check cargo check").is_empty());
+        assert_eq!(suggest(&mut state, "/web-search on b"), vec!["/web-search on brave"]);
+        assert_eq!(suggest(&mut state, "/web st"), vec!["/web-search status"]);
+        assert_eq!(suggest(&mut state, "/mcp "), vec!["/mcp auth ", "/mcp reconnect"]);
+        assert!(suggest(&mut state, "/agent ").contains(&"/agent list".to_string()));
+        assert!(suggest(&mut state, "/agent reviewer do the thing").is_empty());
+        // Table-driven commands keep their alias handling.
+        assert_eq!(suggest(&mut state, "/approve nev"), vec!["/approvals never"]);
+        assert_eq!(suggest(&mut state, "/minimal-context st"), vec!["/minimal status"]);
+    }
+}
