@@ -793,7 +793,11 @@ pub async fn run_subagent_loop_with_capabilities(
     lsp: Option<Arc<LspManager>>,
     caps: SubagentCapabilities,
 ) -> String {
-    Box::pin(run_subagent_loop_with_capabilities_inner(
+    // Standalone sub-agents (`/agent`, `/review`, ...) fire `subagent-stop` here; model-spawned
+    // ones fire from [`DefaultSubagentHandler`].
+    let mut stop_notice = SubagentStopNotice::new(caps.hooks.clone(), req, false, NOT_RUN);
+    let (parent_probe, sub_probe) = (parent_cancel.clone(), subagent_cancel.clone());
+    let out = Box::pin(run_subagent_loop_with_capabilities_inner(
         project_name,
         parent_chat_id,
         folders,
@@ -810,7 +814,9 @@ pub async fn run_subagent_loop_with_capabilities(
         None,
     ))
     .await
-    .0
+    .0;
+    stop_notice.finish(&out, *parent_probe.borrow() || *sub_probe.borrow());
+    out
 }
 
 /// Combines a parent sub-agent cancel receiver with a nested child's individual cancel receiver,
@@ -2494,6 +2500,13 @@ async fn run_subagent_loop_with_capabilities_body(
                                         id: child_req.id.clone(),
                                         fwd: fwd_handle,
                                     };
+                                    let mut stop_notice = SubagentStopNotice::new(
+                                        child_caps.hooks.clone(),
+                                        &child_req,
+                                        false,
+                                        "Stopped by user.",
+                                    );
+                                    let child_cancel_probe = effective_child_cancel.clone();
                                     let (out, nested_usage) = Box::pin(
                                         run_subagent_loop_with_capabilities_inner(
                                             project_name,
@@ -2513,6 +2526,7 @@ async fn run_subagent_loop_with_capabilities_body(
                                         ),
                                     )
                                     .await;
+                                    stop_notice.finish(&out, *child_cancel_probe.borrow());
                                     return (true, out, nested_usage);
                                 }
                             }
@@ -2522,7 +2536,11 @@ async fn run_subagent_loop_with_capabilities_body(
                                 &sub_call.id,
                                 &sub_call.name,
                                 &sub_call.arguments,
-                                Some(inline_cap),
+                                Some(subagent_exec_inline_cap(
+                                    caps_ref.hooks.as_ref(),
+                                    &sub_call.name,
+                                    inline_cap,
+                                )),
                                 false,
                                 cancel_rx,
                                 None,
@@ -2762,6 +2780,14 @@ async fn run_subagent_loop_with_capabilities_body(
                                     id: child_req.id.clone(),
                                     fwd: fwd_handle,
                                 };
+                                // Fires on drop, so a cancelled (dropped) child still reports.
+                                let mut stop_notice = SubagentStopNotice::new(
+                                    child_caps.hooks.clone(),
+                                    &child_req,
+                                    false,
+                                    "Stopped by user.",
+                                );
+                                let child_cancel_probe = effective_child_cancel.clone();
                                 let child_fut =
                                     Box::pin(run_subagent_loop_with_capabilities_inner(
                                         project_name,
@@ -2790,6 +2816,7 @@ async fn run_subagent_loop_with_capabilities_body(
                                 .await
                                 {
                                     ToolWaitOutcome::Completed((r, child_usage)) => {
+                                        stop_notice.finish(&r, *child_cancel_probe.borrow());
                                         if let Some(u) = child_usage {
                                             let weighted = weighted_budget_tokens(&u);
                                             est_cumulative_tokens =
@@ -2844,6 +2871,7 @@ async fn run_subagent_loop_with_capabilities_body(
                                     }
                                     ToolWaitOutcome::DeadlineExceeded => {
                                         stop_reason = BudgetStopReason::TimeBudget;
+                                        stop_notice.finish("Error: Sub-agent wall-clock budget reached.", false);
                                         (
                                             false,
                                             "Error: Sub-agent wall-clock budget reached.".to_string(),
@@ -2875,7 +2903,11 @@ async fn run_subagent_loop_with_capabilities_body(
                                     &sub_call.id,
                                     &sub_call.name,
                                     &effective_args,
-                                    Some(inline_cap),
+                                    Some(subagent_exec_inline_cap(
+                                        caps.hooks.as_ref(),
+                                        &sub_call.name,
+                                        inline_cap,
+                                    )),
                                     false,
                                     tool_cancel_rx.clone(),
                                     None,
@@ -2931,6 +2963,20 @@ async fn run_subagent_loop_with_capabilities_body(
                             }
                         }
                     };
+                    // Redact before the observer preview and before `seq_out` (which a later
+                    // cancellation records into the persisted child transcript).
+                    let res = if executed {
+                        redact_subagent_tool_output(
+                            caps.hooks.as_ref(),
+                            sub_call,
+                            res,
+                            inline_cap,
+                            workspace.main(),
+                        )
+                        .await
+                    } else {
+                        res
+                    };
                     if observer.is_some() {
                         let failed = tool_output_failed(&sub_call.name, &res);
                         let mut preview_msg =
@@ -2979,28 +3025,17 @@ async fn run_subagent_loop_with_capabilities_body(
             for (call_idx, (sub_call, (executed, mut tool_out))) in
                 reply.calls.iter().zip(outputs).enumerate()
             {
-                if executed
-                    && let Some(hooks) = caps.hooks.as_ref()
-                    && hooks.has_rewrite_for_tool(&sub_call.name)
-                {
-                    // Redaction hooks run with a fresh channel: the bounded hook timeout decides,
-                    // and a stop must never let unredacted output into the child transcript.
-                    let (_keep, hook_cancel) = watch::channel(false);
-                    let outcome = hooks
-                        .run_post_tool_with_output(
-                            &sub_call.name,
-                            None,
-                            Some(&sub_call.arguments),
-                            crate::attachments::tool_result_text(&tool_out),
-                            hook_cancel,
-                        )
-                        .await;
-                    if let Some(rewritten) = &outcome.rewritten {
-                        crate::attachments::replace_tool_result_text(&mut tool_out, rewritten);
-                    }
-                    if let Some(diag) = &outcome.notes {
-                        crate::attachments::append_tool_result_note(&mut tool_out, diag);
-                    }
+                // Sequential calls were redacted as they finished (before any preview or cancel
+                // record); parallel read-only batches are redacted here, before their preview.
+                if executed && all_readonly {
+                    tool_out = redact_subagent_tool_output(
+                        caps.hooks.as_ref(),
+                        sub_call,
+                        tool_out,
+                        inline_cap,
+                        workspace.main(),
+                    )
+                    .await;
                 }
                 let failed = tool_output_failed(&sub_call.name, &tool_out);
                 if executed
@@ -3789,6 +3824,60 @@ async fn try_salvage_worktree_on_synthesis_error(
     Some((salvaged, patch, clean_diff))
 }
 
+/// Inline cap for executing `tool_name` in a sub-agent: offloading is deferred when a rewrite
+/// hook applies so the hook sees the full output (see [`redact_subagent_tool_output`]).
+fn subagent_exec_inline_cap(
+    hooks: Option<&crate::hooks::HookRunner>,
+    tool_name: &str,
+    inline_cap: usize,
+) -> usize {
+    crate::tools::exec_inline_cap(
+        tool_name,
+        inline_cap,
+        hooks.is_some_and(|h| h.has_rewrite_for_tool(tool_name)),
+    )
+}
+
+/// Runs `post-tool` rewrite (redaction) hooks over an executed sub-agent tool result, then
+/// offloads the redacted text when large. Hooks run with a fresh channel: the bounded hook
+/// timeout decides, and a stop must never let unredacted output into the child transcript.
+async fn redact_subagent_tool_output(
+    hooks: Option<&crate::hooks::HookRunner>,
+    call: &ToolCall,
+    mut out: String,
+    inline_cap: usize,
+    workspace_root: &std::path::Path,
+) -> String {
+    let Some(hooks) = hooks.filter(|h| h.has_rewrite_for_tool(&call.name)) else {
+        return out;
+    };
+    let (_keep, hook_cancel) = watch::channel(false);
+    let outcome = hooks
+        .run_post_tool_with_output(
+            &call.name,
+            None,
+            Some(&call.arguments),
+            crate::attachments::tool_result_text(&out),
+            hook_cancel,
+        )
+        .await;
+    if let Some(rewritten) = &outcome.rewritten {
+        crate::attachments::replace_tool_result_text(&mut out, rewritten);
+    }
+    let mut out = crate::tools::offload_tool_output_after_rewrite(
+        out,
+        &call.id,
+        &call.name,
+        inline_cap,
+        Some(workspace_root.to_path_buf()),
+    )
+    .await;
+    if let Some(diag) = &outcome.notes {
+        crate::attachments::append_tool_result_note(&mut out, diag);
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_cancelled_tool_batch(
     req_id: &str,
@@ -4137,6 +4226,55 @@ fn notify_subagent_stop(
     );
 }
 
+/// Fires `subagent-stop` hooks exactly once when dropped, so they also fire when a sub-agent's
+/// future is dropped mid-run (cancellation) or its task panics. Call [`Self::finish`] with the
+/// real summary on normal completion; until then it reports `pending` as a cancelled stop.
+struct SubagentStopNotice {
+    hooks: Option<crate::hooks::HookRunner>,
+    req: Option<SubagentRequest>,
+    background: bool,
+    summary: String,
+    cancelled: bool,
+}
+
+impl SubagentStopNotice {
+    fn new(
+        hooks: Option<crate::hooks::HookRunner>,
+        req: &SubagentRequest,
+        background: bool,
+        pending: &str,
+    ) -> Self {
+        Self {
+            req: hooks.is_some().then(|| req.clone()),
+            hooks,
+            background,
+            summary: pending.to_string(),
+            cancelled: true,
+        }
+    }
+
+    fn finish(&mut self, summary: &str, cancelled: bool) {
+        if self.hooks.is_some() {
+            self.summary = summary.to_string();
+        }
+        self.cancelled = cancelled;
+    }
+}
+
+impl Drop for SubagentStopNotice {
+    fn drop(&mut self) {
+        if let Some(req) = &self.req {
+            notify_subagent_stop(
+                self.hooks.as_ref(),
+                req,
+                self.background,
+                &self.summary,
+                self.cancelled,
+            );
+        }
+    }
+}
+
 impl DefaultSubagentHandler {
     fn run_impl(
         &self,
@@ -4300,6 +4438,15 @@ impl DefaultSubagentHandler {
                         }
                     }
                     let _keep_tx = _never_tx;
+                    // Declared before `finish_guard` so it drops after it: on panic the worker is
+                    // marked finished first, then `subagent-stop` fires as an error.
+                    let mut stop_notice = SubagentStopNotice::new(
+                        bg_hooks,
+                        &spawn_req,
+                        true,
+                        "Sub-agent terminated unexpectedly.",
+                    );
+                    stop_notice.cancelled = false;
                     let mut finish_guard = BgFinishGuard {
                         sessions: Arc::clone(&sessions_for_task),
                         chat_id: spawn_chat_id.clone(),
@@ -4315,13 +4462,7 @@ impl DefaultSubagentHandler {
                             "Stopped by user.".into(),
                             true,
                         );
-                        notify_subagent_stop(
-                            bg_hooks.as_ref(),
-                            &spawn_req,
-                            true,
-                            "Stopped by user.",
-                            true,
-                        );
+                        stop_notice.finish("Stopped by user.", true);
                         return;
                     } else {
                         tokio::select! {
@@ -4340,13 +4481,7 @@ impl DefaultSubagentHandler {
                                     "Stopped by user.".into(),
                                     true,
                                 );
-                                notify_subagent_stop(
-                                    bg_hooks.as_ref(),
-                                    &spawn_req,
-                                    true,
-                                    "Stopped by user.",
-                                    true,
-                                );
+                                stop_notice.finish("Stopped by user.", true);
                                 return;
                             }
                             permit = bg_sem.acquire_owned() => match permit {
@@ -4376,13 +4511,7 @@ impl DefaultSubagentHandler {
                     .await;
                     let was_cancelled = *own_cancel.borrow();
                     finish_guard.armed = false;
-                    notify_subagent_stop(
-                        bg_hooks.as_ref(),
-                        &spawn_req,
-                        true,
-                        &summary,
-                        was_cancelled,
-                    );
+                    stop_notice.finish(&summary, was_cancelled);
                     bg_for_task.finish(&spawn_chat_id, &spawn_id, summary, was_cancelled);
                 });
 
@@ -4426,6 +4555,7 @@ impl DefaultSubagentHandler {
             };
             let parent_cancel_probe = cancel.clone();
             let sub_cancel_probe = sub_cancel.clone();
+            let mut stop_notice = SubagentStopNotice::new(hooks.clone(), &req, false, NOT_RUN);
             let summary = Box::pin(run_subagent_loop_with_swarm_inner(
                 &self.project_name,
                 &chat_id,
@@ -4453,7 +4583,7 @@ impl DefaultSubagentHandler {
             .await
             .0;
             let cancelled = *parent_cancel_probe.borrow() || *sub_cancel_probe.borrow();
-            notify_subagent_stop(hooks.as_ref(), &req, false, &summary, cancelled);
+            stop_notice.finish(&summary, cancelled);
             summary
         })
     }
