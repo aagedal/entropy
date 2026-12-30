@@ -65,6 +65,7 @@ pub(crate) fn render_preserving(
         .context("serializing config.toml")?
         .parse()
         .context("re-parsing serialized config")?;
+    let was_empty = doc.as_table().is_empty();
     let insert_pos = max_table_position(doc.as_table()).saturating_add(1);
     let orphaned = merge_table(
         doc.as_table_mut(),
@@ -75,6 +76,18 @@ pub(crate) fn render_preserving(
     );
     if !orphaned.trim().is_empty() {
         attach_to_first_table_header(doc.as_table_mut(), &orphaned);
+    }
+    // A comments-only file (e.g. the `/config edit` template) keeps its comments on top
+    // instead of trailing below the first inserted keys.
+    if was_empty && !doc.as_table().is_empty() {
+        let mut header = doc.trailing().as_str().unwrap_or_default().to_string();
+        if !header.trim().is_empty() {
+            if !header.ends_with('\n') {
+                header.push('\n');
+            }
+            doc.decor_mut().set_prefix(header);
+            doc.set_trailing("");
+        }
     }
     let out = doc.to_string();
 
@@ -445,5 +458,12 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("vim_composer"), "{out}");
+    }
+
+    #[test]
+    fn comments_only_file_keeps_comments_above_new_keys() {
+        let raw = "# Entropy global configuration\n# approvals = \"commands\"\n";
+        let out = edit(raw, |c| c.vim_composer = Some(true));
+        assert_eq!(out, format!("{raw}vim_composer = true\n"));
     }
 }
