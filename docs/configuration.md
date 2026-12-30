@@ -239,6 +239,26 @@ Remote Streamable HTTP MCP servers also support OAuth 2.0 (`client_credentials` 
 
 ---
 
+## Terminal Attention Signals
+
+The interactive TUI tells your terminal what it is doing so you can leave it in a background tab or window. Headless, RPC, and ACP modes never emit these. All of them are safe to set in an untrusted project `.entropy/config.toml`.
+
+```toml
+[terminal]
+notifications = "auto"   # "auto" | "osc9" | "osc777" | "bell" | "off"
+title = true             # window/tab title with status + project (default false in accessible mode)
+progress = true          # OSC 9;4 tab/taskbar progress (default false in accessible mode)
+program_status = true    # OSC 7501 program status reports
+```
+
+- **Notifications** fire when a turn finishes or fails, or a tool approval / `ask_user` question becomes pending, **only while the terminal is unfocused** (this needs focus reporting, which most modern terminals support). Parked background threads notify too, and several events at once are combined into one notification. The text is short, stripped of control characters, and includes the project and thread name. `auto` uses `OSC 9` on iTerm2, WezTerm, Ghostty, and kitty, `OSC 777` on foot and rxvt, and the terminal bell (`BEL`) everywhere else.
+- **Title** shows `● entropy — <project>` while working, `? …` while waiting on you, `✓ …` / `✗ …` after a turn finishes or fails until you focus the terminal or press a key, and `entropy — <project>` when idle. Entropy saves the previous title on the terminal's title stack and restores it on exit.
+- **Progress** shows `OSC 9;4` indeterminate progress during a turn, "paused" while waiting on you, and "error" after a failed turn. It is cleared when idle, while `$EDITOR` is open, and on exit or panic. It is skipped by default on iTerm2 older than 3.6, which shows `OSC 9;4` as notification popups.
+- **Program status** sends `OSC 7501` reports (`working`, `blocked` with `kind=permission|question`, `done`, `error`, `idle`, and `clear` on exit) for terminals that implement the proposed protocol. It is skipped inside tmux, which drops it.
+- **tmux**: notifications and progress are wrapped in tmux passthrough, which needs `set -g allow-passthrough on`. The bell and title use tmux's own handling.
+
+---
+
 ## CLI Flags & Environment Variables
 
 | Flag | Env Var | Description |
