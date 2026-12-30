@@ -4260,9 +4260,13 @@ fn stats_overlay_navigates_models_edits_local_cost_and_exports_csv_json() {
             summary,
             selected,
             cost_prompt,
+            tab,
+            range,
         }) => {
             assert_eq!(*selected, 0);
             assert!(cost_prompt.is_none());
+            assert_eq!(*tab, crate::state::StatsTab::Overview, "Overview is the default tab");
+            assert_eq!(*range, entropy::UsageRange::Week);
             assert_eq!(summary.total_models, 2);
             assert_eq!(summary.models[0].record.model, "qwen3-coder:30b");
             assert_eq!(summary.models[1].record.model, "claude-sonnet-4-5");
@@ -4272,14 +4276,48 @@ fn stats_overlay_navigates_models_edits_local_cost_and_exports_csv_json() {
         other => panic!("expected Overlay::Stats, got {other:?}"),
     }
 
-    // 2. Arrow Down / Up switches selected model.
+    // 2. Overview: d/w/m and ←/→ pick the graph range; ↓ doesn't move the hidden selection.
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let key = |state: &mut AppState, code: KeyCode, mods: KeyModifiers| {
+        crate::input::handle_key_event(state, KeyEvent::new(code, mods), &tx);
+    };
+    let tab_range = |state: &AppState| match &state.overlay {
+        Some(Overlay::Stats { tab, range, .. }) => (*tab, *range),
+        other => panic!("expected Overlay::Stats, got {other:?}"),
+    };
+    use crate::state::StatsTab;
+    use entropy::UsageRange;
+    key(&mut state, KeyCode::Char('d'), KeyModifiers::NONE);
+    assert_eq!(tab_range(&state), (StatsTab::Overview, UsageRange::Day));
+    key(&mut state, KeyCode::Char('m'), KeyModifiers::NONE);
+    assert_eq!(tab_range(&state).1, UsageRange::Month);
+    key(&mut state, KeyCode::Right, KeyModifiers::NONE);
+    assert_eq!(tab_range(&state).1, UsageRange::Day);
+    key(&mut state, KeyCode::Left, KeyModifiers::NONE);
+    assert_eq!(tab_range(&state).1, UsageRange::Month);
+    key(&mut state, KeyCode::Down, KeyModifiers::NONE);
+    assert!(matches!(state.overlay, Some(Overlay::Stats { selected: 0, .. })));
+    // Tab / Shift+Tab / 1 / 2 switch tabs.
+    key(&mut state, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(tab_range(&state).0, StatsTab::Models);
+    key(&mut state, KeyCode::BackTab, KeyModifiers::SHIFT);
+    assert_eq!(tab_range(&state).0, StatsTab::Overview);
+    key(&mut state, KeyCode::Char('2'), KeyModifiers::NONE);
+    assert_eq!(tab_range(&state).0, StatsTab::Models);
+    // Range keys are ignored on the Models tab.
+    key(&mut state, KeyCode::Char('w'), KeyModifiers::NONE);
+    assert_eq!(tab_range(&state), (StatsTab::Models, UsageRange::Month));
+    key(&mut state, KeyCode::Char('1'), KeyModifiers::NONE);
+    assert_eq!(tab_range(&state).0, StatsTab::Overview);
+    key(&mut state, KeyCode::Char('2'), KeyModifiers::NONE);
+
+    // 3. Models tab: Arrow Down / Up switches selected model.
     crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx);
     assert!(matches!(state.overlay, Some(Overlay::Stats { selected: 1, .. })));
     crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &tx);
     assert!(matches!(state.overlay, Some(Overlay::Stats { selected: 0, .. })));
 
-    // 3. Press `c` on the local model, enter `0.05 / 0.20`, press Enter -> updates local cost!
+    // 4. Press `c` on the local model, enter `0.05 / 0.20`, press Enter -> updates local cost!
     crate::input::handle_key_event(
         &mut state,
         KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
@@ -4321,7 +4359,7 @@ fn stats_overlay_navigates_models_edits_local_cost_and_exports_csv_json() {
         other => panic!("expected updated Overlay::Stats, got {other:?}"),
     }
 
-    // 4. Esc inside cost prompt only cancels the prompt; Esc again closes Stats.
+    // 5. Esc inside cost prompt only cancels the prompt; Esc again closes Stats.
     crate::input::handle_key_event(
         &mut state,
         KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
@@ -4338,7 +4376,7 @@ fn stats_overlay_navigates_models_edits_local_cost_and_exports_csv_json() {
     crate::input::handle_key_event(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
     assert!(state.overlay.is_none());
 
-    // 5. `/stats csv <path>` and `/stats json <path>` export real files.
+    // 6. `/stats csv <path>` and `/stats json <path>` export real files.
     let csv_path = state.workspace_root.join("out-stats.csv");
     let json_path = state.workspace_root.join("out-stats.json");
     state.handle_slash_command(&format!("/stats csv {}", csv_path.display()));
@@ -6062,6 +6100,8 @@ fn plan_explicit_args_vim_normal_global_keys_empty_ask_user_custom_and_stats_alt
             input: "0.05 ".into(),
             error: None,
         }),
+        tab: crate::state::StatsTab::Models,
+        range: entropy::UsageRange::Week,
     });
     crate::input::handle_key_event(
         &mut state,

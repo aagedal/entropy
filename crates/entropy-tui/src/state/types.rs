@@ -1673,6 +1673,25 @@ impl std::fmt::Debug for ProviderApiKeyPrompt {
     }
 }
 
+/// Tab shown inside `Overlay::Stats`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StatsTab {
+    /// Accumulated totals, per-source breakdown and the usage graph.
+    #[default]
+    Overview,
+    /// Per-model list + detail split pane.
+    Models,
+}
+
+impl StatsTab {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Overview => Self::Models,
+            Self::Models => Self::Overview,
+        }
+    }
+}
+
 /// Inline custom-rate editor opened inside `Overlay::Stats` when the user presses `c`.
 #[derive(Debug, Clone)]
 pub struct StatsCostPrompt {
@@ -1854,6 +1873,8 @@ pub enum Overlay {
         summary: Box<entropy::UsageStatsSummary>,
         selected: usize,
         cost_prompt: Option<StatsCostPrompt>,
+        tab: StatsTab,
+        range: entropy::UsageRange,
     },
     Rewind {
         turns: Vec<RewindTurn>,

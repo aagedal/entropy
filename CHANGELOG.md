@@ -18,6 +18,7 @@ All notable changes to Entropy are documented in this file.
 - **Summarize up to here.** Press `c` in the rewind picker (`Esc×2`) or run `/compact before <N>` to compact only the turns before turn N.
 - **Smaller composer niceties.** `↑` on an empty composer restores a draft you cleared with `Esc`/`Ctrl+C`, and Tab now completes more slash-command arguments (`/think first|summary`, `/agent`, `/mcp auth`, `/web-search on`, `/fold`, `/check`, `/trust`, `/width`, `/diff`).
 - **Hooks.** `post-tool` hooks with `rewrite = true` can rewrite or redact what the model sees, including sub-agent and `/review` tool results, `batch` reads, replayed calls after a crash, and large outputs before they're saved to disk (`on_failure = "keep" | "block"`), plus new `needs-input`, `interrupt` and `subagent-stop` events.
+- **`/stats` overview.** A new Overview tab (the default; `Tab` or `1`/`2` switches to the per-model view) shows totals by source (API, harness, local), top models and stacked token graphs for the last 24 hours, 7 days or 30 days (`d`/`w`/`m`, UTC). History starts with this version; older usage still counts in the totals.
 - **Local models.** Picking an unloaded model on a `llama-server` router asks it to load the model, more router states are shown, and `[profiles.<name>.sampling_by_effort.<level>]` sets temperature/top_p per reasoning level.
 
 ### Behaviour changes
@@ -30,7 +31,7 @@ All notable changes to Entropy are documented in this file.
 - Built-in prices for those models were updated to current list prices, so cost estimates for them change.
 
 ### Fixes
-- `/stats` now includes turns run through Claude Code, Codex and ACP harnesses, with the cost the harness reports.
+- `/stats` now includes turns run through Claude Code, Codex and ACP harnesses in their own `H` rows. Their cost is shown as an estimate apart from API spend, since subscription plans aren't billed per token.
 - Reasoning-effort spellings accepted by `/think` (`max`, `minimal`, `none`, …) no longer make `config.toml` fail to load when used for `reasoning_effort` or `first_step_effort`.
 - ACP `/init` with an image attached now refuses in plan mode like it does without one.
 

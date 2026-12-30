@@ -14,7 +14,7 @@ use super::{draw_filter_bar, list_highlight_style, surface_style};
 use super::super::{
     ALT_ARROWS_COMPACT, ALT_ARROWS_LABEL, ALT_ENTER_LABEL, blend_color, c_accent, c_accent_alt, c_badge_fg, c_border_focus, c_border_subtle,
     c_branch, c_code_bg, c_diff_add_bg, c_diff_del_bg, c_err, c_key_bg, c_muted, c_ok,
-    c_surface_bg, c_surface_fg, c_user_bg, c_user_fg, c_warn,
+    c_sel_bg, c_surface_bg, c_surface_fg, c_user_bg, c_user_fg, c_warn,
 };
 use super::super::format::{
     fmt_tokens, fmt_tokens_detailed, sanitize_terminal_multiline, sanitize_terminal_text,
@@ -34,17 +34,59 @@ fn format_rate_per_mtok(rate: f64) -> String {
     }
 }
 
+/// Harness rows use the same color as the provider picker's `Harness` entries and the header's
+/// `EXT · …` badge.
+fn c_harness() -> Color {
+    c_warn()
+}
+
+/// List tag, detail badge and color for a usage row's source.
+fn source_style(source: entropy::UsageSource) -> (&'static str, &'static str, Color) {
+    match source {
+        entropy::UsageSource::Api => ("A", "API", c_accent()),
+        entropy::UsageSource::Harness => ("H", "Harness", c_harness()),
+        entropy::UsageSource::Local => ("L", "Local", c_accent_alt()),
+    }
+}
+
+/// `format_usd`, but an exact zero reads `$0.00` rather than `$0.0000`.
+fn format_usd_or_zero(usd: f64) -> String {
+    if usd == 0.0 {
+        "$0.00".into()
+    } else {
+        entropy::format_usd(usd)
+    }
+}
+
+fn plural(n: impl Into<u64>) -> &'static str {
+    if n.into() == 1 { "" } else { "s" }
+}
+
 pub(super) fn draw_stats_overlay(
     frame: &mut Frame,
     popup: Rect,
     summary: &entropy::UsageStatsSummary,
     selected: usize,
     cost_prompt: Option<&crate::state::StatsCostPrompt>,
+    tab: crate::state::StatsTab,
+    range: entropy::UsageRange,
 ) {
-    let bottom_hint = if cost_prompt.is_some() {
-        " Enter save · empty/clear to remove · Esc cancel "
-    } else {
-        " ↑↓ select model · c set cost · e export JSON · v export CSV · r refresh · Esc close "
+    use crate::state::StatsTab;
+    let wide = popup.width >= 100;
+    let bottom_hint = match (cost_prompt.is_some(), tab, wide) {
+        (true, _, _) => " Enter save · empty/clear to remove · Esc cancel ",
+        (false, StatsTab::Overview, true) => {
+            " Tab/1-2 tabs · d/w/m or ←→ range · e export JSON · v export CSV · r refresh · Esc close "
+        }
+        (false, StatsTab::Overview, false) => {
+            " Tab tabs · d/w/m range · e JSON · v CSV · r refresh · Esc close "
+        }
+        (false, StatsTab::Models, true) => {
+            " Tab/1-2 tabs · ↑↓ select model · c set cost · e export JSON · v export CSV · r refresh · Esc close "
+        }
+        (false, StatsTab::Models, false) => {
+            " Tab tabs · ↑↓ select · c cost · e JSON · v CSV · r refresh · Esc close "
+        }
     };
     let outer = Block::default()
         .title(Span::styled(
@@ -62,14 +104,44 @@ pub(super) fn draw_stats_overlay(
         return;
     }
 
-    // Top overview panel + split bottom master/detail view.
-    let overview_h = 4u16.min(inner.height);
     let sections = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(overview_h), Constraint::Min(1)])
+        .constraints([Constraint::Length(1), Constraint::Min(1)])
         .split(inner);
+    let mut tab_spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+    for (i, (label, t)) in [("1 Overview", StatsTab::Overview), ("2 Models", StatsTab::Models)]
+        .into_iter()
+        .enumerate()
+    {
+        if i > 0 {
+            tab_spans.push(Span::raw("  "));
+        }
+        let style = if t == tab {
+            if c_sel_bg() == Color::Reset {
+                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            } else {
+                Style::default()
+                    .fg(c_user_fg())
+                    .bg(c_sel_bg())
+                    .add_modifier(Modifier::BOLD)
+            }
+        } else {
+            Style::default().fg(c_muted())
+        };
+        tab_spans.push(Span::styled(format!(" {label} "), style));
+    }
+    frame.render_widget(Paragraph::new(Line::from(tab_spans)), sections[0]);
 
-    // 1. Top Total Usage overview.
+    match tab {
+        StatsTab::Overview => draw_stats_overview(frame, sections[1], summary, range),
+        StatsTab::Models => {
+            draw_stats_models(frame, sections[1], summary, selected, cost_prompt);
+        }
+    }
+}
+
+/// The three `TOTAL USAGE` lines shared by both tabs (activity, tokens, cost split).
+fn stats_total_lines(summary: &entropy::UsageStatsSummary, width: u16) -> Vec<Line<'static>> {
     let cache_part = summary
         .overall_cache_hit_ratio()
         .map(|r| format!(" · {:.0}% cached", r * 100.0))
@@ -81,35 +153,58 @@ pub(super) fn draw_stats_overlay(
         String::new()
     };
     let mut cost_spans = vec![Span::styled("  Cost   ", Style::default().fg(c_muted()))];
+    // Narrow panes show the harness estimate on its own line instead of clipping it.
+    let mut harness_line: Option<Line<'static>> = None;
     if summary.has_any_priced_model {
+        // Actual pay-per-token spend first; harness costs are estimates kept apart.
         cost_spans.push(Span::styled(
-            entropy::format_usd(summary.total_cost_usd),
+            format_usd_or_zero(summary.api_cost_usd),
             Style::default().fg(c_ok()).add_modifier(Modifier::BOLD),
         ));
-        let mut breakdown = Vec::new();
-        if summary.api_cost_usd > 0.0 {
-            breakdown.push(format!("API {}", entropy::format_usd(summary.api_cost_usd)));
-        }
+        cost_spans.push(Span::styled(" API", Style::default().fg(c_muted())));
         if summary.local_cost_usd > 0.0 {
-            breakdown.push(format!(
-                "Local {}",
-                entropy::format_usd(summary.local_cost_usd)
-            ));
-        }
-        if !breakdown.is_empty() {
             cost_spans.push(Span::styled(
-                format!(" ({})", breakdown.join(" · ")),
+                format!(" · Local {}", entropy::format_usd(summary.local_cost_usd)),
                 Style::default().fg(c_muted()),
             ));
         }
-        if summary.unpriced_local_models > 0 {
-            cost_spans.push(Span::styled(
-                format!(
-                    " · {} local unpriced",
-                    summary.unpriced_local_models
-                ),
-                Style::default().fg(c_muted()),
-            ));
+        let unpriced = (summary.unpriced_local_models > 0)
+            .then(|| format!(" · {} local unpriced", summary.unpriced_local_models));
+        if summary.harness_estimated_cost_usd > 0.0 {
+            let harness = format!(
+                " · ≈{} via harnesses",
+                entropy::format_usd(summary.harness_estimated_cost_usd)
+            );
+            const LONG: &str = " (estimated, may be covered by subscription)";
+            let used: usize = cost_spans.iter().map(|s| s.width()).sum::<usize>()
+                + harness.width()
+                + unpriced.as_deref().map_or(0, UnicodeWidthStr::width);
+            let fits = |extra: usize| used + extra <= width as usize;
+            let estimate = Span::styled(
+                harness.trim_start_matches(" · ").to_string(),
+                Style::default().fg(c_harness()),
+            );
+            if fits(LONG.width()) || fits(" (est.)".len()) {
+                let note = if fits(LONG.width()) { LONG } else { " (est.)" };
+                cost_spans.push(Span::styled(" · ", Style::default().fg(c_muted())));
+                cost_spans.push(estimate);
+                cost_spans.push(Span::styled(note, Style::default().fg(c_muted())));
+            } else {
+                let usd = entropy::format_usd(summary.harness_estimated_cost_usd);
+                let text = if usd.width() + 30 <= width as usize {
+                    format!("≈{usd} via harnesses")
+                } else {
+                    format!("≈{usd} harnesses")
+                };
+                harness_line = Some(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(text, Style::default().fg(c_harness())),
+                    Span::styled(" (est.)", Style::default().fg(c_muted())),
+                ]));
+            }
+        }
+        if let Some(unpriced) = unpriced {
+            cost_spans.push(Span::styled(unpriced, Style::default().fg(c_muted())));
         }
     } else if summary.total_models == 0 {
         cost_spans.push(Span::styled("$0.00", Style::default().fg(c_muted())));
@@ -120,8 +215,7 @@ pub(super) fn draw_stats_overlay(
         ));
     }
 
-    let rule_w = sections[0].width as usize;
-    let overview_lines = vec![
+    vec![
         Line::from(vec![
             Span::styled(
                 "  TOTAL USAGE  ",
@@ -131,13 +225,13 @@ pub(super) fn draw_stats_overlay(
                 format!(
                     "{} model{} · {} turn{} · {} step{} · {} tool{}{avg_tps_part}",
                     summary.total_models,
-                    if summary.total_models == 1 { "" } else { "s" },
+                    plural(summary.total_models as u64),
                     summary.total_turns,
-                    if summary.total_turns == 1 { "" } else { "s" },
+                    plural(summary.total_turns),
                     summary.total_steps,
-                    if summary.total_steps == 1 { "" } else { "s" },
+                    plural(summary.total_steps),
                     summary.total_tool_calls,
-                    if summary.total_tool_calls == 1 { "" } else { "s" },
+                    plural(summary.total_tool_calls),
                 ),
                 Style::default().fg(c_muted()),
             ),
@@ -160,34 +254,425 @@ pub(super) fn draw_stats_overlay(
             ),
         ]),
         Line::from(cost_spans),
+    ]
+    .into_iter()
+    .chain(harness_line)
+    .collect()
+}
+
+fn stats_empty_lines() -> Vec<Line<'static>> {
+    vec![
+        Line::default(),
         Line::from(Span::styled(
-            "─".repeat(rule_w),
-            Style::default().fg(c_border_subtle()),
+            "  No token usage recorded yet.",
+            Style::default()
+                .fg(c_surface_fg())
+                .add_modifier(Modifier::BOLD),
         )),
+        Line::default(),
+        Line::from(Span::styled(
+            "  Send a prompt to start tracking per-model token usage and API/local costs.",
+            Style::default().fg(c_muted()),
+        )),
+        Line::from(Span::styled(
+            "  You can also pre-configure local model costs with `/stats cost <model> <$/1M>`.",
+            Style::default().fg(c_muted()),
+        )),
+    ]
+}
+
+fn section_title(title: impl Into<String>) -> Span<'static> {
+    Span::styled(
+        title.into(),
+        Style::default().fg(c_accent()).add_modifier(Modifier::BOLD),
+    )
+}
+
+/// Overview tab: accumulated totals, per-source breakdown, top models and the usage graph.
+fn draw_stats_overview(
+    frame: &mut Frame,
+    area: Rect,
+    summary: &entropy::UsageStatsSummary,
+    range: entropy::UsageRange,
+) {
+    if area.height < 3 {
+        return;
+    }
+    let mut totals = stats_total_lines(summary, area.width);
+    if summary.models.is_empty() {
+        totals.extend(stats_empty_lines());
+        frame.render_widget(Paragraph::new(totals).wrap(Wrap { trim: false }), area);
+        return;
+    }
+    totals.push(Line::default());
+    // Totals + blank, source table (4) + blank, then the graph.
+    let table_h: u16 = if area.height >= 16 { 5 } else { 0 };
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(totals.len() as u16),
+            Constraint::Length(table_h),
+            Constraint::Min(0),
+        ])
+        .split(area);
+    frame.render_widget(Paragraph::new(totals), chunks[0]);
+
+    if table_h > 0 {
+        // The source table needs ~66 columns; top models go beside it when there's room.
+        let side_by_side = chunks[1].width >= 100;
+        let cols = if side_by_side {
+            Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Length(66), Constraint::Min(30)])
+                .split(chunks[1])
+        } else {
+            Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(100), Constraint::Length(0)])
+                .split(chunks[1])
+        };
+        frame.render_widget(
+            Paragraph::new(stats_source_lines(summary, cols[0].width < 60)),
+            cols[0],
+        );
+        if side_by_side {
+            frame.render_widget(
+                Paragraph::new(stats_top_model_lines(summary, cols[1].width as usize)),
+                cols[1],
+            );
+        }
+    }
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let series = summary.usage_series(range, now);
+    draw_usage_chart(frame, chunks[2], &series, summary.history_since);
+}
+
+/// `BY SOURCE` table: one row per API / harness / local with tokens, share and cost.
+fn stats_source_lines(summary: &entropy::UsageStatsSummary, compact: bool) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::from(section_title("  BY SOURCE"))];
+    let denom = summary.total_tokens.max(1) as f64;
+    for source in [
+        entropy::UsageSource::Api,
+        entropy::UsageSource::Harness,
+        entropy::UsageSource::Local,
+    ] {
+        let t = summary.source_totals(source);
+        let (tag, name, col) = source_style(source);
+        let dim = t.models == 0;
+        let fg = if dim { c_muted() } else { c_surface_fg() };
+        let share = t.total_tokens as f64 / denom * 100.0;
+        let (cost, cost_col) = match source {
+            _ if dim => ("—".to_string(), c_muted()),
+            entropy::UsageSource::Harness if t.cost_usd > 0.0 => {
+                let usd = entropy::format_usd(t.cost_usd);
+                let text = if compact { format!("≈{usd}") } else { format!("≈{usd} est.") };
+                (text, c_harness())
+            }
+            entropy::UsageSource::Local if t.cost_usd == 0.0 => ("unpriced".into(), c_muted()),
+            _ if t.cost_usd == 0.0 && t.unpriced_models == t.models => {
+                ("unpriced".into(), c_muted())
+            }
+            _ => (format_usd_or_zero(t.cost_usd), c_ok()),
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("  {tag} "),
+                Style::default().fg(if dim { c_muted() } else { col }),
+            ),
+            Span::styled(format!("{name:<8}"), Style::default().fg(fg)),
+            Span::styled(
+                if compact {
+                    format!("{:>7} {:>3.0}%  ", fmt_tokens(t.total_tokens), share)
+                } else {
+                    format!(
+                        "{:>7} tok {:>3.0}%  {:>2} model{:<1} {:>4} turn{:<1}  ",
+                        fmt_tokens(t.total_tokens),
+                        share,
+                        t.models,
+                        plural(t.models as u64),
+                        t.turns,
+                        plural(t.turns),
+                    )
+                },
+                Style::default().fg(fg),
+            ),
+            Span::styled(cost, Style::default().fg(cost_col)),
+        ]));
+    }
+    lines
+}
+
+/// `TOP MODELS` list (by total tokens) for the Overview's right column.
+fn stats_top_model_lines(summary: &entropy::UsageStatsSummary, width: usize) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::from(section_title("TOP MODELS"))];
+    for m in summary.models.iter().take(4) {
+        let (tag, _, col) = source_style(m.record.source());
+        let tok = fmt_tokens(m.record.total_tokens());
+        let pct = format!("{:.0}%", m.token_share * 100.0);
+        let budget = width.saturating_sub(tok.width() + pct.width() + 6).max(6);
+        let name = truncate_display(&sanitize_terminal_text(&m.record.display_label()), budget);
+        let pad = budget.saturating_sub(name.width());
+        lines.push(Line::from(vec![
+            Span::styled(format!("{tag} "), Style::default().fg(col)),
+            Span::styled(name, Style::default().fg(c_surface_fg())),
+            Span::raw(" ".repeat(pad + 1)),
+            Span::styled(tok, Style::default().fg(c_surface_fg())),
+            Span::styled(format!(" {pct:>4}"), Style::default().fg(c_muted())),
+        ]));
+    }
+    lines
+}
+
+/// Stacked token bars (API / harness / local) for `series`, with range picker, total/peak labels
+/// and an x axis. Degrades to fewer bars, then to text only, in small areas.
+fn draw_usage_chart(
+    frame: &mut Frame,
+    area: Rect,
+    series: &entropy::UsageSeries,
+    history_since: u64,
+) {
+    use entropy::UsageRange;
+    if area.height < 2 || area.width < 12 {
+        return;
+    }
+    let width = area.width as usize;
+    let unit = if series.range == UsageRange::Day { "HOUR" } else { "DAY" };
+    let narrow = width < 72;
+    let mut title = if narrow {
+        let span = match series.range {
+            UsageRange::Day => "24h",
+            UsageRange::Week => "7d",
+            UsageRange::Month => "30d",
+        };
+        vec![
+            section_title(format!("  TOKENS/{unit} ")),
+            Span::styled(format!("· {span} UTC "), Style::default().fg(c_muted())),
+        ]
+    } else {
+        vec![
+            section_title(format!("  TOKENS PER {unit} ")),
+            Span::styled(
+                format!("· {} (UTC)  ", series.range.description()),
+                Style::default().fg(c_muted()),
+            ),
+        ]
+    };
+    for (key, r) in [('d', UsageRange::Day), ('w', UsageRange::Week), ('m', UsageRange::Month)] {
+        let label = if !narrow {
+            format!(" {key} {} ", r.label())
+        } else {
+            format!(" {key} ")
+        };
+        let style = if r == series.range {
+            Style::default()
+                .fg(c_badge_fg())
+                .bg(c_accent())
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(c_muted())
+        };
+        title.push(Span::styled(label, style));
+    }
+
+    let total = series.total_tokens();
+    let max = series.max_tokens();
+    let mut info = vec![Span::styled(
+        format!("  total {}", fmt_tokens(total)),
+        Style::default().fg(c_surface_fg()),
+    )];
+    if let Some(peak) = series
+        .points
+        .iter()
+        .rev()
+        .find(|p| p.bucket.total_tokens() == max && max > 0)
+    {
+        let at = if series.range == UsageRange::Day {
+            format!("{}:00", peak.label)
+        } else {
+            peak.label.clone()
+        };
+        info.push(Span::styled(
+            format!(" · peak {} ({at})", fmt_tokens(max)),
+            Style::default().fg(c_muted()),
+        ));
+    }
+    let sum_by = |f: fn(&entropy::UsageBucket) -> u64| -> u64 {
+        series.points.iter().map(|p| f(&p.bucket)).sum()
+    };
+    let legend = [
+        (entropy::UsageSource::Api, sum_by(|b| b.api_tokens)),
+        (entropy::UsageSource::Harness, sum_by(|b| b.harness_tokens)),
+        (entropy::UsageSource::Local, sum_by(|b| b.local_tokens)),
     ];
+    if width >= 60 {
+        for (source, tokens) in legend {
+            if tokens > 0 {
+                let (_, name, col) = source_style(source);
+                info.push(Span::raw("  "));
+                info.push(Span::styled("■ ", Style::default().fg(col)));
+                info.push(Span::styled(name, Style::default().fg(c_muted())));
+            }
+        }
+    }
+
+    let note = if !series.history_truncated {
+        None
+    } else if history_since == 0 {
+        Some(if narrow {
+            "  No history yet; graph starts now.".to_string()
+        } else {
+            "  No usage history yet: the graph fills in as you use models from now on.".to_string()
+        })
+    } else {
+        let since = entropy::utc_date_key(history_since);
+        Some(if narrow {
+            format!("  History since {since} UTC")
+        } else {
+            format!("  History starts {since} (UTC); earlier usage only counts in the totals.")
+        })
+    };
+
+    let mut header = vec![Line::from(title), Line::from(info)];
+    let reserved = 2 + 1 + u16::from(note.is_some());
+    let bar_rows = area.height.saturating_sub(reserved) as usize;
+    if total == 0 || bar_rows < 2 {
+        if total == 0 {
+            header.push(Line::from(Span::styled(
+                format!("  No usage in the {}.", series.range.description()),
+                Style::default().fg(c_muted()),
+            )));
+        }
+        if let Some(note) = note {
+            header.push(Line::from(Span::styled(note, Style::default().fg(c_muted()))));
+        }
+        frame.render_widget(Paragraph::new(header).wrap(Wrap { trim: false }), area);
+        return;
+    }
+
+    // Y-axis gutter, then one slot per bar; on narrow widths only the newest bars that fit.
+    let max_label = fmt_tokens(max);
+    let gutter = max_label.width().max(1) + 3;
+    let avail = width.saturating_sub(gutter + 1);
+    let points: &[entropy::UsageSeriesPoint] = if avail < series.points.len() {
+        &series.points[series.points.len() - avail..]
+    } else {
+        &series.points
+    };
+    if points.is_empty() {
+        frame.render_widget(Paragraph::new(header), area);
+        return;
+    }
+    let slot = (avail / points.len()).max(1);
+    let gap = usize::from(slot >= 3);
+    let bar_w = (slot - gap).min(8);
+    let slot_pad = slot - bar_w;
+
+    const EIGHTHS: [&str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+    let full = (bar_rows * 8) as f64;
+    // Cumulative heights (in eighths of a row): API at the bottom, then harness, then local.
+    let stacks: Vec<[usize; 3]> = points
+        .iter()
+        .map(|p| {
+            let b = &p.bucket;
+            let scale = |v: u64| -> usize {
+                if v == 0 {
+                    0
+                } else {
+                    ((v as f64 / max as f64) * full).round().max(1.0) as usize
+                }
+            };
+            let a = scale(b.api_tokens);
+            let h = scale(b.api_tokens + b.harness_tokens).max(a);
+            let t = scale(b.total_tokens()).max(h);
+            [a, h, t]
+        })
+        .collect();
+    let mut lines = header;
+    for row in (0..bar_rows).rev() {
+        let axis = if row == bar_rows - 1 {
+            max_label.clone()
+        } else if row == 0 {
+            "0".to_string()
+        } else {
+            String::new()
+        };
+        let mut spans = vec![Span::styled(
+            format!("{axis:>w$} ┤", w = gutter - 2),
+            Style::default().fg(c_muted()),
+        )];
+        for stack in &stacks {
+            let base = row * 8;
+            let filled = stack[2].saturating_sub(base).min(8);
+            let (glyph, col) = if filled == 0 {
+                (" ", c_muted())
+            } else {
+                let mid = base + filled / 2;
+                let col = if mid < stack[0] {
+                    source_style(entropy::UsageSource::Api).2
+                } else if mid < stack[1] {
+                    c_harness()
+                } else {
+                    source_style(entropy::UsageSource::Local).2
+                };
+                (EIGHTHS[filled], col)
+            };
+            spans.push(Span::styled(glyph.repeat(bar_w), Style::default().fg(col)));
+            spans.push(Span::raw(" ".repeat(slot_pad)));
+        }
+        lines.push(Line::from(spans));
+    }
+
+    // X axis: labels under bars wherever they fit without colliding.
+    let mut axis = " ".repeat(gutter);
+    let mut next_free = gutter;
+    for (i, p) in points.iter().enumerate() {
+        let x = gutter + i * slot;
+        if x >= next_free && x + p.label.width() <= width {
+            axis.push_str(&" ".repeat(x - axis.width()));
+            axis.push_str(&p.label);
+            next_free = x + p.label.width() + 1;
+        }
+    }
+    lines.push(Line::from(Span::styled(axis, Style::default().fg(c_muted()))));
+    if let Some(note) = note {
+        lines.push(Line::from(Span::styled(note, Style::default().fg(c_muted()))));
+    }
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+/// Models tab: totals header plus the per-model list / detail split pane.
+fn draw_stats_models(
+    frame: &mut Frame,
+    inner: Rect,
+    summary: &entropy::UsageStatsSummary,
+    selected: usize,
+    cost_prompt: Option<&crate::state::StatsCostPrompt>,
+) {
+    // Top overview panel + split bottom master/detail view.
+    let mut overview_lines = stats_total_lines(summary, inner.width);
+    let overview_h = (overview_lines.len() as u16 + 1).min(inner.height);
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(overview_h), Constraint::Min(1)])
+        .split(inner);
+
+    let rule_w = sections[0].width as usize;
+    overview_lines.push(Line::from(Span::styled(
+        "─".repeat(rule_w),
+        Style::default().fg(c_border_subtle()),
+    )));
     frame.render_widget(Paragraph::new(overview_lines), sections[0]);
 
     let body = sections[1];
     if summary.models.is_empty() {
-        let empty = vec![
-            Line::default(),
-            Line::from(Span::styled(
-                "  No token usage recorded yet.",
-                Style::default()
-                    .fg(c_surface_fg())
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::default(),
-            Line::from(Span::styled(
-                "  Send a prompt to start tracking per-model token usage and API/local costs.",
-                Style::default().fg(c_muted()),
-            )),
-            Line::from(Span::styled(
-                "  You can also pre-configure local model costs with `/stats cost <model> <$/1M>`.",
-                Style::default().fg(c_muted()),
-            )),
-        ];
-        frame.render_widget(Paragraph::new(empty).wrap(Wrap { trim: false }), body);
+        frame.render_widget(
+            Paragraph::new(stats_empty_lines()).wrap(Wrap { trim: false }),
+            body,
+        );
         return;
     }
 
@@ -234,12 +719,7 @@ pub(super) fn draw_stats_overlay(
         .iter()
         .map(|m| {
             let tok_str = fmt_tokens(m.record.total_tokens());
-            let tag = if m.record.is_local { "L" } else { "A" };
-            let tag_col = if m.record.is_local {
-                c_accent_alt()
-            } else {
-                c_accent()
-            };
+            let (tag, _, tag_col) = source_style(m.record.source());
             // Reserve 2 (highlight symbol) + 3 (`L `) + 1 + tok_str + 1 margin.
             let name_budget = list_inner_w
                 .saturating_sub(tok_str.len() + 7)
@@ -294,10 +774,12 @@ pub(super) fn draw_stats_overlay(
         .split(detail_inner);
 
     let w = detail_chunks[0].width.saturating_sub(2) as usize;
-    let (ep_badge, ep_col) = if r.is_local {
-        (" Local ", c_accent_alt())
+    let is_harness = r.source() == entropy::UsageSource::Harness;
+    let (_, ep_label, ep_col) = source_style(r.source());
+    let ep_badge = if is_harness {
+        " HARNESS ".to_string()
     } else {
-        (" API ", c_accent())
+        format!(" {ep_label} ")
     };
     let model_title = truncate_display(
         &sanitize_terminal_text(&r.model),
@@ -418,17 +900,30 @@ pub(super) fn draw_stats_overlay(
     }
 
     lines.push(Line::default());
-    let src_badge = match m.pricing_source {
-        entropy::PricingSource::Custom => ("custom", c_accent_alt()),
-        entropy::PricingSource::BuiltInApi => ("built-in API", c_accent()),
-        entropy::PricingSource::Reported => ("reported by harness", c_ok()),
+    let harness_name = sanitize_terminal_text(&r.harness);
+    let src_badge: (String, Color) = match m.pricing_source {
+        entropy::PricingSource::Custom => ("custom".into(), c_accent_alt()),
+        entropy::PricingSource::BuiltInApi => ("built-in API".into(), c_accent()),
+        entropy::PricingSource::Reported => (format!("reported by {harness_name}"), c_harness()),
         entropy::PricingSource::Unpriced => {
             if r.is_local {
-                ("local · optional", c_muted())
+                ("local · optional".into(), c_muted())
             } else {
-                ("unpriced", c_muted())
+                ("unpriced".into(), c_muted())
             }
         }
+    };
+    // Harness costs are estimates: subscription plans aren't billed per token.
+    let harness_note = |reported: bool| -> Line<'static> {
+        let how = if reported {
+            format!("Reported by {harness_name}")
+        } else {
+            "Priced from the API table".to_string()
+        };
+        Line::from(Span::styled(
+            format!("  {how}; subscription use isn't billed per token."),
+            Style::default().fg(c_muted()),
+        ))
     };
     lines.push(Line::from(vec![
         Span::styled(
@@ -475,11 +970,16 @@ pub(super) fn draw_stats_overlay(
             ));
         }
         if let Some(usd) = m.estimated_cost_usd {
-            lines.push(row_kv(
-                "  Est. cost",
-                entropy::format_usd(usd),
-                c_ok(),
-            ));
+            if is_harness {
+                lines.push(row_kv(
+                    "  Est. cost",
+                    format!("≈{}", entropy::format_usd(usd)),
+                    c_harness(),
+                ));
+                lines.push(harness_note(!r.reported_usage.is_zero()));
+            } else {
+                lines.push(row_kv("  Est. cost", entropy::format_usd(usd), c_ok()));
+            }
         }
         lines.push(Line::from(Span::styled(
             "  Press [c] to edit or clear custom $/1M rate.",
@@ -488,7 +988,12 @@ pub(super) fn draw_stats_overlay(
     } else if let (entropy::PricingSource::Reported, Some(usd)) =
         (m.pricing_source, m.estimated_cost_usd)
     {
-        lines.push(row_kv("  Cost", entropy::format_usd(usd), c_ok()));
+        lines.push(row_kv(
+            "  Est. cost",
+            format!("≈{}", entropy::format_usd(usd)),
+            c_harness(),
+        ));
+        lines.push(harness_note(true));
     } else if r.is_local {
         lines.push(row_kv("  Est. cost", "$0.00 (local)".into(), c_muted()));
         lines.push(Line::from(Span::styled(

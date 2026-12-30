@@ -1604,6 +1604,8 @@ pub(super) fn handle_overlay_key(
             summary,
             selected,
             cost_prompt,
+            tab,
+            range,
         } => {
             if let Some(prompt) = cost_prompt.as_mut() {
                 if is_ctrl_shortcut(key.modifiers) {
@@ -1664,7 +1666,41 @@ pub(super) fn handle_overlay_key(
                 }
             } else {
                 let len = summary.models.len();
+                let models_tab = *tab == crate::state::StatsTab::Models;
                 match key.code {
+                    KeyCode::Tab | KeyCode::BackTab => {
+                        *tab = tab.toggle();
+                    }
+                    KeyCode::Char('1') if no_ctrl_alt => {
+                        *tab = crate::state::StatsTab::Overview;
+                    }
+                    KeyCode::Char('2') if no_ctrl_alt => {
+                        *tab = crate::state::StatsTab::Models;
+                    }
+                    KeyCode::Char('d' | 'D') if no_ctrl_alt && !models_tab => {
+                        *range = entropy::UsageRange::Day;
+                    }
+                    KeyCode::Char('w' | 'W') if no_ctrl_alt && !models_tab => {
+                        *range = entropy::UsageRange::Week;
+                    }
+                    KeyCode::Char('m' | 'M') if no_ctrl_alt && !models_tab => {
+                        *range = entropy::UsageRange::Month;
+                    }
+                    KeyCode::Right if !models_tab => {
+                        *range = range.next();
+                    }
+                    KeyCode::Left if !models_tab => {
+                        *range = range.prev();
+                    }
+                    // Model selection only applies to the Models tab.
+                    KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::PageUp
+                    | KeyCode::PageDown
+                    | KeyCode::Home
+                    | KeyCode::End
+                    | KeyCode::Char('k' | 'j' | 'g' | 'G')
+                        if !models_tab => {}
                     KeyCode::Up => {
                         *selected = selected.saturating_sub(1);
                     }
@@ -1696,6 +1732,8 @@ pub(super) fn handle_overlay_key(
                         *selected = len - 1;
                     }
                     KeyCode::Char('c' | 'C') if no_ctrl_alt && len > 0 => {
+                        // The rate editor lives in the Models tab next to the selected model.
+                        *tab = crate::state::StatsTab::Models;
                         let idx = (*selected).min(len - 1);
                         let item = &summary.models[idx];
                         let prefill = entropy::lookup_custom_pricing(

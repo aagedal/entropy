@@ -56,7 +56,7 @@ pub use types::{
     McpAddForm, McpOverlayState, McpServerDetailView, NoticeEntry, Overlay, PendingApproval,
     PendingQuestionState, PendingWorkspaceTrust, ProviderApiKeyPrompt, ProviderOption,
     ProviderTarget, QueuedPrompt, QueuedTurnItem, RewindTurn, ScreenSelection, SelectionMode,
-    SelectionPoint, SlashSuggestion, StatsCostPrompt, SubagentStep, ThreadConfirmAction, ToastKind,
+    SelectionPoint, SlashSuggestion, StatsCostPrompt, StatsTab, SubagentStep, ThreadConfirmAction, ToastKind,
     ToolSaveTarget, ToolVisibility, TrackedBashCommand, TranscriptCopyMode, TranscriptRowAction,
     TranscriptSearch, TranscriptSelection, TranscriptVerbosity, TuiEvent, TuiEventSink, TuiSubagentObserver,
     UpdateProgressState, VimVisualKind, WorkspaceCapabilities, WorktreeSessionEntry,
@@ -1090,6 +1090,8 @@ impl AppState {
             summary: Box::new(summary),
             selected: 0,
             cost_prompt: None,
+            tab: StatsTab::Overview,
+            range: entropy::UsageRange::default(),
         });
         needs_async_backfill
     }

@@ -174,8 +174,18 @@ pub(super) fn draw_overlay(frame: &mut Frame, area: Rect, state: &AppState, over
             summary,
             selected,
             cost_prompt,
+            tab,
+            range,
         } => {
-            draw_stats_overlay(frame, popup, summary, *selected, cost_prompt.as_ref());
+            draw_stats_overlay(
+                frame,
+                popup,
+                summary,
+                *selected,
+                cost_prompt.as_ref(),
+                *tab,
+                *range,
+            );
         }
         Overlay::Rewind { turns, selected } => {
             let title_pos = if turns.is_empty() {
