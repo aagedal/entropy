@@ -252,6 +252,8 @@ pub fn snapshot_working_tree(root: &Path) -> anyhow::Result<WorkingTreeSnapshot>
         root,
         &[
             "update-ref",
+            // Keep a reflog so an earlier, not-yet-recovered snapshot survives a later split.
+            "--create-reflog",
             "-m",
             "entropy /commit split snapshot",
             COMMIT_SPLIT_BACKUP_REF,

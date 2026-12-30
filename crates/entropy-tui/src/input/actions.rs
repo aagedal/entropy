@@ -342,6 +342,9 @@ pub(crate) fn dispatch_action(
             });
         }
         CommandAction::SideChat { question } => {
+            if refuse_when_budget_exhausted(state, "/btw") {
+                return LoopEffect::None;
+            }
             let endpoint = state.connection.endpoint_for_config(&state.config);
             let masker = crate::build_secret_masker(&state.config, &endpoint);
             let chat_snapshot = state.chat.clone();
@@ -954,6 +957,9 @@ pub(crate) fn dispatch_action(
             start_compact_task_with(state, focus, before_index, tx);
         }
         CommandAction::Handoff { goal } => {
+            if refuse_when_budget_exhausted(state, "/handoff") {
+                return LoopEffect::None;
+            }
             let store = state.store.clone();
             let endpoint = state.connection.endpoint();
             let source_chat = state.chat.clone();
@@ -1495,12 +1501,32 @@ pub(crate) fn start_compact_task(
 
 /// [`start_compact_task`] with an optional partial-compaction cut: when `before_index` is set,
 /// only the turns before that user message are summarized and later turns stay verbatim.
+/// Refuses a model-calling command once the session spending cap is exhausted (free local
+/// endpoints are never capped). Returns `true` when the command must not run.
+fn refuse_when_budget_exhausted(state: &mut AppState, what: &str) -> bool {
+    if !state.spend.is_exhausted() {
+        return false;
+    }
+    state.push_notice(
+        format!(
+            "Session spending cap reached ({}). `{what}` not run. {}",
+            state.spend.snapshot().short_label(),
+            entropy::budget::RAISE_HINT
+        ),
+        true,
+    );
+    true
+}
+
 pub(crate) fn start_compact_task_with(
     state: &mut AppState,
     focus: Option<String>,
     before_index: Option<usize>,
     tx: &mpsc::UnboundedSender<TuiEvent>,
 ) {
+    if refuse_when_budget_exhausted(state, "/compact") {
+        return;
+    }
     let chat = state.chat.clone();
     let chat_id = chat.id.clone();
     let sessions = state.sessions.clone();
@@ -1531,6 +1557,7 @@ pub(crate) fn start_compact_task_with(
         seq,
         stopped,
         tx.clone(),
+        state.spend.clone(),
     );
 }
 
@@ -1586,6 +1613,7 @@ pub(crate) fn start_background_compact_task(
         seq,
         stopped,
         tx.clone(),
+        state.spend.clone(),
     );
     true
 }
@@ -1604,6 +1632,7 @@ fn spawn_compact_task_for_chat(
     seq: u64,
     mut stopped: tokio::sync::watch::Receiver<bool>,
     tx: mpsc::UnboundedSender<TuiEvent>,
+    spend: std::sync::Arc<entropy::budget::SpendTracker>,
 ) {
     let chat_id = chat.id.clone();
     if let Some(ext_spec) = connection.external_harness.as_deref().cloned() {
@@ -1677,6 +1706,12 @@ fn spawn_compact_task_for_chat(
             chat_id: chat_id.clone(),
             tx: Some(tx.clone()),
         };
+        // Compaction summary requests don't report usage; record an estimate so the
+        // spending cap sees this (often large) request.
+        let prev_checkpoint = chat
+            .compaction
+            .as_ref()
+            .map(|c| (c.before_index, c.summary.len()));
         let compaction = async {
             match before_index {
                 Some(idx) => {
@@ -1701,6 +1736,14 @@ fn spawn_compact_task_for_chat(
             }
             _ = stopped.wait_for(|s| *s) => Err("Compaction cancelled.".into()),
         };
+        if let Ok(Some(summary)) = &res
+            && let Some(new_split) = chat.compaction.as_ref().map(|c| c.before_index)
+        {
+            let (from, prev_chars) = prev_checkpoint.unwrap_or((0, 0));
+            let usage =
+                entropy::estimate_compaction_usage(&chat, from, new_split, prev_chars, summary);
+            spend.record_usage(&endpoint.model, &endpoint.completions_url, Some(usage));
+        }
         sessions.end_turn(&chat_id);
         guard.tx = None;
         let _ = tx.send(TuiEvent::CompactFinished {

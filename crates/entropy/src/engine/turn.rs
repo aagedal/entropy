@@ -741,7 +741,18 @@ async fn execute_stage2_compaction(
         return Ok(Stage2Outcome::Stopped);
     };
     let summary = match compact_res {
-        Ok(s) => s,
+        Ok(s) => {
+            if let Some(spend) = cfg.spend.as_ref() {
+                let usage = super::compact::estimate_pending_compaction_usage(
+                    chat,
+                    plan.split_index,
+                    &s,
+                );
+                spend.record_usage(&cfg.endpoint.model, &cfg.endpoint.completions_url, Some(usage));
+                emit_budget_notices(spend, sink.as_ref(), &chat.id);
+            }
+            s
+        }
         Err(err) => {
             tracing::warn!(
                 chat = %chat.id,
@@ -1356,6 +1367,21 @@ async fn run_turn_inner(
         {
             match handle.await {
                 Ok(Ok(summary)) => {
+                    if let Some(spend) = cfg.spend.as_ref()
+                        && let Some(split) = bg_compact
+                            .as_ref()
+                            .and_then(PendingBackgroundCompaction::plan_split_index)
+                    {
+                        let usage = super::compact::estimate_pending_compaction_usage(
+                            chat, split, &summary,
+                        );
+                        spend.record_usage(
+                            &cfg.endpoint.model,
+                            &cfg.endpoint.completions_url,
+                            Some(usage),
+                        );
+                        emit_budget_notices(spend, sink.as_ref(), &chat.id);
+                    }
                     if let Some(pending) = bg_compact.as_mut() {
                         pending.mark_ready(summary);
                     }

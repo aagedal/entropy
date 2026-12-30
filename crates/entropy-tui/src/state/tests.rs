@@ -7023,6 +7023,39 @@ fn budget_command_sets_disables_resets_and_reports_unpriced_calls() {
 }
 
 #[test]
+fn exhausted_budget_refuses_compact_without_starting_a_task() {
+    let mut state = test_state();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    state.handle_slash_command("/budget 1");
+    state.spend.record_usd("claude-sonnet-4-5", false, Some(1.5));
+    crate::input::start_compact_task(&mut state, None, &tx);
+    assert!(!state.busy, "no compaction task should start once the cap is exhausted");
+    let notice = state.notices.last().unwrap();
+    assert!(
+        notice.is_error && notice.text.contains("`/compact` not run"),
+        "{}",
+        notice.text
+    );
+}
+
+#[test]
+fn compaction_usage_estimate_counts_new_messages_previous_summary_and_output() {
+    let mut chat = entropy::Chat::new("proj");
+    for i in 0..6 {
+        chat.messages.push(serde_json::json!({"role": "user", "content": "x".repeat(400 + i)}));
+    }
+    let all = entropy::estimate_compaction_usage(&chat, 0, 6, 0, &"s".repeat(400));
+    let tail = entropy::estimate_compaction_usage(&chat, 4, 6, 0, &"s".repeat(400));
+    let with_prev = entropy::estimate_compaction_usage(&chat, 4, 6, 4_000, &"s".repeat(400));
+    assert!(all.prompt_tokens > tail.prompt_tokens);
+    assert_eq!(with_prev.prompt_tokens, tail.prompt_tokens + 1_000);
+    assert_eq!(all.completion_tokens, 100);
+    // Out-of-range indices are clamped instead of panicking.
+    let clamped = entropy::estimate_compaction_usage(&chat, 9, 99, 0, "");
+    assert_eq!(clamped.completion_tokens, 0);
+}
+
+#[test]
 fn exhausted_budget_blocks_prompts_and_footer_shows_spend_over_cap() {
     let mut state = test_state();
     // Local endpoint with no spend: the cap is irrelevant and stays out of the footer.
