@@ -47,6 +47,87 @@ pub fn default_broker_socket_path() -> Option<PathBuf> {
     Some(dirs.data_dir().join("mcp-broker.sock"))
 }
 
+/// Returns the path of the shared secret that broker clients must present.
+///
+/// It lives in `~/.config/entropy`, which every OS sandbox backend withholds from sandboxed
+/// shell commands. The socket itself sits in the data dir, which sandboxed commands can still
+/// reach (a read-only mount does not stop `connect()`), so the `0600` socket mode and the UID
+/// check alone would let a sandboxed command ask the broker to spawn an unsandboxed process.
+pub fn default_broker_token_path() -> Option<PathBuf> {
+    let base = directories::BaseDirs::new()?;
+    Some(
+        base.home_dir()
+            .join(".config")
+            .join("entropy")
+            .join("mcp-broker.token"),
+    )
+}
+
+#[cfg(unix)]
+const BROKER_TOKEN_HEX_LEN: usize = 64;
+
+/// Reads the broker's shared secret from `path`, creating it (`0600`, 32 random bytes as hex)
+/// when it does not exist yet. Concurrent creators race on a no-clobber `hard_link`, so every
+/// process ends up reading the same token.
+#[cfg(unix)]
+pub fn load_or_create_broker_token(path: &Path) -> anyhow::Result<String> {
+    use std::os::unix::fs::MetadataExt;
+
+    fn read_existing(path: &Path) -> anyhow::Result<Option<String>> {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(e).with_context(|| format!("inspecting {}", path.display()));
+            }
+        };
+        if !meta.file_type().is_file() {
+            bail!("MCP broker token {} is not a regular file", path.display());
+        }
+        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+            bail!(
+                "MCP broker token {} must be owned by you and not readable by others (chmod 600)",
+                path.display()
+            );
+        }
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let token = raw.trim();
+        if token.len() != BROKER_TOKEN_HEX_LEN || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!(
+                "MCP broker token {} is malformed; delete it to generate a new one",
+                path.display()
+            );
+        }
+        Ok(Some(token.to_string()))
+    }
+
+    if let Some(token) = read_existing(path)? {
+        return Ok(token);
+    }
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes)
+        .map_err(|e| anyhow::anyhow!("generating MCP broker token: {e}"))?;
+    let token = hex::encode(bytes);
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    crate::fs_util::atomic_write_private(&tmp, token.as_bytes())
+        .with_context(|| format!("writing {}", tmp.display()))?;
+    let linked = std::fs::hard_link(&tmp, path);
+    let _ = std::fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => Ok(token),
+        // Another process won the race; use its token.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => read_existing(path)?
+            .ok_or_else(|| anyhow::anyhow!("MCP broker token {} vanished", path.display())),
+        Err(e) => Err(e).with_context(|| format!("creating {}", path.display())),
+    }
+}
+
+#[cfg(not(unix))]
+pub fn load_or_create_broker_token(_path: &Path) -> anyhow::Result<String> {
+    bail!("Cross-process shared MCP broker is currently supported on Unix platforms only.")
+}
+
 /// Computes a deterministic SHA-256 key isolating pooled MCP servers by workspace, name,
 /// command, args, and environment variables.
 pub fn broker_server_key(workspace_root: &Path, name: &str, cfg: &McpServerConfig) -> String {
@@ -92,6 +173,15 @@ enum BrokerRequest {
         params: Value,
     },
     Shutdown,
+}
+
+/// One request frame on the broker socket: the shared secret plus the request itself.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BrokerEnvelope {
+    #[serde(default)]
+    token: String,
+    #[serde(flatten)]
+    req: BrokerRequest,
 }
 
 #[cfg(unix)]
@@ -167,6 +257,7 @@ impl BrokerState {
 #[cfg(unix)]
 pub async fn run_mcp_broker(
     socket_path: PathBuf,
+    token: String,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -213,6 +304,10 @@ pub async fn run_mcp_broker(
     std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
         .with_context(|| format!("chmod 0600 {}", socket_path.display()))?;
 
+    if token.is_empty() {
+        bail!("refusing to start MCP broker without a client token");
+    }
+    let token: Arc<str> = Arc::from(token);
     let my_uid = unsafe { libc::geteuid() };
     let state = Arc::new(BrokerState::new());
     let (local_stop_tx, mut local_stop_rx) = tokio::sync::watch::channel(false);
@@ -248,6 +343,7 @@ pub async fn run_mcp_broker(
                     }
                 }
                 let state = state.clone();
+                let token = token.clone();
                 let stop_tx = local_stop_tx.clone();
                 conns.spawn(async move {
                     let (rd, mut wr) = stream.into_split();
@@ -276,7 +372,7 @@ pub async fn run_mcp_broker(
                         if trimmed.is_empty() {
                             continue;
                         }
-                        let req: BrokerRequest = match serde_json::from_str(trimmed) {
+                        let envelope: BrokerEnvelope = match serde_json::from_str(trimmed) {
                             Ok(r) => r,
                             Err(e) => {
                                 let resp = BrokerResponse::err(format!("invalid request: {e}"));
@@ -288,6 +384,20 @@ pub async fn run_mcp_broker(
                                 continue;
                             }
                         };
+                        if !super::oauth::constant_time_eq(
+                            envelope.token.as_bytes(),
+                            token.as_bytes(),
+                        ) {
+                            tracing::warn!("MCP broker rejected request with a missing or wrong token");
+                            let resp = BrokerResponse::err("unauthorized: missing or wrong broker token");
+                            if let Ok(s) = serde_json::to_string(&resp) {
+                                let _ = wr.write_all(s.as_bytes()).await;
+                                let _ = wr.write_all(b"\n").await;
+                                let _ = wr.flush().await;
+                            }
+                            break;
+                        }
+                        let req = envelope.req;
                         let should_shutdown = matches!(req, BrokerRequest::Shutdown);
                         let resp = handle_broker_request(req, &state).await;
                         if let Ok(s) = serde_json::to_string(&resp) {
@@ -315,6 +425,7 @@ pub async fn run_mcp_broker(
 #[cfg(not(unix))]
 pub async fn run_mcp_broker(
     _socket_path: PathBuf,
+    _token: String,
     _shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     bail!("Cross-process shared MCP broker is currently supported on Unix platforms only.")
@@ -439,11 +550,13 @@ async fn handle_broker_request(req: BrokerRequest, state: &BrokerState) -> Broke
 #[derive(Debug, Clone)]
 pub struct McpBrokerClient {
     socket_path: PathBuf,
+    token: String,
 }
 
 impl McpBrokerClient {
-    pub fn new(socket_path: PathBuf) -> Self {
-        Self { socket_path }
+    /// `token` is the shared secret from [`load_or_create_broker_token`].
+    pub fn new(socket_path: PathBuf, token: String) -> Self {
+        Self { socket_path, token }
     }
 
     pub fn socket_path(&self) -> &Path {
@@ -464,7 +577,10 @@ impl McpBrokerClient {
         .with_context(|| format!("connecting to MCP broker {}", self.socket_path.display()))?;
 
         let (rd, mut wr) = stream.into_split();
-        let line = serde_json::to_string(req)?;
+        let line = serde_json::to_string(&BrokerEnvelope {
+            token: self.token.clone(),
+            req: req.clone(),
+        })?;
         wr.write_all(line.as_bytes()).await?;
         wr.write_all(b"\n").await?;
         wr.flush().await?;
@@ -636,7 +752,10 @@ mod tests {
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
 
         let sock_srv = sock.clone();
-        let handle = tokio::spawn(async move { run_mcp_broker(sock_srv, stop_rx).await });
+        let token = "ab".repeat(32);
+        let token_srv = token.clone();
+        let handle =
+            tokio::spawn(async move { run_mcp_broker(sock_srv, token_srv, stop_rx).await });
 
         for _ in 0..40 {
             if sock.exists() {
@@ -648,10 +767,17 @@ mod tests {
         let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "broker socket must be 0600");
 
-        let client = McpBrokerClient::new(sock.clone());
+        let client = McpBrokerClient::new(sock.clone(), token.clone());
         match client.ping().await {
             Ok(n) => {
                 assert_eq!(n, 0);
+                // A same-UID peer without the token (e.g. a sandboxed shell command that can
+                // reach the socket) must not be able to drive the broker.
+                let intruder = McpBrokerClient::new(sock.clone(), "cd".repeat(32));
+                let err = intruder.list_servers().await.unwrap_err();
+                assert!(format!("{err:#}").contains("unauthorized"), "{err:#}");
+                let tokenless = McpBrokerClient::new(sock.clone(), String::new());
+                assert!(tokenless.shutdown().await.is_err());
                 assert!(client.list_servers().await.unwrap().is_empty());
                 client.shutdown().await.unwrap();
             }
@@ -664,6 +790,26 @@ mod tests {
         let _ = stop_tx.send(true);
         handle.await.unwrap().unwrap();
         assert!(!sock.exists(), "socket cleaned up on shutdown");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broker_token_is_created_private_and_reused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir()
+            .join(format!("entropy-mcp-broker-token-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("cfg").join("mcp-broker.token");
+        let first = load_or_create_broker_token(&path).unwrap();
+        assert_eq!(first.len(), 64);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(load_or_create_broker_token(&path).unwrap(), first);
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load_or_create_broker_token(&path).is_err(), "loose permissions are refused");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

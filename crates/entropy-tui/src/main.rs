@@ -795,13 +795,16 @@ async fn main() -> anyhow::Result<()> {
     if cli.mcp_broker {
         let sock = entropy::mcp::default_broker_socket_path()
             .ok_or_else(|| anyhow::anyhow!("Could not determine MCP broker socket path"))?;
+        let token_path = entropy::mcp::default_broker_token_path()
+            .ok_or_else(|| anyhow::anyhow!("Could not determine MCP broker token path"))?;
+        let token = entropy::mcp::load_or_create_broker_token(&token_path)?;
         eprintln!("Entropy MCP broker listening on {}", sock.display());
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         tokio::spawn(async move {
             let _ = tokio::signal::ctrl_c().await;
             let _ = stop_tx.send(true);
         });
-        return entropy::mcp::run_mcp_broker(sock, stop_rx).await;
+        return entropy::mcp::run_mcp_broker(sock, token, stop_rx).await;
     }
 
     if cli.list_automations {
