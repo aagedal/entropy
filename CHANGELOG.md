@@ -4,6 +4,16 @@ All notable changes to Entropy are documented in this file.
 
 ## [Unreleased]
 
+### What's new
+- **Checks before "tests pass".** If the agent says tests or the build pass, but it edited files after the last run, the last run failed, or it never ran a command you asked for (like `` `cargo test` ``), it is asked once to run the check first.
+- **A real summary at the step limit.** On its last step, or when it gets stuck in a loop, the agent writes a summary with tools switched off, instead of stopping with a canned message.
+- **Background job notices.** When a background command finishes, the agent is told on its next tool result (`[bg_3 exited 0: cargo test]`), so it doesn't have to keep checking.
+- **Clearer tool-call errors.** A call missing a required field gets a short fix-it message, and calling a tool that doesn't exist lists the ones that do.
+- **Safer `/continue` after a crash.** An edit interrupted mid-turn is reported as applied, not applied or changed some other way, instead of "may have partially executed".
+- **Fewer wasted requests on local servers.** Entropy reads tool-calling and image support from llama.cpp and Ollama, strips images up front for text-only models, and warns once when a chat template has no tool calling.
+- **`doctor` checks your local server.** It flags a server context much smaller than the model supports, missing tool calling, vision turned off, or an unreachable server. It also flags vague or overlapping skill descriptions.
+- **Memory notes can replace old ones.** When a suggested memory updates an existing note ("default branch is now dev"), `/memory review` offers to replace that line; `approve <id> append` keeps both.
+
 ### Security
 - Sandboxed commands can no longer read Agent Superviser's local API key (`~/.local/share/agentsuperviser/keys`, or the matching folder on macOS), which Entropy reads to connect to it.
 - The agent can no longer edit files inside `.git` (repository config, hooks) with `write`, `edit` or `apply_patch`. Git config can run commands, and `git status`/`git diff` run without asking, so such edits now need a shell command you approve.
