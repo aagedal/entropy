@@ -15,8 +15,8 @@ use crate::models::{ReasoningEffort, is_local_url};
 use super::recovery::RateLimitSnapshot;
 use super::{http_client, read_bounded_json_response};
 
-const CAPABILITY_CACHE_MAX_ENTRIES: usize = 256;
-const CAPABILITY_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+pub(super) const CAPABILITY_CACHE_MAX_ENTRIES: usize = 256;
+pub(super) const CAPABILITY_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const RATE_LIMIT_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 
 pub(super) fn get_cached_ttl<V: Clone>(
@@ -573,7 +573,7 @@ pub async fn probe_local_telemetry(
     cached_local_telemetry(url)
 }
 
-fn local_origin_key(url: &str) -> Option<String> {
+pub(super) fn local_origin_key(url: &str) -> Option<String> {
     let parsed = reqwest::Url::parse(url.trim())
         .or_else(|_| reqwest::Url::parse(&format!("http://{}", url.trim())))
         .ok()?;
@@ -756,6 +756,11 @@ pub async fn probe_local_total_slots(url: &str, api_key: &str) -> Option<usize> 
     if let Some(n_ctx) = parse_llama_props_n_ctx(&body) {
         record_local_server_n_ctx(url, n_ctx);
     }
+    super::model_caps::record_local_model_capabilities(
+        url,
+        None,
+        super::model_caps::parse_llama_props_capabilities(&body),
+    );
     let props_tel = parse_llama_props_telemetry(&body);
     if !props_tel.is_empty() {
         record_local_telemetry(url, props_tel);
@@ -781,6 +786,9 @@ fn endpoint_model_key(url: &str, model: &str) -> String {
 }
 
 pub(super) fn is_endpoint_text_only(url: &str, model: &str) -> bool {
+    if super::model_caps::reports_no_vision(url, model) {
+        return true;
+    }
     let key = endpoint_model_key(url, model);
     let mut table = text_only_endpoints()
         .lock()
@@ -837,6 +845,9 @@ pub fn latest_endpoint_rate_limit(completions_url: &str) -> Option<RateLimitSnap
 pub fn clear_endpoint_capability_caches(url: &str) {
     let local = is_local_url(url);
     let origin = local.then(|| local_origin_key(url)).flatten();
+    if local {
+        super::model_caps::clear_local_model_capabilities(url);
+    }
 
     {
         let mut table = local_thinking_levels_table()

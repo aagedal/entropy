@@ -1280,6 +1280,7 @@ async fn resolve_http_connection_spec(spec: ConnectionSpec) -> Connection {
                 })
                 .or_else(|| infer_context_window(&picked))
                 .unwrap_or(DEFAULT_CONTEXT_WINDOW);
+            let startup_warning = tool_support_notice(base, &picked);
             return Connection {
                 base_url: (*base).to_string(),
                 api_key: key.clone(),
@@ -1301,7 +1302,7 @@ async fn resolve_http_connection_spec(spec: ConnectionSpec) -> Connection {
                 reachable: true,
                 connecting: false,
                 auto_detected: true,
-                startup_warning: None,
+                startup_warning,
                 external_harness: None,
             };
         }
@@ -1513,7 +1514,7 @@ async fn finalize_connection(
                     "Connected to {base_url}, but `/v1/models` returned no loaded models. Load a model and run `/model`."
                 ))
             } else {
-                None
+                tool_support_notice(&base_url, &picked)
             };
             Connection {
                 base_url,
@@ -1613,6 +1614,15 @@ async fn enrich_ollama_model_info(
 
 fn is_local_url(base_url: &str) -> bool {
     entropy::is_local_url(base_url)
+}
+
+/// One-time notice when the local server reports that `model`'s chat template lacks native tool
+/// calling (read from the `/props` or `/api/show` payloads fetched while connecting).
+fn tool_support_notice(base_url: &str, model: &str) -> Option<String> {
+    if model.is_empty() {
+        return None;
+    }
+    entropy::wire::take_local_tool_support_notice(base_url, model)
 }
 
 /// Extracts the validated authority (`host[:port]`) of an `http`/`https` URL, rejecting

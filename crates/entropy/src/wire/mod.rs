@@ -18,6 +18,7 @@
 mod anthropic;
 mod arg_check;
 mod capabilities;
+mod model_caps;
 pub(crate) mod gemini;
 mod recovery;
 mod repair;
@@ -31,6 +32,11 @@ pub use anthropic::{
     build_anthropic_request_with_effort, consume_anthropic_sse,
 };
 pub(crate) use capabilities::is_local_props_probed;
+pub use model_caps::{
+    LocalModelCapabilities, cached_local_model_capabilities, local_tool_support_warning,
+    parse_llama_props_capabilities, parse_ollama_show_capabilities,
+    record_local_model_capabilities, take_local_tool_support_notice,
+};
 pub use capabilities::{
     LocalServerTelemetry, cached_local_server_n_ctx, cached_local_telemetry,
     cached_local_thinking_levels, cached_local_total_slots, clear_endpoint_capability_caches,

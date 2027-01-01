@@ -98,7 +98,10 @@ pub use context::{
     ANTHROPIC_1M_SOFT_COMPACT_TOKENS, price_tier_compaction_cap, COMPACT_TARGET_FRACTION, CompactionPlan, ContextBudget,
     PruneReport, PruneState, TokenCalibrator, parse_compaction_buffer, plan_compaction_for_budget,
 };
-pub use doctor::{AuditFinding, AuditSeverity, AuditSourceSummary, DoctorReport, audit_workspace};
+pub use doctor::{
+    AuditFinding, AuditSeverity, AuditSourceSummary, DoctorReport, LocalServerSnapshot,
+    audit_workspace, local_server_findings, local_server_snapshot,
+};
 pub use edit::{
     EditMode, EditOutcome, EditPreview, EditSpec, HashlineEditSpec, MAX_PREVIEW_FILE_BYTES,
     MatchStrategy, apply_edit, apply_hashline_edits, apply_multi_edit, format_hashline,
@@ -194,7 +197,8 @@ pub use secrets::{
 };
 pub use session_index::{SessionSearchHit, SessionSearchProvider, search_sessions_bm25};
 pub use skills::{
-    Skill, SkillScope, SkillStaleness, SkillUsageStore, format_skill_index, save_edited_skill_in,
+    Skill, SkillDescriptionIssue, SkillDescriptionLint, SkillScope, SkillStaleness,
+    SkillUsageStore, format_skill_index, lint_skill_descriptions, save_edited_skill_in,
 };
 pub use ssh::{SshCommandRunner, SshHostFileSystem, SshTarget, posix_single_quote};
 pub use subagent::{

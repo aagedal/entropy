@@ -3,7 +3,8 @@
 //! Inspects `AGENTS.md`, `CLAUDE.md`, `.entropy/SYSTEM.md`, global/project `MEMORY.md`,
 //! `.env*` exposure, path boundaries, and verification gates against the active model's context
 //! window — helping keep base prompt overhead crisp and migrating prompt bans into deterministic
-//! harness rules.
+//! harness rules. When connected to a local inference server it also reports runtime context,
+//! chat-template tool support, and vision from already-probed server metadata (never a new request).
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -12,7 +13,9 @@ use serde::Serialize;
 
 use crate::config::{EntropyConfig, WorkspaceTrustStatus};
 use crate::hooks::{detect_post_edit_check, resolve_post_edit_check_with_trust};
+use crate::models::{ModelInfo, is_local_url};
 use crate::prompt::{MAX_MEMORY_CHARS, load_global_memory, parse_memory_notes};
+use crate::wire::LocalModelCapabilities;
 
 /// Severity level for a single `/doctor` finding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -120,6 +123,270 @@ impl DoctorReport {
         }
         out.trim_end().to_string()
     }
+}
+
+impl DoctorReport {
+    /// Appends the local-server section built from `snapshot` (no-op for `None`).
+    pub fn with_local_server(mut self, snapshot: Option<&LocalServerSnapshot>) -> Self {
+        if let Some(snap) = snapshot {
+            self.findings.extend(local_server_findings(snap));
+        }
+        self
+    }
+}
+
+/// What Entropy already knows about the active local inference server, gathered from the
+/// connection's model list and the `/props` / `/api/show` capability caches.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalServerSnapshot {
+    pub base_url: String,
+    pub model: String,
+    pub reachable: bool,
+    /// Why the server couldn't be reached (connection error or startup warning), if known.
+    pub unreachable_reason: Option<String>,
+    /// Model ids the server listed; empty when unknown.
+    pub served_models: Vec<String>,
+    /// Active per-slot / loaded context window for `model`.
+    pub runtime_context: Option<u64>,
+    /// Context length the model was trained for (`n_ctx_train`, `<arch>.context_length`).
+    pub trained_context: Option<u64>,
+    pub capabilities: Option<LocalModelCapabilities>,
+}
+
+/// Builds a [`LocalServerSnapshot`] from cached probe data for a local `base_url`; returns `None`
+/// for remote endpoints. Never performs network I/O, so it is safe offline and on the UI thread.
+pub fn local_server_snapshot(
+    base_url: &str,
+    model: &str,
+    reachable: bool,
+    unreachable_reason: Option<&str>,
+    models: &[ModelInfo],
+) -> Option<LocalServerSnapshot> {
+    if base_url.trim().is_empty() || !is_local_url(base_url) {
+        return None;
+    }
+    let info = models.iter().find(|m| same_model_id(&m.id, model));
+    let runtime_context = info
+        .and_then(|m| m.context_window)
+        .or_else(|| crate::wire::cached_local_server_n_ctx(base_url));
+    let trained_context = info.and_then(|m| m.max_context_window);
+    Some(LocalServerSnapshot {
+        base_url: base_url.to_string(),
+        model: model.to_string(),
+        reachable,
+        unreachable_reason: unreachable_reason
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        served_models: models.iter().map(|m| m.id.clone()).collect(),
+        runtime_context,
+        trained_context,
+        capabilities: (!model.is_empty())
+            .then(|| crate::wire::cached_local_model_capabilities(base_url, model))
+            .flatten(),
+    })
+}
+
+/// Ollama lists `name:latest`; configs often say just `name`.
+fn same_model_id(a: &str, b: &str) -> bool {
+    let norm = |s: &str| s.trim().trim_end_matches(":latest").to_ascii_lowercase();
+    !b.trim().is_empty() && norm(a) == norm(b)
+}
+
+fn format_ctx(n: u64) -> String {
+    if n >= 1024 && n.is_multiple_of(1024) {
+        format!("{}k", n / 1024)
+    } else {
+        n.to_string()
+    }
+}
+
+/// Runtime context below this is too small for typical agent turns (system prompt + tools + code).
+const SMALL_RUNTIME_CONTEXT: u64 = 16_384;
+
+/// Deterministic `Server` findings for a local inference server snapshot.
+pub fn local_server_findings(snap: &LocalServerSnapshot) -> Vec<AuditFinding> {
+    let mut findings = Vec::new();
+    let server = crate::wire::redact_url_for_dump(&snap.base_url);
+    if !snap.reachable {
+        findings.push(AuditFinding {
+            severity: AuditSeverity::Warn,
+            category: "Server",
+            title: format!("Local server at {server} is unreachable"),
+            detail: snap
+                .unreachable_reason
+                .clone()
+                .unwrap_or_else(|| "No response to the model list request.".into()),
+            suggestion: Some(
+                "Start the server (e.g. `llama-server`, `ollama serve`, LM Studio) or fix `base_url`."
+                    .into(),
+            ),
+        });
+        return findings;
+    }
+    if snap.model.trim().is_empty() {
+        findings.push(AuditFinding {
+            severity: AuditSeverity::Warn,
+            category: "Server",
+            title: format!("No model loaded on {server}"),
+            detail: "The server answered but listed no model to use.".into(),
+            suggestion: Some("Load a model on the server, then pick it with `/model`.".into()),
+        });
+        return findings;
+    }
+    if !snap.served_models.is_empty()
+        && !snap
+            .served_models
+            .iter()
+            .any(|id| same_model_id(id, &snap.model))
+    {
+        findings.push(AuditFinding {
+            severity: AuditSeverity::Warn,
+            category: "Server",
+            title: format!("Model `{}` isn't served by {server}", snap.model),
+            detail: format!(
+                "The server lists: {}.",
+                crate::tools::clip(&snap.served_models.join(", "), 300)
+            ),
+            suggestion: Some("Pick a listed model with `/model` or load it on the server.".into()),
+        });
+    }
+
+    let mut problems = 0usize;
+    if let (Some(rt), Some(trained)) = (snap.runtime_context, snap.trained_context)
+        && rt < trained
+        && (rt.saturating_mul(4) <= trained || rt < SMALL_RUNTIME_CONTEXT)
+    {
+        problems += 1;
+        findings.push(AuditFinding {
+            severity: if rt < SMALL_RUNTIME_CONTEXT {
+                AuditSeverity::Warn
+            } else {
+                AuditSeverity::Tip
+            },
+            category: "Server",
+            title: format!(
+                "Server context {} is far below the model's trained {}",
+                format_ctx(rt),
+                format_ctx(trained)
+            ),
+            detail: format!(
+                "`{}` runs with only {} tokens of context, so Entropy compacts early and long files or tool results get cut.",
+                snap.model, rt
+            ),
+            suggestion: Some(
+                "Raise it (llama-server `-c`/`--ctx-size`, Ollama `num_ctx` or `OLLAMA_CONTEXT_LENGTH`, LM Studio context length) as far as memory allows."
+                    .into(),
+            ),
+        });
+    }
+    let caps = snap.capabilities.unwrap_or_default();
+    if caps.tools == Some(false) {
+        problems += 1;
+        findings.push(AuditFinding {
+            severity: AuditSeverity::Warn,
+            category: "Server",
+            title: format!("Chat template for `{}` has no native tool calling", snap.model),
+            detail: "Entropy falls back to recovering tool calls written as text, which small models often get wrong.".into(),
+            suggestion: Some(
+                "Start llama-server with `--jinja` (or a tool-capable template), or pick an Ollama model tagged `tools`."
+                    .into(),
+            ),
+        });
+    }
+    if caps.vision == Some(false) {
+        problems += 1;
+        findings.push(AuditFinding {
+            severity: AuditSeverity::Tip,
+            category: "Server",
+            title: format!("Vision is off for `{}`", snap.model),
+            detail: "Pasted images and screenshots are dropped before sending; the model only sees text.".into(),
+            suggestion: Some(
+                "Load the model's multimodal projector (llama-server `--mmproj`) or use a vision model if you need images."
+                    .into(),
+            ),
+        });
+    }
+    if problems == 0 {
+        let mut facts = Vec::new();
+        if let Some(rt) = snap.runtime_context {
+            facts.push(format!("{} context", format_ctx(rt)));
+        }
+        if caps.tools == Some(true) {
+            facts.push("native tool calls".into());
+        }
+        if caps.vision == Some(true) {
+            facts.push("vision".into());
+        }
+        let detail = if facts.is_empty() {
+            "The server answered; it didn't report context or capability details.".into()
+        } else {
+            format!("Reported: {}.", facts.join(" · "))
+        };
+        findings.push(AuditFinding {
+            severity: AuditSeverity::Good,
+            category: "Server",
+            title: format!("`{}` on {server} looks ready", snap.model),
+            detail,
+            suggestion: None,
+        });
+    }
+    findings
+}
+
+/// Groups skill description lints into at most two `Skills` tips (vague, overlapping).
+fn skill_description_findings(lints: &[crate::skills::SkillDescriptionLint]) -> Vec<AuditFinding> {
+    use crate::skills::SkillDescriptionIssue as Issue;
+    let mut vague = Vec::new();
+    let mut overlaps = Vec::new();
+    for lint in lints {
+        match &lint.issue {
+            Issue::Missing => vague.push(format!("/{} (no description)", lint.name)),
+            Issue::TooShort { content_words } => {
+                vague.push(format!("/{} ({content_words} meaningful words)", lint.name));
+            }
+            Issue::Generic { generic_pct } => {
+                vague.push(format!("/{} ({generic_pct}% generic words)", lint.name));
+            }
+            Issue::Overlaps { other, shared_pct } => {
+                overlaps.push(format!("/{} ↔ /{other} ({shared_pct}% shared)", lint.name));
+            }
+        }
+    }
+    let mut findings = Vec::new();
+    if !vague.is_empty() {
+        findings.push(AuditFinding {
+            severity: AuditSeverity::Tip,
+            category: "Skills",
+            title: format!("{} skill description(s) too vague to route on", vague.len()),
+            detail: format!(
+                "The model picks skills from their descriptions: {}.",
+                vague.join(", ")
+            ),
+            suggestion: Some(
+                "Say what the skill does and when to use it, with concrete nouns (tools, file types, commands)."
+                    .into(),
+            ),
+        });
+    }
+    if !overlaps.is_empty() {
+        findings.push(AuditFinding {
+            severity: AuditSeverity::Tip,
+            category: "Skills",
+            title: format!(
+                "{} pair(s) of skills with overlapping descriptions",
+                overlaps.len()
+            ),
+            detail: format!(
+                "Near-duplicate descriptions make the model pick one at random: {}.",
+                overlaps.join(", ")
+            ),
+            suggestion: Some(
+                "Merge the skills, or reword each description around what sets it apart.".into(),
+            ),
+        });
+    }
+    findings
 }
 
 fn approx_tokens(text: &str) -> u64 {
@@ -514,6 +781,16 @@ pub fn audit_workspace(
         });
     }
 
+    // 4c. Skill description lint (rule-based): vague or overlapping descriptions misroute skills.
+    let lint_skills = crate::skills::discover_in_with_trust(
+        Some(workspace_root),
+        &crate::skills::default_global_dirs(),
+        workspace_trusted,
+    );
+    findings.extend(skill_description_findings(
+        &crate::skills::lint_skill_descriptions(&lint_skills),
+    ));
+
     // 5. Verification / Stop gate & workspace trust.
     let has_stop_hook = resolve_post_edit_check_with_trust(
         config.done_check.as_deref(),
@@ -741,6 +1018,207 @@ mod tests {
         assert!(
             verif.title.contains("paused until workspace is trusted"),
             "expected paused-until-trusted tip, got: {verif:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn snapshot() -> LocalServerSnapshot {
+        LocalServerSnapshot {
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            model: "qwen3-coder".into(),
+            reachable: true,
+            served_models: vec!["qwen3-coder".into()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn local_server_findings_flag_small_context_missing_tools_and_vision() {
+        let snap = LocalServerSnapshot {
+            runtime_context: Some(8_192),
+            trained_context: Some(262_144),
+            capabilities: Some(LocalModelCapabilities {
+                tools: Some(false),
+                vision: Some(false),
+                ..Default::default()
+            }),
+            ..snapshot()
+        };
+        let findings = local_server_findings(&snap);
+        let titles: Vec<&str> = findings.iter().map(|f| f.title.as_str()).collect();
+        assert!(
+            titles
+                .iter()
+                .any(|t| t.contains("8k is far below the model's trained 256k")),
+            "{titles:?}"
+        );
+        assert!(
+            titles.iter().any(|t| t.contains("no native tool calling")),
+            "{titles:?}"
+        );
+        assert!(
+            titles.iter().any(|t| t.contains("Vision is off")),
+            "{titles:?}"
+        );
+        assert!(findings.iter().all(|f| f.category == "Server"));
+        assert_eq!(
+            findings
+                .iter()
+                .find(|f| f.title.contains("far below"))
+                .unwrap()
+                .severity,
+            AuditSeverity::Warn
+        );
+
+        // 64k of 256k is a tip, not a warning; unknown capabilities aren't flagged.
+        let roomy = LocalServerSnapshot {
+            runtime_context: Some(65_536),
+            trained_context: Some(262_144),
+            ..snapshot()
+        };
+        let findings = local_server_findings(&roomy);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].severity, AuditSeverity::Tip);
+    }
+
+    #[test]
+    fn local_server_findings_report_ready_unreachable_and_unlisted_model() {
+        let ready = LocalServerSnapshot {
+            runtime_context: Some(131_072),
+            trained_context: Some(131_072),
+            capabilities: Some(LocalModelCapabilities {
+                tools: Some(true),
+                vision: Some(true),
+                ..Default::default()
+            }),
+            ..snapshot()
+        };
+        let findings = local_server_findings(&ready);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, AuditSeverity::Good);
+        assert!(
+            findings[0]
+                .detail
+                .contains("128k context · native tool calls · vision"),
+            "{:?}",
+            findings[0]
+        );
+
+        let offline = LocalServerSnapshot {
+            reachable: false,
+            unreachable_reason: Some("couldn't reach http://127.0.0.1:8080/v1/models".into()),
+            ..snapshot()
+        };
+        let findings = local_server_findings(&offline);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, AuditSeverity::Warn);
+        assert!(findings[0].title.contains("unreachable"));
+
+        let unlisted = LocalServerSnapshot {
+            model: "llama3".into(),
+            served_models: vec!["qwen3:latest".into()],
+            ..snapshot()
+        };
+        assert!(
+            local_server_findings(&unlisted)
+                .iter()
+                .any(|f| f.title.contains("isn't served"))
+        );
+        let latest = LocalServerSnapshot {
+            model: "qwen3".into(),
+            served_models: vec!["qwen3:latest".into()],
+            ..snapshot()
+        };
+        assert!(
+            !local_server_findings(&latest)
+                .iter()
+                .any(|f| f.title.contains("isn't served"))
+        );
+    }
+
+    #[test]
+    fn local_server_snapshot_skips_remote_and_reads_model_list_offline() {
+        assert!(
+            local_server_snapshot("https://api.openai.com/v1", "gpt", true, None, &[]).is_none()
+        );
+        assert!(local_server_snapshot("", "m", false, None, &[]).is_none());
+
+        let mut info = ModelInfo::new("qwen3:latest", Some(4_096));
+        info.max_context_window = Some(40_960);
+        let snap = local_server_snapshot(
+            "http://127.0.0.1:18933/v1",
+            "qwen3",
+            true,
+            Some("  "),
+            &[info],
+        )
+        .unwrap();
+        assert_eq!(snap.runtime_context, Some(4_096));
+        assert_eq!(snap.trained_context, Some(40_960));
+        assert_eq!(snap.unreachable_reason, None);
+
+        let report = DoctorReport {
+            project_name: "demo".into(),
+            context_window: 32_768,
+            total_instruction_tokens: 0,
+            sources: Vec::new(),
+            findings: Vec::new(),
+        }
+        .with_local_server(Some(&snap));
+        assert!(
+            report.to_markdown().contains("[Server] Server context 4k"),
+            "{}",
+            report.to_markdown()
+        );
+    }
+
+    #[test]
+    fn audit_workspace_lints_vague_and_overlapping_project_skill_descriptions() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-doctor-skill-lint-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let skills_dir = base.join(".entropy/skills");
+        std::fs::create_dir_all(&skills_dir).unwrap();
+        for (name, desc) in [
+            ("zz-lint-vague", "Helps with code tasks and other things"),
+            (
+                "zz-lint-notes",
+                "Draft release notes from merged pull requests grouped by crate",
+            ),
+            (
+                "zz-lint-changes",
+                "Draft release notes from merged pull requests grouped by crate and owner",
+            ),
+        ] {
+            crate::skills::save_skill_in(
+                &skills_dir,
+                crate::skills::SkillScope::Project,
+                name,
+                desc,
+                "body",
+            )
+            .unwrap();
+        }
+        let report = audit_workspace(
+            "demo",
+            &base,
+            32_768,
+            &EntropyConfig::default(),
+            &WorkspaceTrustStatus::NoProjectConfig,
+        );
+        let md = report.to_markdown();
+        assert!(md.contains("/zz-lint-vague ("), "{md}");
+        assert!(md.contains("too vague to route on"), "{md}");
+        assert!(
+            md.contains("/zz-lint-changes ↔ /zz-lint-notes")
+                || md.contains("/zz-lint-notes ↔ /zz-lint-changes"),
+            "{md}"
         );
 
         let _ = std::fs::remove_dir_all(&base);

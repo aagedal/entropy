@@ -2197,13 +2197,26 @@ impl AppState {
                 CommandAction::GitDiff { args }
             }
             "doctor" | "audit" => {
+                let conn = &self.connection;
+                let server = (!conn.is_external_harness())
+                    .then(|| {
+                        entropy::local_server_snapshot(
+                            &conn.base_url,
+                            &conn.model,
+                            conn.reachable,
+                            conn.startup_warning.as_deref(),
+                            &conn.available_models,
+                        )
+                    })
+                    .flatten();
                 let report = entropy::audit_workspace(
                     &self.project_name,
                     &self.workspace_root,
                     self.connection.context_window,
                     &self.config,
                     &self.workspace_trust,
-                );
+                )
+                .with_local_server(server.as_ref());
                 self.push_notice(report.to_markdown(), false);
                 if !self.keymap.warnings.is_empty() {
                     let mut keys_report = String::from("Keybindings (`[keybindings]`):");

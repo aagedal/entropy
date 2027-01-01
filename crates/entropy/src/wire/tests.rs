@@ -6689,3 +6689,46 @@ fn sampling_by_effort_overrides_follow_effective_reasoning_effort() {
     merged.merge_from(&only_levels);
     assert_eq!(merged.sampling_by_effort, only_levels.sampling_by_effort);
 }
+
+#[tokio::test]
+async fn props_probe_pre_marks_text_only_and_reports_missing_tool_support() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+        let body = serde_json::json!({
+            "total_slots": 1,
+            "default_generation_settings": { "n_ctx": 8192 },
+            "chat_template_caps": { "supports_tools": false, "supports_tool_calls": false },
+            "modalities": { "vision": false, "audio": false }
+        })
+        .to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, resp.as_bytes()).await;
+    });
+
+    let base_url = format!("http://{addr}/v1");
+    let completions_url = format!("http://{addr}/v1/chat/completions");
+    clear_endpoint_capability_caches(&base_url);
+    assert!(!is_endpoint_text_only(&completions_url, "local"));
+
+    let _ = probe_local_total_slots(&base_url, "").await;
+    assert!(
+        is_endpoint_text_only(&completions_url, "local"),
+        "`modalities.vision: false` should mark the endpoint text-only before any image request"
+    );
+    let caps = cached_local_model_capabilities(&base_url, "local").expect("caps cached");
+    assert_eq!(caps.tools, Some(false));
+    assert!(local_tool_support_warning(&base_url, "local").is_some());
+
+    clear_endpoint_capability_caches(&base_url);
+    assert!(!is_endpoint_text_only(&completions_url, "local"));
+    assert!(cached_local_model_capabilities(&base_url, "local").is_none());
+    let _ = server.await;
+}
