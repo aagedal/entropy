@@ -513,7 +513,7 @@ async fn read_bounded_oauth_text(mut resp: reqwest::Response) -> anyhow::Result<
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

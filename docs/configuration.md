@@ -473,7 +473,6 @@ See [Remapping Keys](tui-and-workflows.md#remapping-keys) for the full list of a
 | `--approvals-reviewer <REV>` | — | `user` (default) or `guardian` (AI safety reviewer failing closed to user). |
 | `--persistent` | — | Lightweight single-turn Persistent mode (nudges build/test verification after edits). |
 | `--list-automations` / `--automation <NAME>` | — | Validate/list or execute declarative `[[automations]]` routines headlessly. |
-| `--mcp-broker` | — | Run the cross-process shared local MCP broker daemon (`0600` Unix socket; clients must present the secret in `~/.config/entropy/mcp-broker.token`, which sandboxed commands cannot read). |
 | `--accessible` | `ENTROPY_ACCESSIBLE` | Screen-reader / accessible TUI mode (plain borders, no animations/spinners). |
 | `--ssh <TARGET>` | — | Run shell & file operations on a remote host (`[user@]host[:port]:/remote/path`). |
 | `--sandbox [MODE]` | — | `workspace` (default when passed), `workspace-net`, or `off`. |

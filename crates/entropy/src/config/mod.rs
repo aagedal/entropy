@@ -277,9 +277,6 @@ pub struct EntropyConfig {
     /// Named local or cloud API profiles (`[profiles.<name>]`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub profiles: BTreeMap<String, ProfileConfig>,
-    /// Optional cross-process shared MCP broker (`entropy --mcp-broker`, opt-in).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mcp_shared_broker: Option<bool>,
     /// Named stdio and Streamable HTTP (+ optional OAuth) MCP servers (`[mcp.<name>]`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mcp: BTreeMap<String, McpServerConfig>,
@@ -375,7 +372,6 @@ impl std::fmt::Debug for EntropyConfig {
             web_fetch,
             web_search,
             profiles,
-            mcp_shared_broker,
             mcp,
             lsp,
             tools,
@@ -450,7 +446,6 @@ impl std::fmt::Debug for EntropyConfig {
             .field("web_fetch", web_fetch)
             .field("web_search", web_search)
             .field("profiles", profiles)
-            .field("mcp_shared_broker", mcp_shared_broker)
             .field("mcp", mcp)
             .field("lsp", lsp)
             .field("tools", tools)
@@ -546,7 +541,6 @@ const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "web_fetch",
     "web_search",
     "profiles",
-    "mcp_shared_broker",
     "mcp",
     "lsp",
     "tools",
@@ -1267,14 +1261,6 @@ impl EntropyConfig {
             .filter(|s| !s.is_empty())
         {
             sensitive.push(format!("worktree_setup_command = \"{cmd}\""));
-        }
-
-        match self.mcp_shared_broker {
-            Some(true) => sensitive.push(
-                "mcp_shared_broker = true (connects to cross-process local MCP broker socket)".into(),
-            ),
-            Some(false) => safe.mcp_shared_broker = Some(false),
-            None => {}
         }
 
         // MCP servers (stdio command execution or remote HTTP with headers/bearer/OAuth).
@@ -2145,9 +2131,6 @@ impl EntropyConfig {
         self.web_search.merge(other.web_search);
         for (k, v) in other.profiles {
             self.profiles.insert(k, v);
-        }
-        if other.mcp_shared_broker.is_some() {
-            self.mcp_shared_broker = other.mcp_shared_broker;
         }
         for (k, v) in other.mcp {
             self.mcp.insert(k, v);

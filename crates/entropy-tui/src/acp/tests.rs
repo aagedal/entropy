@@ -3133,6 +3133,18 @@ async fn acp_stale_prompt_finished_after_close_and_reopen_does_not_clobber_activ
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 
+    // The reopen must wait for Prompt #1 to finish stopping: its `session/load` reply (id=12)
+    // comes after Prompt #1's reply (id=10), so the two turns never save the chat concurrently.
+    {
+        let frames = read_emitted_json(&out_buf);
+        let pos = |want: i64| frames.iter().position(|m| m.get("id") == Some(&json!(want)));
+        let (p1_done, reloaded) = (pos(10), pos(12));
+        assert!(
+            p1_done.is_some() && reloaded.is_some() && p1_done < reloaded,
+            "session/load must be answered after the stopping turn finishes: {frames:?}"
+        );
+    }
+
     // Attempt a concurrent Prompt #3 (id=30) while Prompt #2 is still running: if stale
     // PromptFinished had cleared `sess.active_prompt = None`, Prompt #3 would erroneously start
     // instead of failing with an "already running" error!

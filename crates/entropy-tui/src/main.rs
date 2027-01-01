@@ -497,10 +497,6 @@ struct Cli {
     #[arg(long = "automation", value_name = "NAME", conflicts_with_all = ["prompt", "rpc", "acp"])]
     automation: Option<String>,
 
-    /// Run the cross-process shared local MCP broker daemon (`0600` Unix socket) and exit on signal.
-    #[arg(long = "mcp-broker")]
-    mcp_broker: bool,
-
     /// Accessible / screen-reader mode (disables decorative animations and rounded borders).
     #[arg(long)]
     accessible: bool,
@@ -791,21 +787,6 @@ async fn main() -> anyhow::Result<()> {
     let (raw_workspace_root, missing_dir_notice) =
         resolve_cli_workspace_root(cli.dir.as_deref(), cli.session.is_some())?;
     let trust_store_path = WorkspaceTrustStore::default_path();
-
-    if cli.mcp_broker {
-        let sock = entropy::mcp::default_broker_socket_path()
-            .ok_or_else(|| anyhow::anyhow!("Could not determine MCP broker socket path"))?;
-        let token_path = entropy::mcp::default_broker_token_path()
-            .ok_or_else(|| anyhow::anyhow!("Could not determine MCP broker token path"))?;
-        let token = entropy::mcp::load_or_create_broker_token(&token_path)?;
-        eprintln!("Entropy MCP broker listening on {}", sock.display());
-        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-        tokio::spawn(async move {
-            let _ = tokio::signal::ctrl_c().await;
-            let _ = stop_tx.send(true);
-        });
-        return entropy::mcp::run_mcp_broker(sock, token, stop_rx).await;
-    }
 
     if cli.list_automations {
         let loaded = EntropyConfig::load_with_trust(

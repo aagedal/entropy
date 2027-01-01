@@ -783,6 +783,7 @@ fn sensitive_targets_resolves_custom_credential_env_overrides_outside_workspace(
 
     let env_map = std::collections::HashMap::from([
         ("XDG_CONFIG_HOME", "/opt/xdg-cfg"),
+        ("XDG_DATA_HOME", "/opt/xdg-data"),
         ("CARGO_HOME", "/opt/custom-cargo"),
         ("GNUPGHOME", "/opt/custom-gnupg"),
         ("DOCKER_CONFIG", "/opt/custom-docker"),
@@ -802,6 +803,7 @@ fn sensitive_targets_resolves_custom_credential_env_overrides_outside_workspace(
         "/opt/xdg-cfg/entropy",
         "/opt/xdg-cfg/gh",
         "/opt/xdg-cfg/gcloud",
+        "/opt/xdg-data/agentsuperviser/keys",
         "/opt/custom-cargo/credentials",
         "/opt/custom-cargo/credentials.toml",
         "/opt/custom-gnupg",
@@ -814,6 +816,16 @@ fn sensitive_targets_resolves_custom_credential_env_overrides_outside_workspace(
         assert!(
             targets.contains(&PathBuf::from(expected)),
             "expected custom credential override `{expected}` in sensitive_targets: {targets:?}"
+        );
+    }
+
+    for default_target in [
+        "/Users/dev/.local/share/agentsuperviser/keys",
+        "/Users/dev/Library/Application Support/me.aagedal.AgentSuperviser/keys",
+    ] {
+        assert!(
+            targets.contains(&PathBuf::from(default_target)),
+            "expected Agent Superviser key dir `{default_target}` in sensitive_targets: {targets:?}"
         );
     }
 

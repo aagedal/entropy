@@ -5,11 +5,12 @@ All notable changes to Entropy are documented in this file.
 ## [Unreleased]
 
 ### Security
+- Sandboxed commands can no longer read Agent Superviser's local API key (`~/.local/share/agentsuperviser/keys`, or the matching folder on macOS), which Entropy reads to connect to it.
 - The agent can no longer edit files inside `.git` (repository config, hooks) with `write`, `edit` or `apply_patch`. Git config can run commands, and `git status`/`git diff` run without asking, so such edits now need a shell command you approve.
 - Agent shell commands run with git's `safe.bareRepository=explicit`, so git won't treat a look-alike repository the agent wrote as plain files as real. Use `--git-dir` to work with a bare repository.
 - Commands with unquoted globs (`rg KEY *`) now ask first when the glob could reach a symlink pointing outside the project, the same as naming that symlink directly.
 - With `hidden_paths` set and the sandbox on, `git log -p`, `git show`, `git diff --cached` and similar now ask first, because they can print a hidden file that was committed or staged.
-- The shared MCP broker (`entropy --mcp-broker`) now requires a secret from `~/.config/entropy/mcp-broker.token`. Before, a sandboxed shell command could connect to its socket and have it start any program outside the sandbox.
+- Removed the shared MCP broker (`entropy --mcp-broker` and the `mcp_shared_broker` setting). Nothing in Entropy connected to it, and a sandboxed command could use its socket to start programs outside the sandbox.
 - In Plan mode, Entropy refuses edit, delete, move and run requests from external ACP agents, even with `approvals = "never"`. Before, an agent that didn't support a `plan` mode got them approved automatically.
 
 ### Fixes
@@ -18,6 +19,7 @@ All notable changes to Entropy are documented in this file.
 - Remote (SSH) commands that print more than 8 MiB report their real exit code, and oversized remote files say so instead of showing an empty error.
 - One MCP server with a very large tool list no longer erases the offline tool cache for all your other servers.
 - A failing `worktree_setup_command` that leaves a background job running now shows its output in the error.
+- ACP: reopening a session (`session/load`, `session/resume`) right after closing it now waits for the closed session's turn to finish stopping, so the two turns can't overwrite each other's chat or checkpoints.
 - If one file in an `apply_patch` fails to write (permissions, full disk), the files it already changed are put back, as intended. Before, they stayed changed.
 - `/undo` no longer silently skips changes made by shell commands when Entropy couldn't snapshot the repository at the end of the turn (for example, after a command left a file it can't read). If the problem is still there, `/undo` now stops with an error instead.
 - An `edit` whose `old_string` matches millions of times (a single character in a large file) no longer uses hundreds of MB just to report the ambiguity.
