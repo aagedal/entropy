@@ -6038,3 +6038,193 @@ async fn run_turn_unknown_tool_error_lists_offered_tools() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn plan_mode_keeps_tool_list_identical_and_refuses_side_effects_before_approval() {
+    struct RecordingSubagent {
+        ran: Arc<Mutex<Vec<String>>>,
+    }
+    impl SubagentHandler for RecordingSubagent {
+        fn run(
+            &self,
+            _chat_id: String,
+            call: ToolCall,
+            _cancel: watch::Receiver<bool>,
+        ) -> Pin<Box<dyn Future<Output = String> + Send + '_>> {
+            self.ran.lock().unwrap().push(call.id.clone());
+            Box::pin(async move { format!("sub:{}", call.id) })
+        }
+    }
+    struct FlaggedTool {
+        name: &'static str,
+        safe: bool,
+        ran: Arc<Mutex<Vec<String>>>,
+    }
+    impl ToolProvider for FlaggedTool {
+        fn definitions(&self) -> Vec<Value> {
+            vec![json!({
+                "type": "function",
+                "function": {"name": self.name, "parameters": {"type": "object", "properties": {}}}
+            })]
+        }
+        fn handles(&self, name: &str) -> bool {
+            name == self.name
+        }
+        fn needs_approval(&self, _name: &str, _policy: ApprovalPolicy) -> bool {
+            false
+        }
+        fn replay_policy(&self, _name: &str) -> crate::tools::ReplayPolicy {
+            if self.safe {
+                crate::tools::ReplayPolicy::Safe
+            } else {
+                crate::tools::ReplayPolicy::Unsafe
+            }
+        }
+        fn run(
+            &self,
+            name: &str,
+            _arguments: &str,
+            _cancel: watch::Receiver<bool>,
+            _on_output: Option<OutputCallback>,
+        ) -> Pin<Box<dyn Future<Output = String> + Send + '_>> {
+            self.ran.lock().unwrap().push(name.to_string());
+            let out = format!("ran:{name}");
+            Box::pin(async move { out })
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-plan-stable-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("note.txt"), "original\n").unwrap();
+    let runner: Arc<dyn crate::tools::CommandRunner> =
+        Arc::new(crate::LocalShellRunner::new(&dir));
+    let folders = [crate::tools::WorkspaceFolder {
+        path: dir.clone(),
+        writable: true,
+    }];
+    let provider_runs = Arc::new(Mutex::new(Vec::new()));
+    let subagent_runs = Arc::new(Mutex::new(Vec::new()));
+    let make_cfg = |url: &str, plan: bool| {
+        let ws = Workspace::new(&folders, Some(runner.clone()), true)
+            .unwrap()
+            .with_plan_mode(plan);
+        let custom = crate::tools::CustomToolRegistry::new(
+            vec![crate::config::CustomToolConfig {
+                name: "lint".into(),
+                description: "Lint".into(),
+                command: "touch custom_ran.txt".into(),
+                parameters: None,
+                read_only: true,
+            }],
+            runner.clone(),
+        );
+        TurnConfig::new(
+            ChatStore::at(dir.join("chats")),
+            ModelEndpoint::new(url, "", "test", 32_768),
+            "sys",
+            ws,
+        )
+        .with_approvals(ApprovalPolicy::Never)
+        .with_subagents(Arc::new(RecordingSubagent {
+            ran: subagent_runs.clone(),
+        }))
+        .with_extra_tool(Arc::new(FlaggedTool {
+            name: "mcp__demo__deploy",
+            safe: false,
+            ran: provider_runs.clone(),
+        }))
+        .with_extra_tool(Arc::new(FlaggedTool {
+            name: "mcp__demo__lookup",
+            safe: true,
+            ran: provider_runs.clone(),
+        }))
+        .with_extra_tool(Arc::new(custom))
+        .with_max_steps(4)
+    };
+
+    // Plan <-> Build must not change a single byte of the tools array.
+    let tools_json = |plan: bool| {
+        serde_json::to_string(&make_cfg("http://127.0.0.1:9/v1", plan).tool_definitions()).unwrap()
+    };
+    let plan_tools = tools_json(true);
+    assert_eq!(plan_tools, tools_json(false));
+    for name in ["edit", "write", "bash", "subagent", "mcp__demo__deploy", "lint"] {
+        assert!(
+            plan_tools.contains(&format!("\"name\":\"{name}\"")),
+            "{name} missing from {plan_tools}"
+        );
+    }
+
+    let calls = [
+        ("c_edit", "edit", json!({"path": "note.txt", "old_string": "original", "new_string": "changed"})),
+        ("c_bash", "bash", json!({"command": "touch bash_ran.txt"})),
+        ("c_deploy", "mcp__demo__deploy", json!({})),
+        ("c_lint", "lint", json!({})),
+        ("c_wt", "subagent", json!({"mode": "worktree", "prompt": "edit it"})),
+        ("c_verify", "subagent", json!({"mode": "verify", "prompt": "run tests"})),
+        ("c_ro", "subagent", json!({"prompt": "look around"})),
+        ("c_lookup", "mcp__demo__lookup", json!({})),
+        ("c_read", "read", json!({"path": "note.txt"})),
+    ];
+    let tool_calls: Vec<Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(i, (id, name, args))| {
+            json!({"index": i, "id": id, "function": {"name": name, "arguments": args.to_string()}})
+        })
+        .collect();
+    let step1 = format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        json!({"choices": [{"delta": {"tool_calls": tool_calls}, "finish_reason": "tool_calls"}]})
+    );
+    let step2 = "data: {\"choices\":[{\"delta\":{\"content\":\"Planned.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string();
+    let url = spawn_engine_mock_sse(vec![step1, step2]).await;
+
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p1");
+    chat.messages.push(json!({"role": "user", "content": "plan it"}));
+    store.save(&mut chat).unwrap();
+    let sessions = SessionManager::new();
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    run_turn(
+        &sessions,
+        Arc::new(NoopSink),
+        make_cfg(&url, true),
+        &mut chat,
+        stopped,
+        steer_rx,
+        follow_up_rx,
+    )
+    .await
+    .unwrap();
+    sessions.end_turn(&chat.id);
+
+    let result = |id: &str| -> String {
+        chat.messages
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == id)
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    for id in ["c_edit", "c_bash", "c_deploy", "c_lint", "c_wt", "c_verify"] {
+        assert!(result(id).contains("Plan mode"), "{id}: {}", result(id));
+    }
+    assert_eq!(result("c_ro"), "sub:c_ro");
+    assert_eq!(result("c_lookup"), "ran:mcp__demo__lookup");
+    assert!(result("c_read").contains("original"), "{}", result("c_read"));
+    assert_eq!(*subagent_runs.lock().unwrap(), vec!["c_ro".to_string()]);
+    assert_eq!(*provider_runs.lock().unwrap(), vec!["mcp__demo__lookup".to_string()]);
+    assert_eq!(std::fs::read_to_string(dir.join("note.txt")).unwrap(), "original\n");
+    assert!(!dir.join("bash_ran.txt").exists());
+    assert!(!dir.join("custom_ran.txt").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

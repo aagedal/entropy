@@ -355,6 +355,7 @@ pub(crate) async fn run_headless(
     config: EntropyConfig,
     approvals: ApprovalPolicy,
     capabilities: WorkspaceCapabilities,
+    plan_mode: bool,
     chat: Chat,
     prompt_text: String,
     images: Vec<ImageAttachment>,
@@ -372,6 +373,7 @@ pub(crate) async fn run_headless(
         config,
         approvals,
         capabilities,
+        plan_mode,
         chat,
         prompt_text,
         images,
@@ -392,6 +394,7 @@ pub(crate) async fn run_headless_with_jsonl_sink(
     config: EntropyConfig,
     approvals: ApprovalPolicy,
     capabilities: WorkspaceCapabilities,
+    plan_mode: bool,
     mut chat: Chat,
     mut prompt_text: String,
     images: Vec<ImageAttachment>,
@@ -452,13 +455,18 @@ pub(crate) async fn run_headless_with_jsonl_sink(
     let sandbox = config.sandbox_mode().unwrap_or(SandboxMode::Off);
     let active_model =
         (!connection.model.trim().is_empty()).then_some(connection.model.as_str());
-    let in_plan = !capabilities.edits && !capabilities.bash;
+    // `--plan` keeps the Build toolset (so a session's tool list matches across `--plan` and
+    // Build runs and prompt caches survive) and refuses side effects at call time. Fixed
+    // read-only runs (`--no-edits --no-bash`) and bash-only bases narrow to read-only tools.
+    let read_only_caps = !capabilities.edits && !capabilities.bash;
+    let plan_mode = plan_mode || read_only_caps;
     let base_toolset = config.effective_toolset(connection.profile.as_deref(), active_model);
-    let mut effective_toolset = if in_plan {
-        base_toolset.for_plan_mode()
-    } else {
-        base_toolset
-    };
+    let mut effective_toolset =
+        if plan_mode && (read_only_caps || base_toolset.is_bash_only()) {
+            base_toolset.for_plan_mode()
+        } else {
+            base_toolset
+        };
     if !capabilities.edits {
         effective_toolset.write = false;
         effective_toolset.edit = false;
@@ -472,7 +480,7 @@ pub(crate) async fn run_headless_with_jsonl_sink(
         effective_toolset.swarm = false;
     }
     let minimal_context =
-        effective_toolset.is_bash_only() && capabilities.bash && capabilities.edits;
+        effective_toolset.is_bash_only() && capabilities.bash && capabilities.edits && !plan_mode;
     let sessions = Arc::new(SessionManager::new());
     let interrupted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (startup_cancel_tx, mut startup_cancel_rx) = tokio::sync::watch::channel(false);
@@ -636,6 +644,7 @@ pub(crate) async fn run_headless_with_jsonl_sink(
             toolset: Some(effective_toolset),
             chat_id: Some(chat.id.clone()),
             spend: Some(spend.clone()),
+            plan_mode,
         },
     ) {
         Ok(c) => c,

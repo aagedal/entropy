@@ -6,7 +6,7 @@
 
 ## Modes & Controls
 
-- **Build vs. Plan mode** (`Shift+Tab`, `/plan`, `/build`): Plan mode disables file edits and shell execution for safe exploration and architecture design. Optionally pin separate profiles per mode via `[modes]` in `config.toml`.
+- **Build vs. Plan mode** (`Shift+Tab`, `/plan`, `/build`): Plan mode disables file edits and shell execution for safe exploration and architecture design. The tool list sent to the model doesn't change (so prompt caches survive the switch); edits, commands and other side-effecting calls are refused instead. Optionally pin separate profiles per mode via `[modes]` in `config.toml`.
 - **Minimal Context mode** (`/minimal`, `--minimal`): Opt-in single-tool (`bash`-only) mode with catastrophic and recursive `rm` safety guards intact.
 - **Autonomous Goal mode** (`/goal <objective>`): Persisted 250-step autonomous loop with completion/blocked verification nudges (`/goal status`, `/goal clear`). Pair it with a spending cap (`[budget] session_usd`, `--max-cost`, or `/budget <usd>`) on cloud profiles; the loop stops cleanly at the next step once the cap is reached.
 - **Lightweight Persistent mode** (`/persistent [on|off]`, `--persistent`): Verifies file edits with real build/test checks before stopping a turn.

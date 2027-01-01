@@ -145,7 +145,7 @@ pub(super) fn draw_tools_overlay(
         Line::from(Span::styled(note, Style::default().fg(c_warn())))
     } else if state.plan_mode {
         Line::from(Span::styled(
-            "  Plan mode active (read-only). Applying edits/bash will switch back to Build mode.",
+            "  Plan mode active: edit/bash and side-effecting tools stay listed but are refused until Build mode.",
             Style::default().fg(c_muted()),
         ))
     } else {

@@ -445,6 +445,7 @@ where
     sync_rpc_mcp_manager(
         &cfg,
         plan_mode,
+        rpc_turn_capabilities(&cfg, plan_mode, build_capabilities),
         &mut mcp_active_configs,
         &mut mcp_manager,
         &mut mcp_pending,
@@ -704,13 +705,14 @@ where
                             &cfg.workspace_root,
                             &cfg.config,
                             cfg.sandbox,
-                            cfg.capabilities.bash,
+                            rpc_turn_capabilities(&cfg, plan_mode, build_capabilities).bash,
                         );
                         match spawn_rpc_turn(
                             &project_name,
                             &project_id,
                             &cfg,
                             plan_mode,
+                            rpc_turn_capabilities(&cfg, plan_mode, build_capabilities),
                             post_edit_check.as_deref(),
                             mcp_manager.clone(),
                             mcp_pending.clone(),
@@ -803,13 +805,14 @@ where
                             &cfg.workspace_root,
                             &cfg.config,
                             cfg.sandbox,
-                            cfg.capabilities.bash,
+                            rpc_turn_capabilities(&cfg, plan_mode, build_capabilities).bash,
                         );
                         match spawn_rpc_turn(
                             &project_name,
                             &project_id,
                             &cfg,
                             plan_mode,
+                            rpc_turn_capabilities(&cfg, plan_mode, build_capabilities),
                             post_edit_check.as_deref(),
                             mcp_manager.clone(),
                             mcp_pending.clone(),
@@ -1566,6 +1569,7 @@ where
                                 sync_rpc_mcp_manager(
                                     &cfg,
                                     plan_mode,
+                                    rpc_turn_capabilities(&cfg, plan_mode, build_capabilities),
                                     &mut mcp_active_configs,
                                     &mut mcp_manager,
                                     &mut mcp_pending,
@@ -1598,6 +1602,7 @@ where
                                 sync_rpc_mcp_manager(
                                     &cfg,
                                     plan_mode,
+                                    rpc_turn_capabilities(&cfg, plan_mode, build_capabilities),
                                     &mut mcp_active_configs,
                                     &mut mcp_manager,
                                     &mut mcp_pending,
@@ -1655,6 +1660,7 @@ where
                         sync_rpc_mcp_manager(
                             &cfg,
                             plan_mode,
+                            rpc_turn_capabilities(&cfg, plan_mode, build_capabilities),
                             &mut mcp_active_configs,
                             &mut mcp_manager,
                             &mut mcp_pending,
@@ -1725,6 +1731,7 @@ where
                         sync_rpc_mcp_manager(
                             &cfg,
                             plan_mode,
+                            rpc_turn_capabilities(&cfg, plan_mode, build_capabilities),
                             &mut mcp_active_configs,
                             &mut mcp_manager,
                             &mut mcp_pending,
@@ -2214,6 +2221,7 @@ fn spawn_rpc_turn(
     project_id: &str,
     cfg: &RpcConfig,
     plan_mode: bool,
+    turn_caps: WorkspaceCapabilities,
     post_edit_check: Option<&str>,
     mcp: Option<Arc<McpManager>>,
     pending_mcp: Option<Arc<entropy::PendingMcpProvider>>,
@@ -2234,9 +2242,9 @@ fn spawn_rpc_turn(
     ));
     let git_checkpoints_enabled = cfg.config.git_checkpoints_enabled();
     let workspace_root_for_ckpt = cfg.workspace_root.clone();
-    let eff_toolset = rpc_effective_toolset(cfg, plan_mode);
+    let eff_toolset = rpc_toolset_for(cfg, turn_caps, plan_mode);
     let minimal_context =
-        cfg.capabilities.bash && cfg.capabilities.edits && eff_toolset.is_bash_only();
+        !plan_mode && turn_caps.bash && turn_caps.edits && eff_toolset.is_bash_only();
     let discovered_skills = if minimal_context {
         Vec::new()
     } else {
@@ -2268,6 +2276,7 @@ fn spawn_rpc_turn(
         toolset: Some(eff_toolset),
         chat_id: Some(chat.id.clone()),
         spend: Some(spend),
+        plan_mode,
     };
     let mut turn_cfg = match crate::build_turn_config_with_host(
         project_name,
@@ -2282,7 +2291,7 @@ fn spawn_rpc_turn(
         &discovered_skills,
         cfg.approvals,
         cfg.sandbox,
-        cfg.capabilities,
+        turn_caps,
         Some(sessions.clone()),
         Some(checkpoint.clone()),
         None,
@@ -2364,25 +2373,55 @@ fn spawn_rpc_turn(
     Ok(())
 }
 
+/// Capabilities RPC turns are built with. Plan mode keeps the Build capabilities so the tool
+/// list stays byte-identical across `set_mode` switches (prompt caches survive) and the turn
+/// refuses edits, commands and side-effecting calls at call time. `cfg.capabilities` keeps the
+/// effective (read-only) view reported to clients and used to gate RPC commands.
+fn rpc_turn_capabilities(
+    cfg: &RpcConfig,
+    plan_mode: bool,
+    build_capabilities: WorkspaceCapabilities,
+) -> WorkspaceCapabilities {
+    if plan_mode {
+        WorkspaceCapabilities {
+            edits: build_capabilities.edits,
+            bash: build_capabilities.bash,
+            subagents: cfg.capabilities.subagents,
+        }
+    } else {
+        cfg.capabilities
+    }
+}
+
 fn rpc_effective_toolset(cfg: &RpcConfig, plan_mode: bool) -> entropy::ToolSet {
+    rpc_toolset_for(cfg, cfg.capabilities, plan_mode)
+}
+
+/// Toolset for a turn built with `caps`. In Plan mode the base toolset is kept (calls are refused
+/// at call time) unless it is bash-only or `caps` is fixed read-only, which narrow to read-only.
+fn rpc_toolset_for(
+    cfg: &RpcConfig,
+    caps: WorkspaceCapabilities,
+    plan_mode: bool,
+) -> entropy::ToolSet {
     let model = (!cfg.connection.model.trim().is_empty()).then_some(cfg.connection.model.as_str());
     let base = cfg
         .config
         .effective_toolset(cfg.connection.profile.as_deref(), model);
-    let mut ts = if plan_mode {
+    let mut ts = if plan_mode && (base.is_bash_only() || (!caps.edits && !caps.bash)) {
         base.for_plan_mode()
     } else {
         base
     };
-    if !cfg.capabilities.edits {
+    if !caps.edits {
         ts.write = false;
         ts.edit = false;
         ts.apply_patch = false;
     }
-    if !cfg.capabilities.bash {
+    if !caps.bash {
         ts.bash = false;
     }
-    if !cfg.capabilities.subagents {
+    if !caps.subagents {
         ts.subagent = false;
         ts.swarm = false;
     }
@@ -2396,21 +2435,25 @@ fn rpc_minimal_context(cfg: &RpcConfig, plan_mode: bool) -> bool {
         && rpc_effective_toolset(cfg, false).is_bash_only()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sync_rpc_mcp_manager(
     cfg: &RpcConfig,
     plan_mode: bool,
+    turn_caps: WorkspaceCapabilities,
     active_configs: &mut std::collections::BTreeMap<String, entropy::McpServerConfig>,
     mcp_manager: &mut Option<Arc<McpManager>>,
     mcp_pending: &mut Option<Arc<entropy::PendingMcpProvider>>,
     mcp_sync_gen: &Arc<AtomicU64>,
     internal_tx: &mpsc::UnboundedSender<InternalEvent>,
 ) {
-    let eff_toolset = rpc_effective_toolset(cfg, plan_mode);
+    // Turns use the Build capabilities even in Plan mode (see `rpc_turn_capabilities`), so MCP
+    // stays connected across Plan <-> Build; side-effecting MCP calls are refused at call time.
+    let eff_toolset = rpc_toolset_for(cfg, turn_caps, plan_mode);
     let minimal_context = rpc_minimal_context(cfg, plan_mode);
     let next = if minimal_context || !eff_toolset.mcp {
         std::collections::BTreeMap::new()
     } else {
-        crate::filter_allowed_mcp_servers(&cfg.config.mcp, cfg.capabilities, cfg.sandbox)
+        crate::filter_allowed_mcp_servers(&cfg.config.mcp, turn_caps, cfg.sandbox)
     };
     if next == *active_configs {
         return;

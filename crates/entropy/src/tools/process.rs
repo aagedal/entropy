@@ -343,6 +343,15 @@ pub trait ToolProvider: Send + Sync {
     fn replay_policy_for_args(&self, name: &str, _arguments: &str) -> ReplayPolicy {
         self.replay_policy(name)
     }
+    /// Plan-mode guard: returns the refusal for a call that may have side effects, or `None` when
+    /// it is read-only. Plan mode keeps provider schemas listed (so Plan ↔ Build never changes the
+    /// tool list) and refuses these calls before approval. Defaults to refusing every call that
+    /// isn't [`ReplayPolicy::Safe`], so only known read-only tools run in Plan mode.
+    fn plan_mode_refusal(&self, name: &str, arguments: &str) -> Option<String> {
+        (self.replay_policy_for_args(name, arguments) != ReplayPolicy::Safe).then(|| {
+            format!("Error: `{name}` is disabled in Plan mode; describe the intended call instead.")
+        })
+    }
     /// Executes the tool call and returns its output string.
     fn run(
         &self,
@@ -441,6 +450,14 @@ impl ToolProvider for CustomToolRegistry {
         } else {
             ReplayPolicy::Unsafe
         }
+    }
+
+    /// Custom tools are shell commands, so Plan mode refuses them even when declared `read_only`
+    /// (that flag is the config author's claim, not something Entropy can verify).
+    fn plan_mode_refusal(&self, name: &str, _arguments: &str) -> Option<String> {
+        Some(format!(
+            "Error: custom tool `{name}` runs a shell command and is disabled in Plan mode; suggest the call instead."
+        ))
     }
 
     fn run(

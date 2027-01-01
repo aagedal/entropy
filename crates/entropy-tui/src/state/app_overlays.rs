@@ -998,7 +998,8 @@ impl AppState {
         out
     }
 
-    /// Toggles read-only Plan mode (disables `edit`/`write`/`bash` tools and shrinks tool schema tokens).
+    /// Toggles read-only Plan mode. The turn keeps the Build tool list (cache-stable) and refuses
+    /// `edit`/`write`/`bash` and other side-effecting calls at call time.
     /// Returns `CommandAction::McpReconnect` when configured MCP servers should be re-filtered.
     pub fn toggle_plan_mode(&mut self) -> CommandAction {
         if self.plan_mode && !self.build_capabilities.edits && !self.build_capabilities.bash {
@@ -1008,8 +1009,8 @@ impl AppState {
             );
             return CommandAction::None;
         }
-        let prev_edits = self.capabilities.edits;
-        let prev_bash = self.capabilities.bash;
+        let prev_turn_caps = self.turn_capabilities();
+        let prev_minimal = self.minimal_context;
         self.plan_mode = !self.plan_mode;
         if self.plan_mode {
             let exited_minimal = if self.minimal_context {
@@ -1043,7 +1044,7 @@ impl AppState {
                 Some(entropy::ExternalHarnessKind::Acp) => {
                     "requests ACP `plan` mode best-effort; enforcement depends on the external agent"
                 }
-                None => "read-only: `read`, `glob`, `grep`, `subagent`; fewer schema tokens",
+                None => "read-only: edits, commands and side-effecting tools are refused; tool list unchanged",
             };
             self.push_notice(
                 format!(
@@ -1088,8 +1089,13 @@ impl AppState {
         }
         .map(str::trim)
         .filter(|s| !s.is_empty());
+        // Plan mode keeps the Build capabilities for the turn, so MCP servers stay connected (their
+        // tools stay listed and side-effecting calls are refused) unless minimal mode changed.
+        let turn_caps = self.turn_capabilities();
         let reconnect_mcp = !self.config.mcp.is_empty()
-            && (prev_edits != self.capabilities.edits || prev_bash != self.capabilities.bash);
+            && (prev_turn_caps.edits != turn_caps.edits
+                || prev_turn_caps.bash != turn_caps.bash
+                || prev_minimal != self.minimal_context);
         if let Some(prof_name) = target_profile
             && self.connection.profile.as_deref() != Some(prof_name)
         {
@@ -1114,7 +1120,9 @@ impl AppState {
                 format!("{mode_name} mode pinned to profile `{prof_name}` — switching…"),
                 false,
             );
-            return if reconnect_mcp {
+            // A pinned profile may resolve a different toolset (e.g. `mcp` on/off), so re-filter
+            // MCP servers alongside the connection switch.
+            return if reconnect_mcp || !self.config.mcp.is_empty() {
                 CommandAction::ConnectAndMcpReconnect(spec)
             } else {
                 CommandAction::Connect(spec)
@@ -1220,24 +1228,53 @@ impl AppState {
         self.set_toast("Minimal context OFF");
     }
 
+    /// Capabilities the engine is built with. Plan mode keeps the Build capabilities so the tool
+    /// list sent to the model stays byte-identical across Plan ↔ Build (prompt caches survive the
+    /// toggle); the turn then refuses edits, commands and side-effecting calls at call time.
+    /// `self.capabilities` keeps the effective (read-only) view for UI and command gating.
+    pub fn turn_capabilities(&self) -> crate::WorkspaceCapabilities {
+        if self.plan_mode {
+            crate::WorkspaceCapabilities {
+                edits: self.build_capabilities.edits,
+                bash: self.build_capabilities.bash,
+                subagents: self.capabilities.subagents,
+            }
+        } else {
+            self.capabilities
+        }
+    }
+
+    /// Toolset offered in Plan mode for a Build-mode `base`: unchanged (side effects are refused
+    /// at call time), except bash-only bases and fixed read-only sessions (`--no-edits --no-bash`)
+    /// which narrow to read-only tools since nothing else could ever run.
+    pub(crate) fn plan_toolset(&self, base: entropy::ToolSet) -> entropy::ToolSet {
+        let caps = self.turn_capabilities();
+        if base.is_bash_only() || (!caps.edits && !caps.bash) {
+            base.for_plan_mode()
+        } else {
+            base
+        }
+    }
+
     /// Returns the effective [`entropy::ToolSet`] after enforcing Plan mode and hard capability bounds.
     pub fn effective_toolset(&self) -> entropy::ToolSet {
+        let caps = self.turn_capabilities();
         let mut ts = if self.plan_mode {
-            self.toolset.for_plan_mode()
-        } else if self.minimal_context && self.capabilities.bash && self.capabilities.edits {
+            self.plan_toolset(self.toolset)
+        } else if self.minimal_context && caps.bash && caps.edits {
             entropy::ToolSet::from_preset(entropy::ToolPreset::Minimal)
         } else {
             self.toolset
         };
-        if !self.capabilities.edits {
+        if !caps.edits {
             ts.write = false;
             ts.edit = false;
             ts.apply_patch = false;
         }
-        if !self.capabilities.bash {
+        if !caps.bash {
             ts.bash = false;
         }
-        if !self.capabilities.subagents {
+        if !caps.subagents {
             ts.subagent = false;
             ts.swarm = false;
         }
@@ -1704,10 +1741,6 @@ impl AppState {
                 }
             }
         }
-        if self.plan_mode && !next.is_read_only() {
-            self.plan_mode = false;
-            self.capabilities = self.build_capabilities;
-        }
         self.toolset = next;
         self.toolset_user_override = true;
         self.saved_toolset_before_minimal = None;
@@ -2026,8 +2059,17 @@ impl AppState {
                         .effective_toolset(conn.profile.as_deref(), active_model)
                 }
             };
-            let mut ts = base.for_plan_mode();
-            if !self.capabilities.subagents {
+            let caps = self.turn_capabilities();
+            let mut ts = self.plan_toolset(base);
+            if !caps.edits {
+                ts.write = false;
+                ts.edit = false;
+                ts.apply_patch = false;
+            }
+            if !caps.bash {
+                ts.bash = false;
+            }
+            if !caps.subagents {
                 ts.subagent = false;
                 ts.swarm = false;
             }

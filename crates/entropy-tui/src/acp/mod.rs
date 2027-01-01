@@ -1530,8 +1530,11 @@ pub(super) async fn spawn_acp_turn(
     } else {
         CheckpointRecorder::new(turn_index, checkpoint_label)
     });
+    let in_plan = sess.mode == "plan";
+    let turn_caps = acp_turn_capabilities(sess);
+    let turn_toolset = acp_effective_toolset(&sess.config, &sess.connection, turn_caps, in_plan);
     let use_acp_terminal =
-        sess.client_caps.terminal && sess.sandbox == SandboxMode::Off && sess.capabilities.bash;
+        sess.client_caps.terminal && sess.sandbox == SandboxMode::Off && turn_caps.bash;
     let host_overrides = crate::TurnHostOverrides {
         host_fs: (sess.client_caps.fs_read_text_file || sess.client_caps.fs_write_text_file)
             .then(|| {
@@ -1556,7 +1559,7 @@ pub(super) async fn spawn_acp_turn(
                 next_client_req_id.clone(),
                 sess.transport_closed.clone(),
             )) as Arc<dyn entropy::CommandRunner>)
-        } else if sess.config.persistent_shell == Some(true) && sess.capabilities.bash {
+        } else if sess.config.persistent_shell == Some(true) && turn_caps.bash {
             let runner = if let Some((mode, r)) = &sess.persistent_runner
                 && *mode == sess.sandbox
             {
@@ -1575,23 +1578,14 @@ pub(super) async fn spawn_acp_turn(
         workspace_trusted: sess.workspace_trusted,
         goal: sess.chat.goal.clone(),
         pending_mcp: sess.mcp_pending.clone(),
-        minimal_context: {
-            let ts = acp_effective_toolset(
-                &sess.config,
-                &sess.connection,
-                sess.capabilities,
-                sess.mode == "plan",
-            );
-            ts.is_bash_only() && sess.capabilities.bash && sess.capabilities.edits
-        },
-        toolset: Some(acp_effective_toolset(
-            &sess.config,
-            &sess.connection,
-            sess.capabilities,
-            sess.mode == "plan",
-        )),
+        minimal_context: !in_plan
+            && turn_toolset.is_bash_only()
+            && turn_caps.bash
+            && turn_caps.edits,
+        toolset: Some(turn_toolset),
         chat_id: Some(sess.chat.id.clone()),
         spend: Some(sess.spend.clone()),
+        plan_mode: in_plan,
     };
     let mut turn_cfg = match crate::build_turn_config_with_host(
         &sess.project_name,
@@ -1606,7 +1600,7 @@ pub(super) async fn spawn_acp_turn(
         &sess.skills,
         sess.approvals,
         sess.sandbox,
-        sess.capabilities,
+        turn_caps,
         Some(sessions_mgr.clone()),
         Some(checkpoint.clone()),
         None,
@@ -1779,6 +1773,25 @@ fn next_acp_mcp_seq() -> u64 {
     ACP_MCP_SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Capabilities a session's turns are built with. Plan mode keeps the Build capabilities so the
+/// tool list stays byte-identical across Plan ↔ Build (prompt caches survive the switch) and the
+/// turn refuses edits, commands and side-effecting calls at call time instead.
+/// `sess.capabilities` keeps the effective (read-only) view used to gate slash commands.
+pub(super) fn acp_turn_capabilities(sess: &AcpSession) -> WorkspaceCapabilities {
+    if sess.mode == "plan" {
+        WorkspaceCapabilities {
+            edits: sess.base_capabilities.edits,
+            bash: sess.base_capabilities.bash,
+            subagents: sess.capabilities.subagents,
+        }
+    } else {
+        sess.capabilities
+    }
+}
+
+/// Toolset for a turn built with `caps`. In Plan mode the base toolset is kept as-is (calls are
+/// refused at call time) unless it is bash-only or `caps` is fixed read-only, which narrow to
+/// read-only tools.
 pub(super) fn acp_effective_toolset(
     config: &EntropyConfig,
     connection: &Connection,
@@ -1787,7 +1800,7 @@ pub(super) fn acp_effective_toolset(
 ) -> entropy::ToolSet {
     let model = (!connection.model.trim().is_empty()).then_some(connection.model.as_str());
     let base = config.effective_toolset(connection.profile.as_deref(), model);
-    let mut ts = if in_plan {
+    let mut ts = if in_plan && (base.is_bash_only() || (!caps.edits && !caps.bash)) {
         base.for_plan_mode()
     } else {
         base
@@ -1812,16 +1825,16 @@ pub(super) fn refresh_acp_mcp(
     internal_tx: &mpsc::UnboundedSender<InternalEvent>,
 ) {
     let in_plan = sess.mode == "plan";
-    let eff_ts = acp_effective_toolset(&sess.config, &sess.connection, sess.capabilities, in_plan);
-    let minimal_context =
-        !in_plan && sess.capabilities.bash && sess.capabilities.edits && eff_ts.is_bash_only();
+    let caps = acp_turn_capabilities(sess);
+    let eff_ts = acp_effective_toolset(&sess.config, &sess.connection, caps, in_plan);
+    let minimal_context = !in_plan && caps.bash && caps.edits && eff_ts.is_bash_only();
     let next_allowed: BTreeMap<String, McpServerConfig> = if minimal_context || !eff_ts.mcp {
         BTreeMap::new()
     } else {
         sess.mcp_candidates
             .iter()
             .filter(|(_, srv)| {
-                acp_mcp_server_allowed(srv, in_plan, sess.capabilities.bash, sess.sandbox)
+                acp_mcp_server_allowed(srv, !caps.edits && !caps.bash, caps.bash, sess.sandbox)
             })
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
@@ -1864,13 +1877,16 @@ pub(super) fn refresh_acp_mcp(
     }
 }
 
+/// `read_only` is a fixed read-only session (no edits and no bash): MCP tools may have side
+/// effects, so none connect. Plan mode passes its Build capabilities and connects normally; its
+/// side-effecting MCP calls are refused at call time.
 fn acp_mcp_server_allowed(
     srv: &McpServerConfig,
-    in_plan: bool,
+    read_only: bool,
     bash_enabled: bool,
     sandbox: SandboxMode,
 ) -> bool {
-    if in_plan {
+    if read_only {
         return false;
     }
     if srv.is_http() {
@@ -2005,14 +2021,22 @@ fn build_acp_session(
             }
         }
     }
-    let initial_ts = acp_effective_toolset(&session_config, &connection, active_caps, in_plan);
-    let initial_minimal = !in_plan && active_caps.bash && active_caps.edits && initial_ts.is_bash_only();
+    // Turns (and therefore MCP) use the Build capabilities even in Plan mode; see
+    // `acp_turn_capabilities`.
+    let turn_caps = WorkspaceCapabilities {
+        subagents: active_caps.subagents,
+        ..cfg.capabilities
+    };
+    let initial_ts = acp_effective_toolset(&session_config, &connection, turn_caps, in_plan);
+    let initial_minimal =
+        !in_plan && turn_caps.bash && turn_caps.edits && initial_ts.is_bash_only();
+    let read_only_caps = !turn_caps.edits && !turn_caps.bash;
     let mcp_configs: BTreeMap<String, McpServerConfig> = if initial_minimal || !initial_ts.mcp {
         BTreeMap::new()
     } else {
         mcp_candidates
             .iter()
-            .filter(|(_, srv)| acp_mcp_server_allowed(srv, in_plan, active_caps.bash, sandbox))
+            .filter(|(_, srv)| acp_mcp_server_allowed(srv, read_only_caps, turn_caps.bash, sandbox))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
     };
