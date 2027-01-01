@@ -2280,7 +2280,8 @@ async fn acp_refresh_mcp_updates_active_configs_and_clears_manager_on_mode_and_s
         cli_overrides: crate::state::CliConfigOverrides::default(),
     };
 
-    // Starting in Plan mode preserves candidates while keeping active MCP configs empty.
+    // Plan mode keeps the Build capabilities for turns, so MCP servers connect as in Build
+    // (their tools stay listed; side-effecting calls are refused at call time).
     let mut sess = build_acp_session(
         chat,
         root.clone(),
@@ -2294,11 +2295,17 @@ async fn acp_refresh_mcp_updates_active_configs_and_clears_manager_on_mode_and_s
         &internal_tx,
     );
     assert_eq!(sess.mcp_candidates.len(), 2);
-    assert!(sess.mcp_active_configs.is_empty());
+    assert_eq!(sess.mcp_active_configs.len(), 2);
 
-    // Switching to Build with `sandbox = workspace-net` activates only the HTTP server and bumps seq.
-    let seq0 = sess.mcp_seq;
+    // Plan -> Build leaves MCP untouched (no reconnect, same tool list).
+    let seq_plan = sess.mcp_seq;
     assert!(apply_session_mode(&mut sess, "build"));
+    refresh_acp_mcp(&mut sess, &internal_tx);
+    assert_eq!(sess.mcp_seq, seq_plan);
+    assert_eq!(sess.mcp_active_configs.len(), 2);
+
+    // Switching to `sandbox = workspace-net` activates only the HTTP server and bumps seq.
+    let seq0 = sess.mcp_seq;
     sess.sandbox = SandboxMode::WorkspaceNet;
     refresh_acp_mcp(&mut sess, &internal_tx);
     assert!(sess.mcp_seq > seq0);
@@ -3544,4 +3551,148 @@ fn acp_init_expands_to_agents_md_prompt() {
     );
     assert!(improve.ends_with("## User focus\ntesting"), "{improve}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn acp_plan_mode_keeps_tools_byte_identical_and_refuses_side_effects() {
+    use crate::tests::{captured_tools, spawn_capturing_sse, sse_text, sse_tool_calls, tool_result};
+    let root = std::env::temp_dir().join(format!(
+        "entropy-acp-plan-stable-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("note.txt"), "original\n").unwrap();
+    let (base_url, captured) = spawn_capturing_sse(vec![
+        sse_tool_calls(&[
+            (
+                "c_edit",
+                "edit",
+                json!({"path": "note.txt", "old_string": "original", "new_string": "changed"}),
+            ),
+            ("c_bash", "bash", json!({"command": "touch bash_ran.txt"})),
+            ("c_lint", "lint", json!({})),
+        ]),
+        sse_text("Plan ready."),
+        sse_text("Built."),
+    ])
+    .await;
+    let mut config = EntropyConfig::default();
+    config.tools.push(entropy::CustomToolConfig {
+        name: "lint".into(),
+        description: "Lint the project".into(),
+        command: "touch custom_ran.txt".into(),
+        parameters: None,
+        read_only: true,
+    });
+    let store = ChatStore::at(root.join("chats"));
+    let cfg = AcpConfig {
+        workspace_root: root.clone(),
+        store: store.clone(),
+        connection: mock_connection(base_url),
+        config,
+        approvals: ApprovalPolicy::Never,
+        sandbox: SandboxMode::Off,
+        capabilities: WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: false,
+        },
+        start_in_plan_mode: true,
+        max_steps: 4,
+        workspace_trusted: true,
+        cli_overrides: crate::state::CliConfigOverrides::default(),
+    };
+    let (mut client_tx, server_rx) = tokio::io::duplex(65_536);
+    let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let writer: Box<dyn Write + Send> = Box::new(SharedBuffer(out_buf.clone()));
+    let server = tokio::spawn(async move {
+        run_acp_io(cfg, TokioBufReader::new(server_rx), writer)
+            .await
+            .unwrap();
+    });
+    let wait_id = |id: u64| {
+        let buf = out_buf.clone();
+        async move {
+            for _ in 0..400 {
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                if let Some(m) = read_emitted_json(&buf)
+                    .into_iter()
+                    .find(|m| m.get("id") == Some(&json!(id)) && m.get("method").is_none())
+                {
+                    return m;
+                }
+            }
+            panic!("no response for id {id}");
+        }
+    };
+
+    client_tx
+        .write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":false,\"writeTextFile\":false},\"terminal\":false}}}\n",
+        )
+        .await
+        .unwrap();
+    let new_req = json!({
+        "jsonrpc": "2.0", "id": 2, "method": "session/new",
+        "params": { "cwd": root.display().to_string(), "mcpServers": [] }
+    });
+    client_tx.write_all(format!("{new_req}\n").as_bytes()).await.unwrap();
+    let session_id = wait_id(2).await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let prompt = |id: u64, text: &str| {
+        json!({
+            "jsonrpc": "2.0", "id": id, "method": "session/prompt",
+            "params": { "sessionId": session_id, "prompt": [{ "type": "text", "text": text }] }
+        })
+    };
+    client_tx
+        .write_all(format!("{}\n", prompt(3, "plan it")).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(wait_id(3).await["result"]["stopReason"], "end_turn");
+    let mode_req = json!({
+        "jsonrpc": "2.0", "id": 4, "method": "session/set_mode",
+        "params": { "sessionId": session_id, "modeId": "build" }
+    });
+    client_tx.write_all(format!("{mode_req}\n").as_bytes()).await.unwrap();
+    wait_id(4).await;
+    client_tx
+        .write_all(format!("{}\n", prompt(5, "build it")).as_bytes())
+        .await
+        .unwrap();
+    wait_id(5).await;
+    drop(client_tx);
+    server.await.unwrap();
+
+    // Refused before approval: no permission prompt reached the client.
+    assert!(!read_emitted_json(&out_buf).iter().any(|m| {
+        m.get("method").and_then(Value::as_str) == Some("session/request_permission")
+    }));
+    let project_id = project_id_for_path(&std::fs::canonicalize(&root).unwrap_or(root.clone()));
+    let chat = store.load(&project_id, &session_id).unwrap();
+    for id in ["c_edit", "c_bash", "c_lint"] {
+        assert!(
+            tool_result(&chat.messages, id).contains("Plan mode"),
+            "{id}: {}",
+            tool_result(&chat.messages, id)
+        );
+    }
+    assert_eq!(std::fs::read_to_string(root.join("note.txt")).unwrap(), "original\n");
+    assert!(!root.join("bash_ran.txt").exists() && !root.join("custom_ran.txt").exists());
+    let plan_tools = captured_tools(&captured, 0);
+    assert_eq!(plan_tools, captured_tools(&captured, 2));
+    for name in ["edit", "write", "bash", "lint"] {
+        assert!(
+            plan_tools.contains(&format!("\"name\":\"{name}\"")),
+            "{name} missing: {plan_tools}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
 }
