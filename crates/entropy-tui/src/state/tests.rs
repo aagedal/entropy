@@ -7580,3 +7580,20 @@ fn keybinding_warnings_surface_at_startup_and_on_reload() {
     );
     assert_eq!(state.keymap.label("toggle_thinking"), "Ctrl+T");
 }
+
+#[test]
+fn live_tool_output_trims_to_a_line_boundary() {
+    use super::events::{MAX_LIVE_TOOL_OUTPUT_BYTES, push_live_tool_output};
+    let mut buf = String::new();
+    for i in 0..5_000 {
+        push_live_tool_output(&mut buf, &format!("\x1b[32mline {i}\x1b[0m\n"));
+    }
+    assert!(buf.len() <= MAX_LIVE_TOOL_OUTPUT_BYTES);
+    assert!(buf.starts_with("\x1b[32mline "), "tail must start on a whole line: {:?}", &buf[..20]);
+    assert!(buf.ends_with("line 4999\x1b[0m\n"));
+
+    // With no line breaks at all, fall back to a char boundary.
+    let mut buf = String::new();
+    push_live_tool_output(&mut buf, &"é".repeat(MAX_LIVE_TOOL_OUTPUT_BYTES));
+    assert!(buf.len() <= MAX_LIVE_TOOL_OUTPUT_BYTES && buf.chars().all(|c| c == 'é'));
+}

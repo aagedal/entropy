@@ -4493,7 +4493,7 @@ fn build_live_tool_header_line(
 
 /// Builds the wrapped body rows + bottom cap + trailing spacer for an active live tool card.
 /// Cached by `(call_id, live_tool_output_gen, width, expand_tools, theme_gen)`.
-fn build_live_tool_body_lines(
+pub(super) fn build_live_tool_body_lines(
     live_output: &str,
     expand_tools: bool,
     width: usize,
@@ -4505,7 +4505,11 @@ fn build_live_tool_body_lines(
         Some(bg) => Style::default().fg(c_accent()).bg(bg),
         None => Style::default().fg(c_accent()),
     };
-    let raw_trimmed = live_output.trim_end();
+    // Resolve `\r` progress-bar overwrites and strip ANSI styling first: raw output from e.g.
+    // `curl -#` or `docker pull` is one ever-growing line of frames, which would otherwise wrap
+    // into hundreds of rows instead of showing the latest frame.
+    let cleaned = entropy::clean_ansi_and_cr(live_output);
+    let raw_trimmed = cleaned.trim_end();
     let max_lines = if expand_tools { 120 } else { 10 };
     let total_lines = count_lines_fast(raw_trimmed);
     let start = total_lines.saturating_sub(max_lines);

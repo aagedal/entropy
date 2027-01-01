@@ -28,6 +28,38 @@ pub(super) fn push_capped_utf8_tail(buf: &mut String, chunk: &str, cap_bytes: us
     }
 }
 
+/// Most recent bytes of streaming output kept per live tool call.
+pub(super) const MAX_LIVE_TOOL_OUTPUT_BYTES: usize = 16_384;
+
+/// Appends raw streaming tool output, keeping roughly the last
+/// [`MAX_LIVE_TOOL_OUTPUT_BYTES`]. When trimming, the cut moves forward to the next line (or
+/// progress-frame) boundary so the kept tail never starts inside an ANSI escape sequence, which
+/// would otherwise render as stray `[32m`-style fragments.
+pub(super) fn push_live_tool_output(buf: &mut String, chunk: &str) {
+    buf.push_str(chunk);
+    if buf.len() <= MAX_LIVE_TOOL_OUTPUT_BYTES {
+        return;
+    }
+    let mut cut = buf.len() - MAX_LIVE_TOOL_OUTPUT_BYTES;
+    let bytes = buf.as_bytes();
+    let rest = &bytes[cut..];
+    if matches!(bytes[cut - 1], b'\n' | b'\r') {
+        // Already at a line start.
+    } else if let Some(pos) = rest
+        .iter()
+        .position(|&b| b == b'\n')
+        .or_else(|| rest.iter().position(|&b| b == b'\r'))
+    {
+        // `\n` and `\r` are ASCII, so the byte after them is always a char boundary.
+        cut += pos + 1;
+    } else {
+        while cut < buf.len() && !buf.is_char_boundary(cut) {
+            cut += 1;
+        }
+    }
+    buf.drain(..cut);
+}
+
 pub(super) fn classify_bash_tool_result(text: &str) -> (BashCommandStatus, Option<String>) {
     let trimmed = text.trim();
     if trimmed.starts_with("Started background process ")
@@ -285,16 +317,7 @@ impl AppState {
                         );
                     }
                     let entry = self.live_tool_outputs.entry(call).or_default();
-                    entry.push_str(&chunk);
-                    // Keep the most recent ~16 KiB of live streaming output per call.
-                    const MAX_LIVE: usize = 16_384;
-                    if entry.len() > MAX_LIVE {
-                        let mut cut = entry.len() - MAX_LIVE;
-                        while cut < entry.len() && !entry.is_char_boundary(cut) {
-                            cut += 1;
-                        }
-                        entry.drain(..cut);
-                    }
+                    push_live_tool_output(entry, &chunk);
                     self.live_tool_output_gen = self.live_tool_output_gen.wrapping_add(1);
                     if self.auto_follow {
                         self.scroll_from_bottom = 0;
