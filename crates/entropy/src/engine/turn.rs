@@ -618,6 +618,7 @@ pub(super) fn build_bg_compaction_chat(
         frozen_system_prompt: chat.frozen_system_prompt.clone(),
         last_system_prompt: chat.last_system_prompt.clone(),
         archived: false,
+        pending_edits: Default::default(),
     };
     let bg_plan = context::CompactionPlan {
         split_index: plan.split_index.saturating_sub(start),
@@ -1316,7 +1317,7 @@ async fn run_turn_inner(
                     } else {
                         interrupted_other += 1;
                     }
-                    interrupted_tool_receipt(&item.call.name, policy)
+                    chat.interrupted_receipt_for(&item.call, policy)
                 };
                 let mut tool_msg = crate::attachments::build_tool_message(&item.call.id, &content);
                 secret_masker.mask_tool_message(&mut tool_msg);
@@ -1329,6 +1330,7 @@ async fn run_turn_inner(
                 )
                 .await?;
             }
+            chat.pending_edits.clear();
             let mut parts = Vec::new();
             if replayed > 0 {
                 parts.push(format!(
@@ -2112,6 +2114,32 @@ async fn run_turn_inner(
             // that reset IDs (`call_0`, `0`, `1`) per turn never collide in `PruneState` or
             // rewrite earlier turns' pruned stubs.
             seen_call_ids.ensure_unique(&chat.messages, &mut reply.calls);
+            // Fingerprint files that `write`/`edit`/`apply_patch` calls are about to change and
+            // persist them with the assistant message, so a crash mid-call can be reconciled on
+            // `/continue` as applied vs. not applied.
+            if cfg.workspace.allows_edits() {
+                let pending: Vec<(String, String, String)> = reply
+                    .calls
+                    .iter()
+                    .filter(|c| matches!(c.name.as_str(), "write" | "edit" | "apply_patch"))
+                    .map(|c| (c.id.clone(), c.name.clone(), c.arguments.clone()))
+                    .collect();
+                if !pending.is_empty() {
+                    let root = cfg.workspace.main().to_path_buf();
+                    let records = tokio::task::spawn_blocking(move || {
+                        pending
+                            .into_iter()
+                            .filter_map(|(id, name, args)| {
+                                crate::edit_journal::record_for_call(&name, &args, &root)
+                                    .map(|r| (id, r))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .await
+                    .unwrap_or_default();
+                    chat.pending_edits.extend(records);
+                }
+            }
             message["tool_calls"] = json!(
                 reply
                     .calls
@@ -3659,6 +3687,10 @@ async fn run_turn_inner(
             .await?;
             idx += 1;
         }
+
+        // Every call in the batch now has a persisted result; the pre-edit fingerprints are only
+        // needed for calls interrupted mid-flight (persisted with the next save).
+        chat.pending_edits.clear();
 
         // Drain any steering messages that arrived while the final tool call / batch was running
         // so the doom-loop circuit breaker respects late user redirection instead of stopping.

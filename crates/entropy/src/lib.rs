@@ -24,6 +24,7 @@ pub mod config;
 pub mod context;
 pub mod doctor;
 pub mod edit;
+pub mod edit_journal;
 pub mod engine;
 pub mod events;
 pub mod explain;

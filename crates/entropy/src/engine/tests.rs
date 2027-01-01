@@ -5909,3 +5909,68 @@ async fn final_step_disables_tool_calls_so_the_model_summarizes() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn continue_reconciles_interrupted_write_as_applied_or_not_applied() {
+    let dir = fresh_dir("interrupted-edit");
+    std::fs::write(dir.join("a.txt"), "old\n").unwrap();
+    std::fs::write(dir.join("b.txt"), "old\n").unwrap();
+    let root = std::fs::canonicalize(&dir).unwrap();
+    let write_a = json!({"path": "a.txt", "content": "new\n"}).to_string();
+    let write_b = json!({"path": "b.txt", "content": "new\n"}).to_string();
+
+    let url = spawn_engine_mock_sse(vec![sse_text("Resumed.")]).await;
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p1");
+    chat.messages.push(json!({"role": "user", "content": "update both"}));
+    chat.messages.push(json!({"role": "assistant", "content": "", "tool_calls": [
+        {"id": "wa", "type": "function", "function": {"name": "write", "arguments": write_a}},
+        {"id": "wb", "type": "function", "function": {"name": "write", "arguments": write_b}},
+    ]}));
+    for (id, args) in [("wa", &write_a), ("wb", &write_b)] {
+        let rec = crate::edit_journal::record_for_call("write", args, &root).unwrap();
+        chat.pending_edits.insert(id.to_string(), rec);
+    }
+    store.save(&mut chat).unwrap();
+    // The process died after `a.txt` was written but before `b.txt`.
+    std::fs::write(dir.join("a.txt"), "new\n").unwrap();
+
+    let sessions = SessionManager::new();
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    let cfg = TurnConfig::new(store.clone(), ModelEndpoint::new(url, "", "local", 65_536), "sys", bash_workspace(&dir))
+        .with_approvals(ApprovalPolicy::Never)
+        .with_non_interactive(true)
+        .with_max_steps(5);
+    run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+        .await
+        .unwrap();
+    sessions.end_turn(&chat.id);
+
+    let receipt = |id: &str| {
+        chat.messages
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == id)
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    assert!(receipt("wa").contains("WAS applied"), "{}", receipt("wa"));
+    assert!(receipt("wb").contains("NOT applied"), "{}", receipt("wb"));
+    assert!(chat.pending_edits.is_empty());
+    assert!(store.load("p1", &chat.id).unwrap().pending_edits.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn completed_write_batch_leaves_no_pending_edit_fingerprints() {
+    let dir = fresh_dir("pending-cleared");
+    let responses = vec![
+        sse_call("w1", "write", &json!({"path": "c.txt", "content": "x\n"})),
+        sse_text("Wrote c.txt."),
+    ];
+    let (chat, _bodies, res) = run_mock_turn(&dir, responses, 10).await;
+    res.unwrap();
+    assert_eq!(std::fs::read_to_string(dir.join("c.txt")).unwrap(), "x\n");
+    assert!(chat.pending_edits.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
