@@ -7597,3 +7597,44 @@ fn live_tool_output_trims_to_a_line_boundary() {
     push_live_tool_output(&mut buf, &"é".repeat(MAX_LIVE_TOOL_OUTPUT_BYTES));
     assert!(buf.len() <= MAX_LIVE_TOOL_OUTPUT_BYTES && buf.chars().all(|c| c == 'é'));
 }
+
+#[test]
+fn memory_review_offers_replace_for_superseding_note_and_supports_append() {
+    let mut state = test_state();
+    let ws = state.workspace_root.clone();
+    let mem = ws.join(".entropy/MEMORY.md");
+    std::fs::create_dir_all(mem.parent().unwrap()).unwrap();
+    std::fs::write(&mem, "# Project Memory\n\n- Tests run with `cargo test`\n- Default branch is main\n").unwrap();
+
+    let replace_id = state
+        .pending_reviews
+        .push(
+            entropy::SuggestionTarget::ProjectMemory,
+            "Tests run with `cargo nextest`".into(),
+            "ci".into(),
+        )
+        .unwrap();
+    let append_id = state
+        .pending_reviews
+        .push(
+            entropy::SuggestionTarget::ProjectMemory,
+            "Default branch is dev".into(),
+            "git".into(),
+        )
+        .unwrap();
+
+    let _ = state.handle_slash_command("/memory review");
+    let listing = state.notices.last().unwrap().text.clone();
+    assert!(listing.contains("↳ replaces line 3: Tests run with `cargo test`"), "{listing}");
+    assert!(listing.contains("↳ replaces line 4: Default branch is main"), "{listing}");
+
+    let _ = state.handle_slash_command(&format!("/memory review approve {replace_id}"));
+    let _ = state.handle_slash_command(&format!("/memory review approve {append_id} append"));
+    assert_eq!(
+        std::fs::read_to_string(&mem).unwrap(),
+        "# Project Memory\n\n- Tests run with `cargo nextest`\n- Default branch is main\n- Default branch is dev\n"
+    );
+    assert!(state.pending_reviews.is_empty());
+
+    let _ = std::fs::remove_dir_all(&ws);
+}

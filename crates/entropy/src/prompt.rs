@@ -597,6 +597,64 @@ pub fn append_project_memory(workspace_root: &Path, note: &str) -> anyhow::Resul
     Ok((path, true))
 }
 
+/// Returns the existing `.entropy/MEMORY.md` bullet that `note` would supersede (same subject
+/// with a changed value, or an explicit update cue), if there is exactly one confident match.
+/// See [`crate::memory_supersede::find_superseded_line`].
+pub fn project_memory_replacement(
+    workspace_root: &Path,
+    note: &str,
+) -> anyhow::Result<Option<crate::memory_supersede::MemoryReplacement>> {
+    let path = validate_memory_write_path(workspace_root)?;
+    let existing = read_existing_project_memory_for_write(&path)?;
+    Ok(crate::memory_supersede::find_superseded_line(&existing, note))
+}
+
+/// Replaces 1-based `line` of `.entropy/MEMORY.md` with the bullet `- note`, in place.
+///
+/// Refuses (without writing) when that line no longer holds the bullet `expected_old`, so a
+/// replacement approved against an older view of the file never clobbers a different note.
+pub fn replace_project_memory_line(
+    workspace_root: &Path,
+    line: usize,
+    expected_old: &str,
+    note: &str,
+) -> anyhow::Result<PathBuf> {
+    let cleaned = normalize_memory_bullet(note);
+    anyhow::ensure!(!cleaned.is_empty(), "memory note cannot be empty");
+    let path = validate_memory_write_path(workspace_root)?;
+    let existing = read_existing_project_memory_for_write(&path)?;
+    let mut segments: Vec<&str> = existing.split_inclusive('\n').collect();
+    let current = line
+        .checked_sub(1)
+        .and_then(|i| segments.get(i))
+        .map(|seg| seg.trim_end_matches(['\n', '\r']))
+        .filter(|seg| {
+            let t = seg.trim_start();
+            (t.starts_with("- ") || t.starts_with("* ") || t.starts_with("• "))
+                && normalize_memory_bullet(seg) == normalize_memory_bullet(expected_old)
+        });
+    anyhow::ensure!(
+        current.is_some(),
+        "`{PROJECT_MEMORY_FILE}` changed: line {line} no longer reads \"{expected_old}\""
+    );
+    let needle = cleaned.to_ascii_lowercase();
+    if segments.iter().enumerate().any(|(i, seg)| {
+        i != line - 1 && normalize_memory_bullet(seg).to_ascii_lowercase() == needle
+    }) {
+        anyhow::bail!("an identical memory note already exists");
+    }
+    let eol = &segments[line - 1][segments[line - 1].trim_end_matches(['\n', '\r']).len()..];
+    let replacement = format!("- {cleaned}{eol}");
+    segments[line - 1] = &replacement;
+    let updated = segments.concat();
+    anyhow::ensure!(
+        updated.chars().count() <= MAX_MEMORY_CHARS,
+        "project memory budget exceeded ({MAX_MEMORY_CHARS} chars); edit or remove older notes before adding more"
+    );
+    atomic_write_project_memory(&path, &updated)?;
+    Ok(path)
+}
+
 /// Removes `.entropy/MEMORY.md` if present. Returns `true` when a file was deleted.
 pub fn clear_project_memory(workspace_root: &Path) -> anyhow::Result<bool> {
     let path = validate_memory_write_path(workspace_root)?;
