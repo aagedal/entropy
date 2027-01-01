@@ -1407,7 +1407,8 @@ fn trust_plan_mode_rewind_models_memory_and_provider_target_hardening() {
     assert_eq!(state.sandbox, entropy::SandboxMode::Workspace);
     assert_eq!(state.approvals, ApprovalPolicy::Everything);
 
-    // 2. `toggle_plan_mode` returns `McpReconnect` when `edits` toggles under `--no-bash`.
+    // 2. `toggle_plan_mode` keeps MCP connected under `--no-bash`: turns use the Build
+    //    capabilities in Plan mode (same tool list), so there is nothing to re-filter.
     state.capabilities = WorkspaceCapabilities {
         edits: true,
         bash: false,
@@ -1415,8 +1416,10 @@ fn trust_plan_mode_rewind_models_memory_and_provider_target_hardening() {
     };
     state.build_capabilities = state.capabilities;
     state.plan_mode = false;
-    assert!(matches!(state.toggle_plan_mode(), CommandAction::McpReconnect));
-    assert!(matches!(state.toggle_plan_mode(), CommandAction::McpReconnect));
+    assert!(!state.config.mcp.is_empty());
+    assert!(matches!(state.toggle_plan_mode(), CommandAction::None));
+    assert!(state.plan_mode && state.turn_capabilities().edits && !state.capabilities.edits);
+    assert!(matches!(state.toggle_plan_mode(), CommandAction::None));
 
     // 3. `rewind_to_turn(..., in_place: false, ...)` refuses to fork while `busy == true`.
     state.chat.messages.push(serde_json::json!({"role": "user", "content": "turn 1"}));
@@ -5788,6 +5791,8 @@ fn multi_thread_connect_persist_profile_toolset_and_web_search_status_stay_isola
         state.notices
     );
 
+    // Plan mode keeps the Build tool list (read-only `web_search` included), so it is not
+    // suppressed there.
     state.plan_mode = true;
     state.notices.clear();
     let _ = state.handle_slash_command("/web-search status");
@@ -5795,8 +5800,8 @@ fn multi_thread_connect_persist_profile_toolset_and_web_search_status_stay_isola
         state
             .notices
             .last()
-            .is_some_and(|n| n.text.contains("suppressed by `/plan`")),
-        "status must report /plan suppression: {:?}",
+            .is_some_and(|n| n.text.contains("Web search: on")),
+        "Plan mode must keep web_search listed: {:?}",
         state.notices
     );
 
@@ -5807,8 +5812,8 @@ fn multi_thread_connect_persist_profile_toolset_and_web_search_status_stay_isola
         state
             .notices
             .last()
-            .is_some_and(|n| n.text.contains("currently suppressed while `/plan`")),
-        "/web-search on must note /plan suppression: {:?}",
+            .is_some_and(|n| !n.text.contains("suppressed")),
+        "/web-search on must not claim /plan suppression: {:?}",
         state.notices
     );
 

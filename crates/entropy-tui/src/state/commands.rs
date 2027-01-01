@@ -2626,7 +2626,11 @@ impl AppState {
                         self.toolset.web_search = true;
                         self.toolset_user_override = true;
                         let prov = self.config.web_search.effective_provider();
-                        let suppressed_note = if self.plan_mode {
+                        // Plan mode keeps `web_search` listed (it is read-only); it is only
+                        // suppressed when the Plan toolset narrows (bash-only or read-only caps).
+                        let suppressed_note = if self.effective_toolset().web_search {
+                            ""
+                        } else if self.plan_mode {
                             " Note: currently suppressed while `/plan` mode is active (run `/plan off` to expose `web_search`)."
                         } else if self.minimal_context {
                             " Note: currently suppressed while `/minimal` mode is active (run `/minimal off` to expose `web_search`)."
@@ -4140,7 +4144,7 @@ impl AppState {
                     } else {
                         crate::filter_allowed_mcp_servers(
                             &self.config.mcp,
-                            self.capabilities,
+                            self.turn_capabilities(),
                             self.sandbox,
                         )
                     };
