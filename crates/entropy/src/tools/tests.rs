@@ -5293,6 +5293,57 @@ async fn workspace_apply_patch_is_atomic_supports_dry_run_and_enforces_path_rule
 
 #[cfg(unix)]
 #[tokio::test]
+async fn workspace_apply_patch_rolls_back_earlier_files_when_a_later_write_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if unsafe { libc::geteuid() } == 0 {
+        // Root ignores directory permissions, so the later write would not fail.
+        return;
+    }
+    let (root, _) = workspace("apply-patch-rollback");
+    std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
+    let locked = root.join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let ts = crate::tools::ToolSet {
+        apply_patch: true,
+        ..Default::default()
+    };
+    let ws = Workspace::new(
+        &[WorkspaceFolder {
+            path: root.clone(),
+            writable: true,
+        }],
+        None,
+        true,
+    )
+    .unwrap()
+    .with_toolset(ts);
+
+    // Validation passes (it only reads), but committing `locked/new.txt` fails after `a.txt`
+    // has already been written, so `a.txt` must be put back.
+    let patch = "\
+*** Begin Patch
+*** Update File: a.txt
+@@
+ one
+-two
++TWO
+*** Add File: locked/new.txt
++nope
+*** End Patch";
+    let err = run(&ws, "apply_patch", json!({"patch": patch})).await;
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(err.contains("rolled back 1 previously applied op"), "{err}");
+    assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "one\ntwo\n");
+    assert!(!locked.join("new.txt").exists());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn flooding_stdout_does_not_starve_process_timeout() {
     let mut cmd = std::process::Command::new("sh");
     cmd.args(["-c", "while true; do printf 'spamspamspamspamspamspamspamspam\\n'; done"]);

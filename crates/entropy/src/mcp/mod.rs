@@ -45,6 +45,7 @@ mod stdio;
 
 pub use broker::{
     BrokerServerSummary, McpBrokerClient, broker_server_key, default_broker_socket_path,
+    default_broker_token_path, load_or_create_broker_token,
     run_mcp_broker,
 };
 pub use http::McpHttpPool;

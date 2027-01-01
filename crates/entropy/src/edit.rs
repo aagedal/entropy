@@ -963,11 +963,16 @@ fn replace_one(
         let (first_pos, _) = exact_iter.next()?;
         if !replace_all {
             if let Some((second_pos, _)) = exact_iter.next() {
+                // Only the first few positions are shown, so count the rest instead of storing
+                // them: a one-character `old_string` can match millions of times in a big file.
                 let mut positions = vec![first_pos, second_pos];
+                let mut exact_count = positions.len();
                 for (pos, _) in exact_iter {
-                    positions.push(pos);
+                    if positions.len() <= 6 {
+                        positions.push(pos);
+                    }
+                    exact_count += 1;
                 }
-                let exact_count = positions.len();
                 let locs = format_ambiguous_match_locations(text, &positions);
                 return Some(Err(format!(
                     "old_string appears {exact_count} times in {display_path} ({locs}); add surrounding lines to pick one, or set replace_all"

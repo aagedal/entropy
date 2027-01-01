@@ -2222,3 +2222,20 @@ fn compaction_threshold_is_passed_to_codex_and_claude_only_when_configured() {
     assert_eq!(harness_compaction_threshold(&cfg, &conn), None);
 }
 
+
+#[test]
+fn acp_plan_mode_refuses_mutating_permission_requests_regardless_of_policy() {
+    use super::acp_client::acp_permission_blocked_by_plan_mode;
+
+    for kind in ["edit", "delete", "move", "execute"] {
+        assert!(
+            acp_permission_blocked_by_plan_mode(true, &json!({ "kind": kind })),
+            "{kind} must be refused in Plan mode"
+        );
+        assert!(!acp_permission_blocked_by_plan_mode(false, &json!({ "kind": kind })));
+    }
+    for kind in ["read", "search", "fetch", "think", "switch_mode"] {
+        assert!(!acp_permission_blocked_by_plan_mode(true, &json!({ "kind": kind })));
+    }
+    assert!(!acp_permission_blocked_by_plan_mode(true, &json!({})));
+}
