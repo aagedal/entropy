@@ -951,6 +951,7 @@ impl AcpClientProcess {
                         &chat.id,
                         &params,
                         req.approvals,
+                        req.plan_mode,
                         &mut stopped,
                     )
                     .await;
@@ -1310,12 +1311,25 @@ fn extract_acp_tool_content(update: &Value) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
+/// Whether Plan mode must refuse an ACP permission request outright. ACP mode ids are chosen by
+/// each agent, so `session/set_mode {"modeId":"plan"}` may be rejected or ignored; Entropy then
+/// is the only thing standing between Plan mode and a file edit or shell command, and must not
+/// let `approvals = never` (or an auto-allow session) wave those through.
+pub(super) fn acp_permission_blocked_by_plan_mode(plan_mode: bool, tool_call: &Value) -> bool {
+    plan_mode
+        && matches!(
+            tool_call["kind"].as_str(),
+            Some("edit" | "delete" | "move" | "execute")
+        )
+}
+
 async fn handle_acp_permission_request(
     sessions: &SessionManager,
     sink: &Arc<dyn EventSink>,
     chat_id: &str,
     params: &Value,
     approvals: entropy::ApprovalPolicy,
+    plan_mode: bool,
     stopped: &mut watch::Receiver<bool>,
 ) -> Value {
     let tc = &params["toolCall"];
@@ -1334,17 +1348,18 @@ async fn handle_acp_permission_request(
         .unwrap_or_else(|| json!({ "title": title }));
     let (tool_name, args_str) = normalize_external_tool_call(title, &raw_in);
 
-    let allowed = request_external_approval(
-        sessions,
-        sink,
-        chat_id,
-        &call_id,
-        &tool_name,
-        &args_str,
-        approvals,
-        stopped,
-    )
-    .await;
+    let allowed = !acp_permission_blocked_by_plan_mode(plan_mode, tc)
+        && request_external_approval(
+            sessions,
+            sink,
+            chat_id,
+            &call_id,
+            &tool_name,
+            &args_str,
+            approvals,
+            stopped,
+        )
+        .await;
 
     let options = params["options"].as_array();
     let pick = |kinds: &[&str]| -> Option<String> {
