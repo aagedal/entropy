@@ -275,10 +275,42 @@ where
         AsyncFrameWriter::spawn(writer, DEFAULT_WRITER_QUEUE_CAPACITY, transport_closed_tx.clone());
 
     const MAX_ACP_LINE_BYTES: usize = 96 * 1024 * 1024;
+    const MAX_DEFERRED_MSGS_PER_SESSION: usize = 64;
     let mut line_reader = LimitedLineReader::new(reader, MAX_ACP_LINE_BYTES);
     let mut stdin_closed = false;
-    let mut in_flight_prompt_seqs: std::collections::HashSet<u64> =
-        std::collections::HashSet::new();
+    // Prompt seq -> session id for every turn task that has not sent `PromptFinished` yet,
+    // including turns still winding down after `session/close` removed their session.
+    let mut in_flight_prompt_seqs: HashMap<u64, String> = HashMap::new();
+    // Client messages for a session id that is being reopened (`session/load`/`resume`) while a
+    // turn from before its `session/close` is still stopping. That turn still saves the chat and
+    // checkpoints, so the reopen (and everything the client sends after it for that id) waits
+    // until it finishes instead of racing it with a second `SessionManager`.
+    let mut deferred_msgs: HashMap<String, Vec<(String, Option<Value>, Value)>> = HashMap::new();
+
+    // Dispatches one client message, then records any prompt turn it started as in flight.
+    macro_rules! dispatch_client_message {
+        ($method:expr, $id:expr, $params:expr) => {{
+            Box::pin(handle_client_message(
+                $method,
+                $id,
+                $params,
+                &cfg,
+                &mut client_caps,
+                &mut acp_sessions,
+                &writer,
+                &pending_client_reqs,
+                &next_client_req_id,
+                &transport_closed_rx,
+                &internal_tx,
+            ))
+            .await;
+            for (sid, sess) in &acp_sessions {
+                if let Some(active) = &sess.active_prompt {
+                    in_flight_prompt_seqs.insert(active.seq, sid.clone());
+                }
+            }
+        }};
+    }
 
     loop {
         if stdin_closed && in_flight_prompt_seqs.is_empty() {
@@ -346,6 +378,15 @@ where
                             )
                             .await;
                         }
+                        // The last stopping turn for this id is done: replay a deferred reopen
+                        // and whatever the client queued behind it, in order.
+                        if !in_flight_prompt_seqs.values().any(|sid| *sid == session_id)
+                            && let Some(queued) = deferred_msgs.remove(&session_id)
+                        {
+                            for (method, id, params) in queued {
+                                dispatch_client_message!(&method, id, params);
+                            }
+                        }
                     }
                     InternalEvent::McpReady {
                         session_id,
@@ -366,6 +407,8 @@ where
                 match line_res {
                     Err(ReadLineError::Io(_)) | Ok(None) => {
                         stdin_closed = true;
+                        // The client is gone; don't reopen sessions or start turns for it.
+                        deferred_msgs.clear();
                         let _ = transport_closed_tx.send(true);
                         pending_client_reqs
                             .lock()
@@ -466,25 +509,29 @@ where
                         let id = msg.get("id").cloned();
                         let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
 
-                        Box::pin(handle_client_message(
-                            method,
-                            id,
-                            params,
-                            &cfg,
-                            &mut client_caps,
-                            &mut acp_sessions,
-                            &writer,
-                            &pending_client_reqs,
-                            &next_client_req_id,
-                            &transport_closed_rx,
-                            &internal_tx,
-                        ))
-                        .await;
-                        for sess in acp_sessions.values() {
-                            if let Some(active) = &sess.active_prompt {
-                                in_flight_prompt_seqs.insert(active.seq);
+                        if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
+                            let reopening_stopping_session =
+                                matches!(method, "session/load" | "session/resume")
+                                    && !acp_sessions.contains_key(sid)
+                                    && in_flight_prompt_seqs.values().any(|s| s == sid);
+                            if reopening_stopping_session || deferred_msgs.contains_key(sid) {
+                                let queue = deferred_msgs.entry(sid.to_string()).or_default();
+                                if queue.len() >= MAX_DEFERRED_MSGS_PER_SESSION {
+                                    write_rpc_error(
+                                        &writer,
+                                        id,
+                                        JSONRPC_INVALID_REQUEST,
+                                        "too many requests queued while the session's previous turn stops",
+                                    )
+                                    .await;
+                                } else {
+                                    queue.push((method.to_string(), id, params));
+                                }
+                                continue;
                             }
                         }
+
+                        dispatch_client_message!(method, id, params);
                     }
                 }
             }

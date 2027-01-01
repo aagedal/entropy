@@ -19,6 +19,7 @@ All notable changes to Entropy are documented in this file.
 - Remote (SSH) commands that print more than 8 MiB report their real exit code, and oversized remote files say so instead of showing an empty error.
 - One MCP server with a very large tool list no longer erases the offline tool cache for all your other servers.
 - A failing `worktree_setup_command` that leaves a background job running now shows its output in the error.
+- ACP: reopening a session (`session/load`, `session/resume`) right after closing it now waits for the closed session's turn to finish stopping, so the two turns can't overwrite each other's chat or checkpoints.
 - If one file in an `apply_patch` fails to write (permissions, full disk), the files it already changed are put back, as intended. Before, they stayed changed.
 - `/undo` no longer silently skips changes made by shell commands when Entropy couldn't snapshot the repository at the end of the turn (for example, after a command left a file it can't read). If the problem is still there, `/undo` now stops with an error instead.
 - An `edit` whose `old_string` matches millions of times (a single character in a large file) no longer uses hundreds of MB just to report the ambiguity.
