@@ -5394,3 +5394,62 @@ async fn schema_derived_argument_errors_are_short_and_value_free() {
     );
     std::fs::remove_dir_all(root).ok();
 }
+
+#[tokio::test]
+async fn plan_mode_keeps_tool_list_stable_and_refuses_mutations() {
+    let (root, build) = workspace("planmode");
+    let runner: Arc<dyn CommandRunner> = Arc::new(crate::LocalShellRunner::new(build.main()));
+    let folders = [WorkspaceFolder {
+        path: build.main().to_path_buf(),
+        writable: true,
+    }];
+    let build = Workspace::new(&folders, Some(Arc::clone(&runner)), true).unwrap();
+    let plan = Workspace::new(&folders, Some(runner), true)
+        .unwrap()
+        .with_plan_mode(true);
+    // Identical schemas in both modes so Plan <-> Build never invalidates the KV cache.
+    assert_eq!(plan.definitions(), build.definitions());
+    assert!(plan.is_plan_mode() && !plan.allows_edits() && !plan.allows_actions());
+    assert!(!plan.is_tool_enabled("edit") && !plan.is_tool_enabled("bash"));
+    assert!(plan.is_tool_enabled("read"));
+
+    let res = run(
+        &plan,
+        "edit",
+        json!({"path": "src/lib.rs", "old_string": "fn", "new_string": "x"}),
+    )
+    .await;
+    assert_eq!(
+        res,
+        "Error: `edit` is disabled in Plan mode; describe the change instead."
+    );
+    let res = run(
+        &plan,
+        "write",
+        json!({"path": "src/new.rs", "content": "x"}),
+    )
+    .await;
+    assert!(res.contains("disabled in Plan mode"), "{res}");
+    assert!(!root.join("app/src/new.rs").exists());
+    let res = run(&plan, "bash", json!({"command": "touch made.txt"})).await;
+    assert!(res.contains("`bash` is disabled in Plan mode"), "{res}");
+    assert!(!root.join("app/made.txt").exists());
+    assert!(
+        run(&plan, "read", json!({"path": "src/lib.rs"}))
+            .await
+            .contains("fn one")
+    );
+
+    // A fixed read-only session (e.g. read-only sub-agents) still hides edit tools entirely.
+    let fixed = Workspace::new(&folders, None, false).unwrap();
+    let names: Vec<String> = fixed
+        .definitions()
+        .iter()
+        .filter_map(|d| d["function"]["name"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        !names.iter().any(|n| n == "edit" || n == "write"),
+        "{names:?}"
+    );
+    std::fs::remove_dir_all(root).ok();
+}

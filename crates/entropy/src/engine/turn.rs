@@ -3203,6 +3203,10 @@ async fn run_turn_inner(
                     }
                     Err(msg) => msg,
                 }
+            } else if let Some(refusal) =
+                cfg.workspace.plan_mode_refusal(&call.name, &call.arguments)
+            {
+                refusal
             } else if !crate::tools::Workspace::is_builtin_tool_name(&call.name)
                 && !offered_tool_names(&tools).contains(&call.name.as_str())
             {

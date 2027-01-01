@@ -113,6 +113,10 @@ pub struct Workspace {
     /// Lazily cached fallback [`SecretMasker`] used when callers omit an explicit masker.
     fallback_secret_masker: OnceLock<crate::secrets::SecretMasker>,
     edits: bool,
+    /// Plan mode toggle: edit tools and `bash` stay listed with identical schemas (so switching
+    /// Plan ↔ Build never changes the tool-list prefix or invalidates the KV cache) but every
+    /// call is refused. Unlike `edits = false`, which hides edit tools for a fixed session.
+    plan_mode: bool,
     /// When `true`, exposes only the `bash` tool (minimal context mode) and refuses other
     /// built-in workspace tools even if invoked directly.
     bash_only: bool,
@@ -187,6 +191,7 @@ impl Workspace {
             direct_secrets: Vec::new(),
             fallback_secret_masker: OnceLock::new(),
             edits,
+            plan_mode: false,
             bash_only: false,
             toolset: None,
             omit_bash_description: false,
@@ -205,6 +210,42 @@ impl Workspace {
         self.bash_only = bash_only;
         self.cached_defs = OnceLock::new();
         self
+    }
+
+    /// Toggles Plan mode without changing the offered tool list: `write`/`edit`/`apply_patch`,
+    /// `bash`, and the mutating `lsp` ops keep their schemas but calls are refused with a short
+    /// "disabled in Plan mode" error. Build the workspace with the Build-mode capabilities and
+    /// toolset, then flip this flag, so Plan ↔ Build switches keep the KV cache warm.
+    pub fn with_plan_mode(mut self, plan_mode: bool) -> Self {
+        self.plan_mode = plan_mode;
+        self
+    }
+
+    /// Returns `true` when Plan mode is active (see [`Self::with_plan_mode`]).
+    pub fn is_plan_mode(&self) -> bool {
+        self.plan_mode
+    }
+
+    /// Returns the Plan-mode refusal for a call that would mutate files or run commands, or
+    /// `None` when the call is allowed (or Plan mode is off). Callers should check this before
+    /// asking for approval so users are never prompted for a call that will be refused.
+    pub fn plan_mode_refusal(&self, name: &str, raw_args: &str) -> Option<String> {
+        if !self.plan_mode {
+            return None;
+        }
+        match name {
+            "write" | "edit" | "apply_patch" => Some(format!(
+                "Error: `{name}` is disabled in Plan mode; describe the change instead."
+            )),
+            "bash" => Some(
+                "Error: `bash` is disabled in Plan mode; suggest the command instead.".to_string(),
+            ),
+            "lsp" if crate::lsp::is_lsp_mutating_args(raw_args) => Some(
+                "Error: LSP `rename` and applying `code_action` edits are disabled in Plan mode; describe the change instead."
+                    .to_string(),
+            ),
+            _ => None,
+        }
     }
 
     /// Configures a granular [`super::ToolSet`] controlling which built-in workspace tools
@@ -238,17 +279,17 @@ impl Workspace {
     /// active [`super::ToolSet`].
     pub fn is_tool_enabled(&self, name: &str) -> bool {
         if self.is_bash_only() {
-            return name == "bash" && self.runner.is_some();
+            return name == "bash" && self.runner.is_some() && !self.plan_mode;
         }
         let ts = self.toolset.unwrap_or_default();
         match name {
             "read" => ts.read,
             "glob" => ts.glob,
             "grep" => ts.grep,
-            "write" => self.edits && ts.write,
-            "edit" => self.edits && ts.edit,
-            "apply_patch" => self.edits && ts.apply_patch,
-            "bash" => self.runner.is_some() && ts.bash,
+            "write" => self.edits && !self.plan_mode && ts.write,
+            "edit" => self.edits && !self.plan_mode && ts.edit,
+            "apply_patch" => self.edits && !self.plan_mode && ts.apply_patch,
+            "bash" => self.runner.is_some() && !self.plan_mode && ts.bash,
             "lsp" => self.lsp.is_some() && ts.lsp,
             _ => false,
         }
@@ -564,7 +605,7 @@ impl Workspace {
 
     /// Returns `true` when file edits (`write`/`edit`/patch apply) are enabled on this workspace.
     pub fn allows_edits(&self) -> bool {
-        self.edits && self.toolset().allows_edits()
+        self.edits && !self.plan_mode && self.toolset().allows_edits()
     }
 
     /// Records a pre-modification snapshot of `rel_or_abs_path` into the active turn checkpoint
@@ -580,6 +621,9 @@ impl Workspace {
     /// Returns `true` when this workspace enables mutating or command-execution tools
     /// (`edit`/`write` or `bash`), and `false` in strictly read-only / Plan mode.
     pub fn allows_actions(&self) -> bool {
+        if self.plan_mode {
+            return false;
+        }
         let ts = self.toolset();
         (self.edits && ts.allows_edits()) || (self.runner.is_some() && ts.bash)
     }
@@ -682,7 +726,8 @@ impl Workspace {
             ));
         }
         if self.lsp.is_some() && ts.lsp {
-            if self.allows_edits() {
+            // Keyed on the hard `edits` capability, not Plan mode, so the schema stays stable.
+            if self.edits && ts.allows_edits() {
                 tools.push(tool(
                     "lsp",
                     "LSP lookup/refactor (line optional with symbol).",
@@ -971,6 +1016,9 @@ impl Workspace {
             }
         {
             return format!("Error: tool `{name}` is disabled in the active toolset.");
+        }
+        if let Some(refusal) = self.plan_mode_refusal(name, raw_args) {
+            return refusal;
         }
         // Schema-derived, value-free argument diagnostics. A missing required field fails every
         // handler, so report it up front; other mismatches only annotate a handler error because
