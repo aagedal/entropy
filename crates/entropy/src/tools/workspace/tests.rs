@@ -471,3 +471,72 @@ async fn background_bash_records_undo_checkpoint_on_exit_without_followup_bash_c
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn finished_background_jobs_are_announced_once_on_next_tool_result() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-bg-notice-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let runner: Arc<dyn CommandRunner> = Arc::new(crate::LocalShellRunner::new(&dir));
+    let ws = Workspace::new(
+        &[WorkspaceFolder {
+            path: dir.clone(),
+            writable: true,
+        }],
+        Some(runner),
+        true,
+    )
+    .unwrap();
+    let run = |args: serde_json::Value| {
+        let (_tx, rx) = watch::channel(false);
+        let ws = &ws;
+        async move { ws.run("bash", &args.to_string(), rx).await }
+    };
+    let wait_exit = |id: &'static str| {
+        let mut exit_rx = ws
+            .background_processes
+            .subscribe_exit(id)
+            .expect("exit watch");
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), exit_rx.wait_for(|&d| d))
+                .await
+                .expect("background job timed out")
+                .expect("exit watch closed");
+        }
+    };
+
+    // Nothing finished yet: no notice.
+    let started =
+        run(serde_json::json!({"command": "sleep 0.3; exit 3", "background": true})).await;
+    assert!(started.contains("bg_1"), "{started}");
+    assert!(!started.contains("bg=output:bg_1]"), "{started}");
+    wait_exit("bg_1").await;
+
+    // The next (unrelated) tool result carries exactly one notice.
+    let next = run(serde_json::json!({"command": "echo hi"})).await;
+    assert!(
+        next.contains("[bg_1 exited 3: sleep 0.3; exit 3 — bg=output:bg_1]"),
+        "{next}"
+    );
+    let again = run(serde_json::json!({"command": "echo hi"})).await;
+    assert!(
+        !again.contains("bg=output:bg_1]"),
+        "must notify only once: {again}"
+    );
+
+    // A job whose exit the model already read via `bg=wait` is not announced again.
+    run(serde_json::json!({"command": "sleep 0.2", "background": true})).await;
+    let waited = run(serde_json::json!({"bg": "wait:bg_2", "timeout": 5})).await;
+    assert!(waited.contains("exited"), "{waited}");
+    assert!(!waited.contains("bg=output:bg_2]"), "{waited}");
+    let after = run(serde_json::json!({"command": "echo hi"})).await;
+    assert!(!after.contains("bg=output:bg_2]"), "{after}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

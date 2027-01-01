@@ -13,7 +13,7 @@ Entropy is engineered to keep Step-0 base prompt + tool-schema overhead under **
 | **`grep`** | Content search with `context` hunks and `files_only` counts. |
 | **`write`** | File creation/overwrite and `append: true` mode with pre-approval diffs and clobber guards. |
 | **`edit`** | Forgiving multi-strategy matching (exact, indentation-safe, LCS), atomic multi-hunk edits, stale-file guards, closest-snippet hints, unified diffs, batched `post_edit_check`, plus opt-in `--edit-mode hashline` content-hashed line-anchor edits. |
-| **`bash`** | Streaming command execution, lossless-signal test/build output compaction (`cargo`, `pytest`, `go test`, `jest`/`vitest`), idle auto-backgrounding, managed `background: true` jobs (`bg="list\|output:<id>\|wait:<id>\|stop:<id>"`) with process-group cleanup, and opt-in `--persistent-shell`. |
+| **`bash`** | Streaming command execution, lossless-signal test/build output compaction (`cargo`, `pytest`, `go test`, `jest`/`vitest`), idle auto-backgrounding, managed `background: true` jobs (`bg="list\|output:<id>\|wait:<id>\|stop:<id>"`) with process-group cleanup and a one-line `[bg_N exited 0: cmd — bg=output:bg_N]` notice on the next tool result when a job finishes unseen, and opt-in `--persistent-shell`. |
 | **`subagent`** | Isolated delegation in `read_only`, `verify`, and parallel ephemeral git `worktree` modes. |
 
 ### Zero-Idle-Cost Optional Tools

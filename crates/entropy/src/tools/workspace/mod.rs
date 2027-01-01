@@ -886,6 +886,50 @@ impl Workspace {
         on_output: Option<OutputCallback>,
         secret_masker: Option<&crate::secrets::SecretMasker>,
     ) -> String {
+        let mut out = self
+            .run_call_masked_inner(
+                call_id,
+                name,
+                arguments,
+                max_inline_chars,
+                defer_post_edit,
+                cancel,
+                on_output,
+                secret_masker,
+            )
+            .await;
+        self.append_bg_finished_notices(&mut out, secret_masker);
+        out
+    }
+
+    /// Appends one line per background job that exited since the model last saw its status, so
+    /// it learns about completions without polling `bg=list`. Zero cost when nothing finished.
+    fn append_bg_finished_notices(
+        &self,
+        out: &mut String,
+        secret_masker: Option<&crate::secrets::SecretMasker>,
+    ) {
+        let notices = self.background_processes.take_finished_notices();
+        if notices.is_empty() {
+            return;
+        }
+        let mut note = format!("\n{}", notices.join("\n"));
+        self.mask_text_for_offload(&mut note, secret_masker);
+        crate::attachments::append_tool_result_note(out, &note);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_call_masked_inner(
+        &self,
+        call_id: &str,
+        name: &str,
+        arguments: &str,
+        max_inline_chars: Option<usize>,
+        defer_post_edit: bool,
+        cancel: watch::Receiver<bool>,
+        on_output: Option<OutputCallback>,
+        secret_masker: Option<&crate::secrets::SecretMasker>,
+    ) -> String {
         let raw_args = if arguments.trim().is_empty() { "{}" } else { arguments };
         let defs = self.cached_definitions();
         let schema = crate::wire::find_tool_parameters_schema(defs, name);

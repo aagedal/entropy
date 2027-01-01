@@ -2187,6 +2187,9 @@ struct BgProcessState {
     total_bytes: usize,
     read_offset: usize,
     exit_summary: Option<String>,
+    /// Set once the model has seen this job's exit status (via `bg=output|wait|stop|list`, the
+    /// start report, or a one-shot completion notice), so it is never announced twice.
+    exit_reported: bool,
 }
 
 /// Read-only point-in-time snapshot of a managed background shell process (for UI inspection).
@@ -2237,6 +2240,8 @@ impl Drop for BgSlotReservation<'_> {
 pub struct BackgroundProcessManager {
     next_id: AtomicU64,
     finished_epoch: Arc<AtomicU64>,
+    /// `finished_epoch` value at the last [`Self::take_finished_notices`] scan (fast-path skip).
+    notice_epoch: AtomicU64,
     table: Mutex<BgTable>,
     bg_promote_tx: watch::Sender<u64>,
 }
@@ -2256,6 +2261,7 @@ impl BackgroundProcessManager {
         Self {
             next_id: AtomicU64::new(0),
             finished_epoch: Arc::new(AtomicU64::new(0)),
+            notice_epoch: AtomicU64::new(0),
             table: Mutex::new(BgTable::default()),
             bg_promote_tx,
         }
@@ -2265,6 +2271,44 @@ impl BackgroundProcessManager {
     /// or is stopped, allowing callers to detect actual completions without false-positive refreshes.
     pub fn finished_epoch(&self) -> u64 {
         self.finished_epoch.load(Ordering::Acquire)
+    }
+
+    /// Returns one compact line per background job that exited since the model last saw its
+    /// status (e.g. `[bg_3 exited 0: cargo test — bg=output:bg_3]`), marking each as reported.
+    ///
+    /// Costs a single atomic load when no job finished since the previous scan, so callers can
+    /// invoke it after every tool call.
+    pub fn take_finished_notices(&self) -> Vec<String> {
+        let epoch = self.finished_epoch();
+        if self.notice_epoch.swap(epoch, Ordering::AcqRel) == epoch {
+            return Vec::new();
+        }
+        let table = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        let mut notices = Vec::new();
+        for id in &table.order {
+            let Some(entry) = table.entries.get(id) else {
+                continue;
+            };
+            let mut g = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+            if g.exit_reported {
+                continue;
+            }
+            let Some(summary) = g.exit_summary.as_deref() else {
+                continue;
+            };
+            let status = match summary.strip_prefix("exit code ") {
+                Some(code) => format!("exited {code}"),
+                None => summary.to_string(),
+            };
+            let first_line = g.command.trim().lines().next().unwrap_or_default();
+            let mut cmd: String = first_line.chars().take(60).collect();
+            if cmd.len() < g.command.trim().len() {
+                cmd.push('…');
+            }
+            notices.push(format!("[{id} {status}: {cmd} — bg=output:{id}]"));
+            g.exit_reported = true;
+        }
+        notices
     }
 
     /// Signals any active foreground `bash` command managed by this session to migrate immediately
@@ -2359,6 +2403,7 @@ impl BackgroundProcessManager {
             total_bytes,
             read_offset,
             exit_summary: None,
+            exit_reported: false,
         }));
         let (stop_tx, mut stop_rx) = watch::channel(BgStopSignal::None);
         let (exited_tx, exited_rx) = watch::channel(false);
@@ -2583,6 +2628,7 @@ impl BackgroundProcessManager {
                 Some(s) => format!("exited ({s})"),
                 None => "running".to_string(),
             };
+            g.exit_reported |= g.exit_summary.is_some();
             let bytes: Vec<u8> = g.output.iter().copied().collect();
             g.read_offset = g.total_bytes;
             (status, bytes)
@@ -2620,6 +2666,7 @@ impl BackgroundProcessManager {
                 Some(s) => format!("exited ({s})"),
                 None => format!("running, {}s", g.started_at.elapsed().as_secs()),
             };
+            g.exit_reported |= g.exit_summary.is_some();
             let buf_start = g.total_bytes.saturating_sub(g.output.len());
             let new_bytes: Vec<u8> = if g.read_offset < g.total_bytes {
                 let skip = g.read_offset.saturating_sub(buf_start).min(g.output.len());
@@ -2730,6 +2777,7 @@ impl BackgroundProcessManager {
                 g.finished_at = Some(Instant::now());
             }
             let summary = g.exit_summary.clone().unwrap_or_else(|| "stopped".into());
+            g.exit_reported = true;
             let skip = g.output.len().saturating_sub(4_000);
             let tail: Vec<u8> = g.output.iter().skip(skip).copied().collect();
             let trim_prefix = skip > 0 || g.total_bytes > g.output.len();
@@ -2878,7 +2926,8 @@ impl BackgroundProcessManager {
         let mut out = String::new();
         for id in &table.order {
             if let Some(entry) = table.entries.get(id) {
-                let g = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut g = entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                g.exit_reported |= g.exit_summary.is_some();
                 let status = match &g.exit_summary {
                     Some(s) => format!("exited: {s}"),
                     None => format!("running, {}s", g.started_at.elapsed().as_secs()),
