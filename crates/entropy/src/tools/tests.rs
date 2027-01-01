@@ -5357,3 +5357,99 @@ async fn flooding_stdout_does_not_starve_process_timeout() {
         "flooding stdout starved deadline: took {elapsed:?}"
     );
 }
+
+#[tokio::test]
+async fn schema_derived_argument_errors_are_short_and_value_free() {
+    let (root, ws) = workspace("argcheck");
+    // Missing required field fails fast with the schema's field names.
+    let res = run(
+        &ws,
+        "write",
+        json!({"path": "src/x.rs", "contents": "SECRET_BODY"}),
+    )
+    .await;
+    assert_eq!(
+        res,
+        "Error: write: missing required `content`; remove unknown field `contents`"
+    );
+    assert!(!root.join("app/src/x.rs").exists());
+    // Other mismatches annotate the handler's own error without echoing values.
+    let res = run(
+        &ws,
+        "edit",
+        json!({"path": "src/lib.rs", "old": "SECRET_OLD", "new": "SECRET_NEW"}),
+    )
+    .await;
+    assert!(res.starts_with("Error: "), "{res}");
+    assert!(
+        res.contains("Schema: edit: remove unknown fields `old`, `new`"),
+        "{res}"
+    );
+    assert!(!res.contains("SECRET"), "{res}");
+    // Unknown tools list what is available.
+    let res = run(&ws, "frobnicate", json!({})).await;
+    assert_eq!(
+        res,
+        "Error: there is no tool called `frobnicate`; available: read, glob, grep, write, edit"
+    );
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn plan_mode_keeps_tool_list_stable_and_refuses_mutations() {
+    let (root, build) = workspace("planmode");
+    let runner: Arc<dyn CommandRunner> = Arc::new(crate::LocalShellRunner::new(build.main()));
+    let folders = [WorkspaceFolder {
+        path: build.main().to_path_buf(),
+        writable: true,
+    }];
+    let build = Workspace::new(&folders, Some(Arc::clone(&runner)), true).unwrap();
+    let plan = Workspace::new(&folders, Some(runner), true)
+        .unwrap()
+        .with_plan_mode(true);
+    // Identical schemas in both modes so Plan <-> Build never invalidates the KV cache.
+    assert_eq!(plan.definitions(), build.definitions());
+    assert!(plan.is_plan_mode() && !plan.allows_edits() && !plan.allows_actions());
+    assert!(!plan.is_tool_enabled("edit") && !plan.is_tool_enabled("bash"));
+    assert!(plan.is_tool_enabled("read"));
+
+    let res = run(
+        &plan,
+        "edit",
+        json!({"path": "src/lib.rs", "old_string": "fn", "new_string": "x"}),
+    )
+    .await;
+    assert_eq!(
+        res,
+        "Error: `edit` is disabled in Plan mode; describe the change instead."
+    );
+    let res = run(
+        &plan,
+        "write",
+        json!({"path": "src/new.rs", "content": "x"}),
+    )
+    .await;
+    assert!(res.contains("disabled in Plan mode"), "{res}");
+    assert!(!root.join("app/src/new.rs").exists());
+    let res = run(&plan, "bash", json!({"command": "touch made.txt"})).await;
+    assert!(res.contains("`bash` is disabled in Plan mode"), "{res}");
+    assert!(!root.join("app/made.txt").exists());
+    assert!(
+        run(&plan, "read", json!({"path": "src/lib.rs"}))
+            .await
+            .contains("fn one")
+    );
+
+    // A fixed read-only session (e.g. read-only sub-agents) still hides edit tools entirely.
+    let fixed = Workspace::new(&folders, None, false).unwrap();
+    let names: Vec<String> = fixed
+        .definitions()
+        .iter()
+        .filter_map(|d| d["function"]["name"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        !names.iter().any(|n| n == "edit" || n == "write"),
+        "{names:?}"
+    );
+    std::fs::remove_dir_all(root).ok();
+}

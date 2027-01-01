@@ -5974,3 +5974,67 @@ async fn completed_write_batch_leaves_no_pending_edit_fingerprints() {
     assert!(chat.pending_edits.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn run_turn_unknown_tool_error_lists_offered_tools() {
+    let dir = std::env::temp_dir().join(format!("entropy-unknown-tool-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let step1 = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[",
+        "{\"index\":0,\"id\":\"u1\",\"function\":{\"name\":\"frobnicate\",\"arguments\":\"{}\"}}",
+        "]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+    )
+    .to_string();
+    let step2 = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string();
+    let (url, _captured) =
+        spawn_engine_mock_sse_at("/v1/chat/completions", vec![step1, step2]).await;
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p1");
+    chat.messages.push(json!({"role": "user", "content": "go"}));
+    store.save(&mut chat).unwrap();
+    let sessions = SessionManager::new();
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    let ws = Workspace::new(
+        &[crate::tools::WorkspaceFolder {
+            path: dir.clone(),
+            writable: true,
+        }],
+        None,
+        false,
+    )
+    .unwrap();
+    let cfg = TurnConfig::new(
+        store,
+        ModelEndpoint::new(url, "", "qwen4-35b", 32_768),
+        "sys",
+        ws,
+    )
+    .with_approvals(ApprovalPolicy::Never)
+    .with_non_interactive(true)
+    .with_max_steps(3);
+    run_turn(
+        &sessions,
+        Arc::new(NoopSink),
+        cfg,
+        &mut chat,
+        stopped,
+        steer_rx,
+        follow_up_rx,
+    )
+    .await
+    .unwrap();
+    sessions.end_turn(&chat.id);
+    let out = chat
+        .messages
+        .iter()
+        .find(|m| m["tool_call_id"] == "u1")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        out.starts_with("Error: there is no tool called `frobnicate`; available: read, glob, grep"),
+        "got: {out}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

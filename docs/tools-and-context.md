@@ -13,7 +13,7 @@ Entropy is engineered to keep Step-0 base prompt + tool-schema overhead under **
 | **`grep`** | Content search with `context` hunks and `files_only` counts. |
 | **`write`** | File creation/overwrite and `append: true` mode with pre-approval diffs and clobber guards. |
 | **`edit`** | Forgiving multi-strategy matching (exact, indentation-safe, LCS), atomic multi-hunk edits, stale-file guards, closest-snippet hints, unified diffs, batched `post_edit_check`, plus opt-in `--edit-mode hashline` content-hashed line-anchor edits. |
-| **`bash`** | Streaming command execution, lossless-signal test/build output compaction (`cargo`, `pytest`, `go test`, `jest`/`vitest`), idle auto-backgrounding, managed `background: true` jobs (`bg="list\|output:<id>\|wait:<id>\|stop:<id>"`) with process-group cleanup, and opt-in `--persistent-shell`. |
+| **`bash`** | Streaming command execution, lossless-signal test/build output compaction (`cargo`, `pytest`, `go test`, `jest`/`vitest`), idle auto-backgrounding, managed `background: true` jobs (`bg="list\|output:<id>\|wait:<id>\|stop:<id>"`) with process-group cleanup and a one-line `[bg_N exited 0: cmd — bg=output:bg_N]` notice on the next tool result when a job finishes unseen, and opt-in `--persistent-shell`. |
 | **`subagent`** | Isolated delegation in `read_only`, `verify`, and parallel ephemeral git `worktree` modes. |
 
 ### Zero-Idle-Cost Optional Tools
@@ -36,7 +36,7 @@ In interactive TUI, RPC, and ACP sessions (non-minimal mode), Entropy also expos
 
 - **Rolling tokenizer calibration (`TokenCalibrator`)** & live context breakdown (`/context`) with per-turn latency (`llm_ms` vs `tool_ms`, `tok/s`) and cloud USD cost estimates.
 - **KV & prompt cache stability**:
-  - **Frozen Step-0 prefix with append-only deltas**: Mid-session Plan ↔ Build switches or `/tools` changes emit compact `<runtime_update>` deltas instead of mutating Message 0, keeping local and cloud prefix caches hot.
+  - **Frozen Step-0 prefix with append-only deltas**: Mid-session Plan ↔ Build switches or `/tools` changes emit compact `<runtime_update>` deltas instead of mutating Message 0, keeping local and cloud prefix caches hot. Embedders can keep the workspace tool list itself identical across the toggle with `Workspace::with_plan_mode(true)`: `write`/`edit`/`apply_patch`, `bash`, and mutating `lsp` ops stay listed but are refused before approval ("`edit` is disabled in Plan mode; describe the change instead").
   - Local `llama-server`: emits `cache_prompt: true`, pins main turns to Slot `0` and sub-agents to Slot `1`, and surfaces live quant/VRAM/slot telemetry from `llama-server`, Ollama (`/api/ps`), and Unsloth Studio.
   - Anthropic: automatic ephemeral prompt-cache breakpoints + opt-in `cache_warming = "idle"`.
   - OpenAI: emits `prompt_cache_key` for server-side cache routing.
