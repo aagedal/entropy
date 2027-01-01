@@ -1358,10 +1358,14 @@ impl AppState {
                                 })
                             }
                         } else if reachable && !conn.model.is_empty() {
-                            Some(format!(
+                            let connected = format!(
                                 "Connected to {} ({}) · model `{}`.",
                                 conn.source_label, conn.base_url, conn.model
-                            ))
+                            );
+                            Some(match was_warning {
+                                Some(w) => format!("{connected} {w}"),
+                                None => connected,
+                            })
                         } else {
                             was_warning
                                 .or_else(|| Some(format!("Updated endpoint to {}.", conn.base_url)))
@@ -1445,10 +1449,14 @@ impl AppState {
                         })
                     }
                 } else if reachable && !conn.model.is_empty() {
-                    Some(format!(
+                    let connected = format!(
                         "Connected to {} ({}) · model `{}`.",
                         conn.source_label, conn.base_url, conn.model
-                    ))
+                    );
+                    Some(match was_warning {
+                        Some(w) => format!("{connected} {w}"),
+                        None => connected,
+                    })
                 } else {
                     was_warning.or_else(|| Some(format!("Updated endpoint to {}.", conn.base_url)))
                 };
