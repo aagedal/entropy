@@ -281,6 +281,59 @@ impl ApprovalRules {
     }
 }
 
+/// Entries the glob walk may inspect before giving up and treating the glob as escaping.
+const MAX_GLOB_ESCAPE_ENTRIES: usize = 4_096;
+
+/// Returns `true` when an unquoted shell glob in `path` could expand to something that escapes
+/// the workspace (e.g. `rg KEY *` with a `docs -> ../outside` symlink in the folder).
+///
+/// Probing the literal token only finds a missing file, so each glob component is expanded
+/// against the filesystem instead. It over-approximates: every entry in a globbed directory
+/// counts, whether or not the pattern would match it, and a walk over budget counts as escaping.
+fn glob_matches_escape_workspace(
+    path: &std::path::Path,
+    check_path_escape: &impl Fn(&std::path::Path) -> bool,
+) -> bool {
+    fn walk(
+        dir: std::path::PathBuf,
+        rest: &[std::path::Component<'_>],
+        check_path_escape: &impl Fn(&std::path::Path) -> bool,
+        budget: &mut usize,
+    ) -> bool {
+        let mut dir = dir;
+        for (i, comp) in rest.iter().enumerate() {
+            if !comp.as_os_str().to_string_lossy().contains(['*', '?', '[']) {
+                dir.push(comp);
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                return false;
+            };
+            for entry in entries.flatten() {
+                if *budget == 0 {
+                    return true;
+                }
+                *budget -= 1;
+                let entry_path = entry.path();
+                if check_path_escape(&entry_path) {
+                    return true;
+                }
+                if i + 1 < rest.len()
+                    && entry_path.is_dir()
+                    && walk(entry_path, &rest[i + 1..], check_path_escape, budget)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+        check_path_escape(&dir)
+    }
+    let components: Vec<_> = path.components().collect();
+    let mut budget = MAX_GLOB_ESCAPE_ENTRIES;
+    walk(std::path::PathBuf::new(), &components, check_path_escape, &mut budget)
+}
+
 fn bash_command_escapes_workspace_via_symlink_depth(
     cmd: &str,
     initial_dir: &std::path::Path,
@@ -341,6 +394,8 @@ fn bash_command_escapes_workspace_via_symlink_depth(
             }
             seg_dir = next_dir;
         }
+        // Quoted patterns (e.g. `rg 'a.*b'`) never glob, so only expand when the shell would.
+        let seg_has_unquoted_glob = segment_has_unquoted_glob(&seg);
         let check_candidate_str = |raw: &str, base_dir: &std::path::Path, allow_dash: bool| -> bool {
             let check_one = |cand: &str| -> bool {
                 if cand.is_empty() || (!allow_dash && cand.starts_with('-')) {
@@ -352,6 +407,9 @@ fn bash_command_escapes_workspace_via_symlink_depth(
                     base_dir.join(cand)
                 };
                 check_path_escape(&p)
+                    || (seg_has_unquoted_glob
+                        && cand.contains(['*', '?', '['])
+                        && glob_matches_escape_workspace(&p, check_path_escape))
             };
             if check_one(raw) {
                 return true;

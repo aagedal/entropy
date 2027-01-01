@@ -4927,3 +4927,42 @@ fn requires_human_only_review_in_workspace_blocks_guardian_on_symlink_escape() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[cfg(unix)]
+#[test]
+fn symlink_escape_check_expands_unquoted_globs() {
+    let base = std::env::temp_dir().join(format!("entropy-approval-glob-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let ws = base.join("ws");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(ws.join("src/inner")).unwrap();
+    std::fs::create_dir_all(ws.join("clean")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("creds.txt"), "TOPSECRET=1").unwrap();
+    std::fs::write(ws.join("src/main.rs"), "fn main() {}").unwrap();
+    std::fs::write(ws.join("clean/lib.rs"), "").unwrap();
+    std::os::unix::fs::symlink(&outside, ws.join("docs")).unwrap();
+    std::os::unix::fs::symlink(outside.join("creds.txt"), ws.join("src/inner/link")).unwrap();
+
+    let rules = ApprovalRules::default();
+    for cmd in [
+        "rg TOPSECRET *",
+        "rg TOPSECRET d*",
+        "rg TOPSECRET [d]ocs",
+        "ls d?cs",
+        "cat src/*/link",
+        "ls {clean,d*}",
+    ] {
+        assert!(
+            rules.bash_command_escapes_workspace_via_symlink(&bash_args(cmd), &ws),
+            "`{cmd}` can expand to a symlink outside the workspace"
+        );
+    }
+    for cmd in ["ls clean/*.rs", "rg TOPSECRET clean/*", "rg 'a.*b' clean"] {
+        assert!(
+            !rules.bash_command_escapes_workspace_via_symlink(&bash_args(cmd), &ws),
+            "`{cmd}` only reaches files inside the workspace"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
