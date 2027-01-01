@@ -296,9 +296,54 @@ fn is_swarm_control_or_bg_subagent(arguments: &str) -> bool {
     has_action || is_bg
 }
 
+/// Plan-mode guard covering every tool the engine dispatches, returned before hooks or approval
+/// so nothing is prompted (or auto-approved under `approvals = "never"`) only to be refused.
+///
+/// Plan mode keeps the Build-mode tool list byte-identical (prompt caches survive the toggle),
+/// so side-effecting tools stay listed and are refused here instead: workspace edits, `bash`
+/// and mutating `lsp` ops, `verify`/`worktree` sub-agents and worktree patch applies, steering a
+/// background worker, custom tools, and any provider tool not known to be read-only (MCP tools,
+/// `memory`/`board` writes). Read-only tools plus `tasks` (session to-do list) and `ask_user`
+/// stay available.
+pub(super) fn plan_mode_call_refusal(call: &ToolCall, cfg: &TurnConfig) -> Option<String> {
+    if !cfg.workspace.is_plan_mode() {
+        return None;
+    }
+    if call.name == "subagent" && cfg.subagents.is_some() {
+        let args = crate::wire::parse_tool_args_object(&call.arguments);
+        let flag = |key: &str| {
+            args.as_ref()
+                .and_then(|v| v.get(key).and_then(Value::as_bool))
+                .unwrap_or(false)
+        };
+        let action = args
+            .as_ref()
+            .and_then(|v| v.get("action").and_then(Value::as_str))
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let refused = if let Some(action) = action {
+            !matches!(action.as_str(), "status" | "wait" | "cancel")
+        } else if extract_subagent_apply_patch_path(&call.arguments).is_some() {
+            !flag("dry_run")
+        } else {
+            !SubagentMode::from_args(&call.arguments).is_readonly()
+        };
+        return refused.then(|| {
+            "Error: only `read_only` sub-agents run in Plan mode (`verify`/`worktree` modes, applying patches and steering workers are disabled); describe the work instead.".to_string()
+        });
+    }
+    if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(&call.name)) {
+        return provider.plan_mode_refusal(&call.name, &call.arguments);
+    }
+    cfg.workspace.plan_mode_refusal(&call.name, &call.arguments)
+}
+
 /// Returns true when a tool call is purely read-only and never requires interactive approval,
 /// making it safe to execute concurrently alongside other read-only calls in the same batch.
 pub(super) fn is_parallel_readonly_call(call: &ToolCall, cfg: &TurnConfig) -> bool {
+    if plan_mode_call_refusal(call, cfg).is_some() {
+        return false;
+    }
     // `has_rewrite_for_tool` also covers `batch` when a redaction hook is scoped to an operation
     // it can chain (`read`, `grep`, ...); such calls must take the sequential hook-running path.
     if cfg.hooks.as_ref().is_some_and(|h| {
@@ -334,6 +379,9 @@ pub(super) fn is_parallel_readonly_call(call: &ToolCall, cfg: &TurnConfig) -> bo
 /// Returns true when a `subagent` call runs in an isolated context (`read_only` or ephemeral
 /// `worktree`) and the sub-agent handler allows concurrent execution.
 fn is_parallel_isolated_subagent_call(call: &ToolCall, cfg: &TurnConfig) -> bool {
+    if plan_mode_call_refusal(call, cfg).is_some() {
+        return false;
+    }
     if cfg.hooks.as_ref().is_some_and(|h| {
         h.has_event_for_tool(HookEvent::PreTool, &call.name)
             || h.has_event_for_tool(HookEvent::PostTool, &call.name)
@@ -1236,6 +1284,7 @@ async fn run_turn_inner(
             for item in dangling {
                 let policy = replay_policy_for_tool_call(&item.call, &cfg);
                 let tool_disabled = cfg.minimal_context
+                    || plan_mode_call_refusal(&item.call, &cfg).is_some()
                     || (matches!(item.call.name.as_str(), "read" | "glob" | "grep" | "lsp")
                         && !cfg.workspace.is_tool_enabled(&item.call.name))
                     || (item.call.name == "tasks" && (cfg.non_interactive || !cfg.tasks_enabled));
@@ -3210,6 +3259,8 @@ async fn run_turn_inner(
                     "Error: Your `{}` tool call arguments were truncated at the output/context token limit and could not be parsed. Retry with a smaller edit or shorter arguments.",
                     call.name
                 )
+            } else if let Some(refusal) = plan_mode_call_refusal(call, &cfg) {
+                refusal
             } else if let Some(hooks) = &cfg.hooks
                 && hooks.has_event(HookEvent::PreTool)
                 && let Some(hook_short_circuit) = match hooks
@@ -3378,10 +3429,6 @@ async fn run_turn_inner(
                     }
                     Err(msg) => msg,
                 }
-            } else if let Some(refusal) =
-                cfg.workspace.plan_mode_refusal(&call.name, &call.arguments)
-            {
-                refusal
             } else if !crate::tools::Workspace::is_builtin_tool_name(&call.name)
                 && !offered_tool_names(&tools).contains(&call.name.as_str())
             {
