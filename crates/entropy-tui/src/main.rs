@@ -506,6 +506,41 @@ struct Cli {
     ssh: Option<String>,
 }
 
+/// Resolves the configured (or auto-detected) endpoint for `entropy doctor` with a hard time cap,
+/// then reads the probed local-server metadata. Remote endpoints and external harnesses are
+/// skipped; an unreachable local server is reported rather than failing the audit.
+async fn doctor_local_server_snapshot(
+    spec: &ConnectionSpec,
+) -> Option<entropy::LocalServerSnapshot> {
+    if spec.external_harness.is_some() {
+        return None;
+    }
+    let resolved = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        connect::resolve_connection_spec(spec.clone()),
+    )
+    .await;
+    match resolved {
+        Ok(conn) if !conn.is_external_harness() => entropy::local_server_snapshot(
+            &conn.base_url,
+            &conn.model,
+            conn.reachable,
+            conn.startup_warning.as_deref(),
+            &conn.available_models,
+        ),
+        Ok(_) => None,
+        Err(_) => spec.url.as_deref().and_then(|url| {
+            entropy::local_server_snapshot(
+                url,
+                spec.model.as_deref().unwrap_or(""),
+                false,
+                Some("Timed out waiting for the server to answer."),
+                &[],
+            )
+        }),
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     struct OffloadCleanupGuard;
@@ -1005,13 +1040,15 @@ async fn main() -> anyhow::Result<()> {
                     .and_then(entropy::infer_context_window)
             })
             .unwrap_or(connect::DEFAULT_CONTEXT_WINDOW);
+        let server = doctor_local_server_snapshot(&spec).await;
         let report = entropy::audit_workspace(
             project_name,
             &raw_workspace_root,
             ctx_window,
             &loaded.config,
             &loaded.trust,
-        );
+        )
+        .with_local_server(server.as_ref());
         if cli.output == OutputFormat::Jsonl {
             println!("{}", serde_json::to_string(&report)?);
         } else {
