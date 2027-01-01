@@ -3203,6 +3203,14 @@ async fn run_turn_inner(
                     }
                     Err(msg) => msg,
                 }
+            } else if !crate::tools::Workspace::is_builtin_tool_name(&call.name)
+                && !offered_tool_names(&tools).contains(&call.name.as_str())
+            {
+                let offered = offered_tool_names(&tools);
+                format!(
+                    "Error: {}",
+                    crate::wire::unknown_tool_message(&call.name, &offered)
+                )
             } else {
                 match authorize_call(
                     sessions,

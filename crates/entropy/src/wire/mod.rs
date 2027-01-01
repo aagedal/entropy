@@ -16,6 +16,7 @@
 
 
 mod anthropic;
+mod arg_check;
 mod capabilities;
 pub(crate) mod gemini;
 mod recovery;
@@ -69,6 +70,7 @@ use capabilities::{get_cached_ttl, insert_cached_ttl};
 use recovery::parse_http_date_unix_secs;
 #[allow(unused_imports)]
 pub(crate) use repair::{find_inline_code_span_ranges, is_valid_json_object};
+pub use arg_check::{ArgDiagnostics, diagnose_tool_arguments, unknown_tool_message};
 pub use repair::{
     coerce_value_with_schema, extract_text_tool_calls, find_tool_parameters_schema,
     parse_tool_args_object, repair_tool_arguments, repair_tool_arguments_with_schema,

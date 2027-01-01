@@ -225,6 +225,15 @@ impl Workspace {
         }
     }
 
+    /// Returns `true` for the names of built-in workspace tools (whether or not this workspace
+    /// currently exposes them), so callers can route them here for precise refusal messages.
+    pub fn is_builtin_tool_name(name: &str) -> bool {
+        matches!(
+            name,
+            "read" | "glob" | "grep" | "write" | "edit" | "apply_patch" | "bash" | "lsp"
+        )
+    }
+
     /// Returns `true` when workspace tool `name` is permitted by both hard capabilities and the
     /// active [`super::ToolSet`].
     pub fn is_tool_enabled(&self, name: &str) -> bool {
@@ -963,6 +972,18 @@ impl Workspace {
         {
             return format!("Error: tool `{name}` is disabled in the active toolset.");
         }
+        // Schema-derived, value-free argument diagnostics. A missing required field fails every
+        // handler, so report it up front; other mismatches only annotate a handler error because
+        // handlers accept some documented aliases (e.g. `lsp` `op: "refs"`).
+        let arg_hint = schema
+            .map(|schema| crate::wire::diagnose_tool_arguments(&args, schema))
+            .filter(|diag| !diag.is_empty());
+        if let Some(diag) = &arg_hint
+            && diag.has_missing_required()
+            && let Some(msg) = diag.message(name)
+        {
+            return format!("Error: {msg}");
+        }
         let defer_offload = max_inline_chars == Some(super::DEFER_OFFLOAD_INLINE_CAP);
         let read_budget = max_inline_chars
             .filter(|_| !defer_offload)
@@ -992,7 +1013,10 @@ impl Workspace {
                 self.bash_for_call(call_id, &args, cancel.clone(), on_output)
                     .await
             }
-            _ => Err(format!("there is no tool called `{name}` here")),
+            _ => Err(crate::wire::unknown_tool_message(
+                name,
+                &crate::engine::offered_tool_names(defs),
+            )),
         };
         match result {
             Ok(mut text) => {
@@ -1055,7 +1079,10 @@ impl Workspace {
                     }
                 }
             }
-            Err(e) => format!("Error: {e}"),
+            Err(e) => match arg_hint.and_then(|diag| diag.message(name)) {
+                Some(hint) => format!("Error: {e}\nSchema: {hint}"),
+                None => format!("Error: {e}"),
+            },
         }
     }
 

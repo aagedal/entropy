@@ -5357,3 +5357,40 @@ async fn flooding_stdout_does_not_starve_process_timeout() {
         "flooding stdout starved deadline: took {elapsed:?}"
     );
 }
+
+#[tokio::test]
+async fn schema_derived_argument_errors_are_short_and_value_free() {
+    let (root, ws) = workspace("argcheck");
+    // Missing required field fails fast with the schema's field names.
+    let res = run(
+        &ws,
+        "write",
+        json!({"path": "src/x.rs", "contents": "SECRET_BODY"}),
+    )
+    .await;
+    assert_eq!(
+        res,
+        "Error: write: missing required `content`; remove unknown field `contents`"
+    );
+    assert!(!root.join("app/src/x.rs").exists());
+    // Other mismatches annotate the handler's own error without echoing values.
+    let res = run(
+        &ws,
+        "edit",
+        json!({"path": "src/lib.rs", "old": "SECRET_OLD", "new": "SECRET_NEW"}),
+    )
+    .await;
+    assert!(res.starts_with("Error: "), "{res}");
+    assert!(
+        res.contains("Schema: edit: remove unknown fields `old`, `new`"),
+        "{res}"
+    );
+    assert!(!res.contains("SECRET"), "{res}");
+    // Unknown tools list what is available.
+    let res = run(&ws, "frobnicate", json!({})).await;
+    assert_eq!(
+        res,
+        "Error: there is no tool called `frobnicate`; available: read, glob, grep, write, edit"
+    );
+    std::fs::remove_dir_all(root).ok();
+}
