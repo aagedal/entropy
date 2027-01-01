@@ -176,6 +176,7 @@ enum BrokerRequest {
 }
 
 /// One request frame on the broker socket: the shared secret plus the request itself.
+#[cfg(unix)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct BrokerEnvelope {
     #[serde(default)]
@@ -550,6 +551,8 @@ async fn handle_broker_request(req: BrokerRequest, state: &BrokerState) -> Broke
 #[derive(Debug, Clone)]
 pub struct McpBrokerClient {
     socket_path: PathBuf,
+    // Only sent by the Unix transport; the broker is Unix-only.
+    #[cfg_attr(not(unix), allow(dead_code))]
     token: String,
 }
 
