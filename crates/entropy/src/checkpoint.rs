@@ -2314,9 +2314,27 @@ impl CheckpointRecorder {
         files: BTreeMap<PathBuf, Option<Vec<u8>>>,
     ) -> Option<TurnCheckpoint> {
         if let Some((repo_root, tree_before)) = self.git_baseline.get() {
-            if let Some(tree_after) = capture_git_tree_snapshot(repo_root)
-                && tree_after != *tree_before
-            {
+            let tree_after = capture_git_tree_snapshot(repo_root);
+            let Some(tree_after) = tree_after else {
+                // With a baseline, per-`bash` snapshots were skipped, so the git tree is the only
+                // record of shell-made changes. The after-snapshot failing (a file the agent made
+                // unreadable, e.g. root-owned output from `docker run`, or a timeout) must not
+                // drop it: restore recomputes the current tree itself, and fails loudly if it
+                // still can't, instead of `/undo` silently skipping the shell changes. Keep every
+                // per-file snapshot too, since ignored files can't be told apart without it.
+                tracing::warn!(
+                    repo = %repo_root.display(),
+                    "end-of-turn git snapshot failed; keeping the turn-start tree for /undo"
+                );
+                return Some(TurnCheckpoint {
+                    turn_message_index: self.turn_message_index,
+                    label: self.label.clone(),
+                    files,
+                    git_tree_before: Some(tree_before.clone()),
+                    git_repo_root: Some(repo_root.clone()),
+                });
+            };
+            if tree_after != *tree_before {
                 let mut in_repo = BTreeMap::new();
                 let mut outside_repo = BTreeMap::new();
                 for (p, contents) in files {
@@ -2767,6 +2785,57 @@ mod tests {
             assert!(!report.restored.is_empty() || !report.removed.is_empty());
             assert!(redo.git_tree_before.is_some());
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_tree_checkpoint_survives_a_failed_end_of_turn_snapshot() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        if unsafe { libc::geteuid() } == 0 {
+            // Root can read the 0000 file, so the end-of-turn snapshot would not fail.
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "entropy-ckpt-git-snapfail-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        if !Command::new("git")
+            .arg("init")
+            .current_dir(&dir)
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let tracked = dir.join("main.rs");
+        std::fs::write(&tracked, "v1\n").unwrap();
+
+        let rec = CheckpointRecorder::new_in_workspace(0, "shell edit", &dir);
+        assert!(rec.has_git_baseline_for(&dir.canonicalize().unwrap()));
+        // A shell command changes a tracked file (no per-file snapshot, the baseline covers it)
+        // and leaves behind a file `git add -A` can't read.
+        std::fs::write(&tracked, "v2\n").unwrap();
+        let unreadable = dir.join("root-owned.bin");
+        std::fs::write(&unreadable, "x").unwrap();
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let ckpt = rec.take_finish();
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let ckpt = ckpt.expect("a failed after-snapshot must still yield a checkpoint");
+        assert!(ckpt.git_tree_before.is_some(), "{ckpt:?}");
+
+        // Once the file is readable again, /undo restores the shell-made change.
+        ckpt.restore_in(std::slice::from_ref(&dir)).unwrap();
+        assert_eq!(std::fs::read_to_string(&tracked).unwrap(), "v1\n");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
