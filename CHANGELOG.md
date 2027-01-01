@@ -2,6 +2,21 @@
 
 All notable changes to Entropy are documented in this file.
 
+## [Unreleased]
+
+### Security
+- The agent can no longer edit files inside `.git` (repository config, hooks) with `write`, `edit` or `apply_patch`. Git config can run commands, and `git status`/`git diff` run without asking, so such edits now need a shell command you approve.
+- Agent shell commands run with git's `safe.bareRepository=explicit`, so git won't treat a look-alike repository the agent wrote as plain files as real. Use `--git-dir` to work with a bare repository.
+- Commands with unquoted globs (`rg KEY *`) now ask first when the glob could reach a symlink pointing outside the project, the same as naming that symlink directly.
+- With `hidden_paths` set and the sandbox on, `git log -p`, `git show`, `git diff --cached` and similar now ask first, because they can print a hidden file that was committed or staged.
+
+### Fixes
+- `/stats` now loads your older history even if you ran a turn before opening it for the first time after upgrading.
+- Live output from commands with progress bars (`curl -#`, `docker pull`) shows the latest frame instead of filling the screen.
+- Remote (SSH) commands that print more than 8 MiB report their real exit code, and oversized remote files say so instead of showing an empty error.
+- One MCP server with a very large tool list no longer erases the offline tool cache for all your other servers.
+- A failing `worktree_setup_command` that leaves a background job running now shows its output in the error.
+
 ## [0.22.0] - 2026-12-30
 
 ### What's new
