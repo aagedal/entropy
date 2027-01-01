@@ -2815,7 +2815,7 @@ impl AppState {
                             _ => {
                                 if self.pending_reviews.is_empty() {
                                     self.push_notice(
-                                        "No pending memory/skill suggestions. Enable `background_review = true` in config.toml or run `/learn` to curate notes.",
+                                        "No pending memory/skill suggestions. Notes from `/learn` or `/memory add` that would replace an existing MEMORY.md line are queued here for approval.",
                                         false,
                                     );
                                 } else {
@@ -2899,6 +2899,23 @@ impl AppState {
                     "add" => {
                         if arg.is_empty() {
                             self.push_notice("Usage: `/memory add <note>`.", true);
+                            return CommandAction::None;
+                        }
+                        // A note that updates an existing bullet is staged as "replace line N"
+                        // instead of appended next to the contradicted line.
+                        if let Ok(Some(r)) =
+                            entropy::project_memory_replacement(&self.workspace_root, arg)
+                        {
+                            let line = r.line;
+                            let old = entropy::tools::clip(&r.old, 72);
+                            let queued =
+                                self.queue_memory_update(arg.to_string(), "/memory add".into(), r);
+                            self.push_notice(
+                                format!(
+                                    "This note looks like an update to line {line} of {PROJECT_MEMORY_FILE} (\"{old}\"). {queued}"
+                                ),
+                                false,
+                            );
                             return CommandAction::None;
                         }
                         match append_project_memory(&self.workspace_root, arg) {
@@ -4182,6 +4199,25 @@ impl AppState {
                     CommandAction::None
                 }
             }
+        }
+    }
+
+    /// Stages a project-memory note that supersedes an existing `MEMORY.md` bullet in the
+    /// pending review queue and returns a short user-facing sentence describing the outcome.
+    pub(crate) fn queue_memory_update(
+        &mut self,
+        content: String,
+        reason: String,
+        replaces: entropy::MemoryReplacement,
+    ) -> String {
+        match self
+            .pending_reviews
+            .push_memory_update(content, reason, replaces)
+        {
+            Some(id) => format!(
+                "Memory update queued as #{id} — `/memory review` (approve to replace, or `/memory review approve {id} append` to keep both)."
+            ),
+            None => "That update is already queued — `/memory review`.".to_string(),
         }
     }
 

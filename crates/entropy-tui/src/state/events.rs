@@ -1109,7 +1109,23 @@ impl AppState {
                 }
                 match result {
                     Ok(res) => {
-                        if res.added.is_empty() {
+                        let queued = res.superseding.len();
+                        for (note, replaces) in res.superseding.iter().cloned() {
+                            self.pending_reviews.push_memory_update(
+                                note,
+                                "/learn".into(),
+                                replaces,
+                            );
+                        }
+                        if res.added.is_empty() && queued > 0 {
+                            self.push_notice(
+                                format!(
+                                    "Memory update queued — /memory review ({queued} learned note(s) would replace existing lines in {}).",
+                                    entropy::PROJECT_MEMORY_FILE
+                                ),
+                                false,
+                            );
+                        } else if res.added.is_empty() {
                             let note = if res.skipped_over_cap > 0 {
                                 format!(
                                     "No new notes added — {} is at its {}-char cap (run `/memory edit` to trim).",
@@ -1137,9 +1153,16 @@ impl AppState {
                             } else {
                                 String::new()
                             };
+                            let queued_note = if queued > 0 {
+                                format!(
+                                    "\nMemory update queued — /memory review ({queued} note(s) would replace existing lines)."
+                                )
+                            } else {
+                                String::new()
+                            };
                             self.push_notice(
                                 format!(
-                                    "Learned {} note(s) into {}{cap_note}:\n{bullets}",
+                                    "Learned {} note(s) into {}{cap_note}:\n{bullets}{queued_note}",
                                     res.added.len(),
                                     res.path.display()
                                 ),

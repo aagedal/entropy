@@ -7638,3 +7638,70 @@ fn memory_review_offers_replace_for_superseding_note_and_supports_append() {
 
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn memory_add_queues_superseding_note_and_appends_plain_note() {
+    let mut state = test_state();
+    let ws = state.workspace_root.clone();
+    let mem = ws.join(".entropy/MEMORY.md");
+    std::fs::create_dir_all(mem.parent().unwrap()).unwrap();
+    let original = "# Project Memory\n\n- Default branch is main\n";
+    std::fs::write(&mem, original).unwrap();
+
+    let _ = state.handle_slash_command("/memory add Default branch is dev");
+    let notice = state.notices.last().unwrap().text.clone();
+    assert!(notice.contains("update to line 3"), "{notice}");
+    assert!(notice.contains("Memory update queued as #1"), "{notice}");
+    assert_eq!(std::fs::read_to_string(&mem).unwrap(), original);
+    assert_eq!(state.pending_reviews.len(), 1);
+    let replaces = state.pending_reviews.items()[0].replaces.clone().unwrap();
+    assert_eq!(replaces.line, 3);
+
+    // Plain new notes keep the direct-append path.
+    let _ = state.handle_slash_command("/memory add Prefer `rg` over grep");
+    assert!(state.notices.last().unwrap().text.contains("Saved note"));
+    assert_eq!(state.pending_reviews.len(), 1);
+
+    let _ = state.handle_slash_command("/memory review approve 1");
+    assert_eq!(
+        std::fs::read_to_string(&mem).unwrap(),
+        "# Project Memory\n\n- Default branch is dev\n- Prefer `rg` over grep\n"
+    );
+    assert!(state.pending_reviews.is_empty());
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn learn_result_queues_superseding_notes_with_notice() {
+    let mut state = test_state();
+    let seq = state.workspace_seq;
+    state.apply_event(TuiEvent::LearnMemoryFinished {
+        seq,
+        result: Ok(entropy::LearnMemoryResult {
+            path: state.workspace_root.join(".entropy/MEMORY.md"),
+            added: vec![],
+            skipped_duplicates: 0,
+            skipped_over_cap: 0,
+            superseding: vec![(
+                "Default branch is dev".into(),
+                entropy::MemoryReplacement {
+                    line: 3,
+                    old: "Default branch is main".into(),
+                },
+            )],
+            usage: None,
+        }),
+    });
+    let notice = state.notices.last().unwrap().text.clone();
+    assert!(
+        notice.starts_with("Memory update queued — /memory review"),
+        "{notice}"
+    );
+    assert_eq!(state.pending_reviews.len(), 1);
+    let item = &state.pending_reviews.items()[0];
+    assert_eq!(item.reason, "/learn");
+    assert_eq!(item.replaces.as_ref().unwrap().line, 3);
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
