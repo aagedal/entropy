@@ -1308,6 +1308,7 @@ async fn rpc_mcp_read_resource_and_get_prompt_respect_runtime_mode_and_sandbox()
     sync_rpc_mcp_manager(
         &unit_cfg,
         false,
+        unit_cfg.capabilities,
         &mut active_cfgs,
         &mut mgr_opt,
         &mut pending_opt,
@@ -1637,4 +1638,144 @@ fn rpc_effective_toolset_intersects_plan_mode_with_base_except_minimal() {
     );
     cfg.capabilities.subagents = false;
     assert!(!rpc_effective_toolset(&cfg, true).subagent);
+}
+
+#[tokio::test]
+async fn rpc_plan_mode_keeps_tools_byte_identical_and_refuses_side_effects() {
+    use crate::tests::{captured_tools, spawn_capturing_sse, sse_text, sse_tool_calls, tool_result};
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-rpc-plan-stable-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("note.txt"), "original\n").unwrap();
+    let (base_url, captured) = spawn_capturing_sse(vec![
+        sse_tool_calls(&[
+            (
+                "c_edit",
+                "edit",
+                json!({"path": "note.txt", "old_string": "original", "new_string": "changed"}),
+            ),
+            ("c_bash", "bash", json!({"command": "touch bash_ran.txt"})),
+            ("c_lint", "lint", json!({})),
+        ]),
+        sse_text("Plan ready."),
+        sse_text("Built."),
+    ])
+    .await;
+    let mut conn = Connection::pending(&crate::connect::ConnectionSpec::default());
+    conn.base_url = base_url;
+    conn.model = "mock-model".into();
+    conn.context_window = 32_768;
+    conn.reachable = true;
+    conn.connecting = false;
+    let mut config = EntropyConfig::default();
+    config.tools.push(entropy::CustomToolConfig {
+        name: "lint".into(),
+        description: "Lint the project".into(),
+        command: "touch custom_ran.txt".into(),
+        parameters: None,
+        read_only: true,
+    });
+    let store = ChatStore::at(dir.join("chats"));
+    let project_id = project_id_for_path(&dir);
+    let chat = Chat::new(&project_id);
+    let chat_id = chat.id.clone();
+
+    let (mut client_tx, server_rx) = tokio::io::duplex(64 * 1024);
+    let out_buf = Arc::new(Mutex::new(Vec::new()));
+    let writer: Box<dyn Write + Send> = Box::new(SharedBuf(out_buf.clone()));
+    let rpc_cfg = RpcConfig {
+        workspace_root: dir.clone(),
+        store: store.clone(),
+        connection: conn,
+        config,
+        approvals: ApprovalPolicy::Never,
+        sandbox: SandboxMode::Off,
+        capabilities: WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: false,
+        },
+        start_in_plan_mode: true,
+        initial_chat: chat,
+        max_steps: 4,
+        include_deltas: false,
+        workspace_trusted: true,
+        persistent: false,
+        ssh_target: None,
+    };
+    let server = tokio::spawn(async move {
+        run_rpc_io(rpc_cfg, BufReader::new(server_rx), writer)
+            .await
+            .unwrap();
+    });
+    let idle_states = |buf: &Arc<Mutex<Vec<u8>>>| {
+        parsed_lines(buf)
+            .iter()
+            .filter(|v| v["type"] == "state" && v["busy"] == false)
+            .count()
+    };
+    let wait_idle = |n: usize| {
+        let buf = out_buf.clone();
+        async move {
+            for _ in 0..400 {
+                if idle_states(&buf) >= n {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+            panic!("turn did not finish: {}", String::from_utf8_lossy(&buf.lock().unwrap()));
+        }
+    };
+
+    let ready = wait_for_event(&out_buf, |v| v["type"] == "ready").await;
+    assert_eq!(ready["mode"], "plan");
+    let idle0 = idle_states(&out_buf);
+    client_tx
+        .write_all(b"{\"id\":\"p1\",\"cmd\":\"prompt\",\"text\":\"plan it\"}\n")
+        .await
+        .unwrap();
+    wait_idle(idle0 + 1).await;
+    client_tx
+        .write_all(b"{\"id\":\"m1\",\"cmd\":\"set_mode\",\"mode\":\"build\"}\n")
+        .await
+        .unwrap();
+    wait_for_event(&out_buf, |v| v["type"] == "response" && v["id"] == "m1").await;
+    let idle1 = idle_states(&out_buf);
+    client_tx
+        .write_all(b"{\"id\":\"p2\",\"cmd\":\"prompt\",\"text\":\"build it\"}\n")
+        .await
+        .unwrap();
+    wait_idle(idle1 + 1).await;
+    client_tx
+        .write_all(b"{\"id\":\"q1\",\"cmd\":\"quit\"}\n")
+        .await
+        .unwrap();
+    server.await.unwrap();
+
+    let chat = store.load(&project_id, &chat_id).unwrap();
+    for id in ["c_edit", "c_bash", "c_lint"] {
+        assert!(
+            tool_result(&chat.messages, id).contains("Plan mode"),
+            "{id}: {}",
+            tool_result(&chat.messages, id)
+        );
+    }
+    assert_eq!(std::fs::read_to_string(dir.join("note.txt")).unwrap(), "original\n");
+    assert!(!dir.join("bash_ran.txt").exists() && !dir.join("custom_ran.txt").exists());
+    let plan_tools = captured_tools(&captured, 0);
+    assert_eq!(plan_tools, captured_tools(&captured, 2));
+    for name in ["edit", "write", "bash", "lint"] {
+        assert!(
+            plan_tools.contains(&format!("\"name\":\"{name}\"")),
+            "{name} missing: {plan_tools}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
