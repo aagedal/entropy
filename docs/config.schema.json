@@ -618,10 +618,6 @@
         }
       }
     },
-    "mcp_shared_broker": {
-      "type": "boolean",
-      "description": "Opt-in cross-process shared MCP broker (`entropy --mcp-broker`) to pool stdio MCP connections across terminals/worktrees."
-    },
     "mcp": {
       "type": "object",
       "additionalProperties": {

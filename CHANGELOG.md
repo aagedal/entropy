@@ -10,7 +10,7 @@ All notable changes to Entropy are documented in this file.
 - Agent shell commands run with git's `safe.bareRepository=explicit`, so git won't treat a look-alike repository the agent wrote as plain files as real. Use `--git-dir` to work with a bare repository.
 - Commands with unquoted globs (`rg KEY *`) now ask first when the glob could reach a symlink pointing outside the project, the same as naming that symlink directly.
 - With `hidden_paths` set and the sandbox on, `git log -p`, `git show`, `git diff --cached` and similar now ask first, because they can print a hidden file that was committed or staged.
-- The shared MCP broker (`entropy --mcp-broker`) now requires a secret from `~/.config/entropy/mcp-broker.token`. Before, a sandboxed shell command could connect to its socket and have it start any program outside the sandbox.
+- Removed the shared MCP broker (`entropy --mcp-broker` and the `mcp_shared_broker` setting). Nothing in Entropy connected to it, and a sandboxed command could use its socket to start programs outside the sandbox.
 - In Plan mode, Entropy refuses edit, delete, move and run requests from external ACP agents, even with `approvals = "never"`. Before, an agent that didn't support a `plan` mode got them approved automatically.
 
 ### Fixes
