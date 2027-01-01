@@ -35,6 +35,7 @@ pub mod import;
 pub mod lsp;
 pub mod mcp;
 pub mod memory_review;
+pub mod memory_supersede;
 pub mod mentions;
 pub mod models;
 pub mod path_rules;
@@ -177,15 +178,18 @@ pub use prompt::{
     clear_project_memory, distill_project_memory, distill_project_memory_with_masker,
     global_memory_path, load_global_memory,
     load_project_memory, parse_learned_memory_bullets, parse_memory_notes, project_memory_path,
-    remove_project_memory_note_at, save_raw_project_memory, tool_prompt_lines,
-    update_project_memory_note_at,
+    project_memory_replacement, remove_project_memory_note_at, replace_project_memory_line,
+    save_raw_project_memory, tool_prompt_lines, update_project_memory_note_at,
 };
 pub use sandbox::{
     LandlockPolicy, LinuxSandboxBackend, SandboxMode, SandboxedShellRunner,
     build_linux_landlock_policy, build_linux_landlock_policy_with_rules, expand_sandbox_path,
     is_sandbox_denial_output,
 };
-pub use memory_review::{PendingMemorySuggestion, PendingReviewQueue, SuggestionTarget};
+pub use memory_review::{
+    ApproveMode, PendingMemorySuggestion, PendingReviewQueue, SuggestionTarget,
+};
+pub use memory_supersede::MemoryReplacement;
 pub use secrets::{
     MIN_MASKABLE_SECRET_LEN, PROVIDER_SECRET_ENV_VARS, SecretMasker, StreamingSecretMasker,
     collect_config_direct_secrets, collect_config_secret_env_vars,
