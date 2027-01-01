@@ -5,6 +5,7 @@ All notable changes to Entropy are documented in this file.
 ## [Unreleased]
 
 ### Security
+- Sandboxed commands can no longer read Agent Superviser's local API key (`~/.local/share/agentsuperviser/keys`, or the matching folder on macOS), which Entropy reads to connect to it.
 - The agent can no longer edit files inside `.git` (repository config, hooks) with `write`, `edit` or `apply_patch`. Git config can run commands, and `git status`/`git diff` run without asking, so such edits now need a shell command you approve.
 - Agent shell commands run with git's `safe.bareRepository=explicit`, so git won't treat a look-alike repository the agent wrote as plain files as real. Use `--git-dir` to work with a bare repository.
 - Commands with unquoted globs (`rg KEY *`) now ask first when the glob could reach a symlink pointing outside the project, the same as naming that symlink directly.

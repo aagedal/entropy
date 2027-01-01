@@ -18,6 +18,9 @@ const SENSITIVE_HOME_RELPATHS: &[&str] = &[
     ".docker",
     ".local/share/keyrings",
     "Library/Keychains",
+    // Agent Superviser's local API key, which `entropy` reads (unsandboxed) to connect to it.
+    ".local/share/agentsuperviser/keys",
+    "Library/Application Support/me.aagedal.AgentSuperviser/keys",
 ];
 
 /// Credential files inside otherwise-writable cache directories (denied in Seatbelt without
@@ -464,7 +467,7 @@ pub(super) fn custom_cache_credential_targets_with_env(
 }
 
 /// Collects validated custom credential paths redirected via environment variables
-/// (`XDG_CONFIG_HOME`, `GNUPGHOME`, `DOCKER_CONFIG`, `AWS_*`, `KUBECONFIG`).
+/// (`XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `GNUPGHOME`, `DOCKER_CONFIG`, `AWS_*`, `KUBECONFIG`).
 pub(super) fn custom_env_sensitive_targets_with_env(
     home: Option<&Path>,
     workspace_root: Option<&Path>,
@@ -493,6 +496,9 @@ pub(super) fn custom_env_sensitive_targets_with_env(
         for sub in ["entropy", "gh", "gcloud"] {
             push_custom(xdg.join(sub));
         }
+    }
+    if let Some(xdg) = env_get("XDG_DATA_HOME").and_then(|v| expand_env_override_path(&v, home)) {
+        push_custom(xdg.join("agentsuperviser").join("keys"));
     }
     for var in [
         "GNUPGHOME",
