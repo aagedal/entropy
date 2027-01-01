@@ -2705,10 +2705,13 @@ impl AppState {
                         let mut parts = arg.split_whitespace();
                         let action = parts.next().unwrap_or("").to_ascii_lowercase();
                         let id_arg = parts.next().and_then(|s| s.parse::<u64>().ok());
+                        let append_flag = parts
+                            .next()
+                            .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "append" | "--append"));
                         match action.as_str() {
                             "approve" | "apply" | "accept" => {
                                 let Some(id) = id_arg else {
-                                    self.push_notice("Usage: /memory review approve <id>", true);
+                                    self.push_notice("Usage: /memory review approve <id> [append]", true);
                                     return CommandAction::None;
                                 };
                                 if !self.capabilities.edits {
@@ -2763,7 +2766,12 @@ impl AppState {
                                         target,
                                         entropy::SuggestionTarget::Skill { .. }
                                     );
-                                    match self.pending_reviews.approve(id, &self.workspace_root) {
+                                    let mode = if append_flag {
+                                        entropy::ApproveMode::Append
+                                    } else {
+                                        entropy::ApproveMode::Suggested
+                                    };
+                                    match self.pending_reviews.approve_with(id, &self.workspace_root, mode) {
                                         Ok(msg) => {
                                             if is_skill {
                                                 self.refresh_skills();
@@ -2798,6 +2806,7 @@ impl AppState {
                                         false,
                                     );
                                 } else {
+                                    self.pending_reviews.refresh_replacements(&self.workspace_root);
                                     let mut lines = vec![format!(
                                         "Pending memory/skill review ({}):",
                                         self.pending_reviews.len()
@@ -2814,8 +2823,18 @@ impl AppState {
                                             entropy::tools::clip(&item.content, 72),
                                             item.reason
                                         ));
+                                        if let Some(r) = &item.replaces {
+                                            lines.push(format!(
+                                                "      ↳ replaces line {}: {}",
+                                                r.line,
+                                                entropy::tools::clip(&r.old, 72)
+                                            ));
+                                        }
                                     }
                                     lines.push("Run `/memory review approve <id>` or `/memory review dismiss <id>`.".into());
+                                    if self.pending_reviews.items().iter().any(|i| i.replaces.is_some()) {
+                                        lines.push("Notes marked ↳ replace that line on approval; add `append` (`/memory review approve <id> append`) to keep both.".into());
+                                    }
                                     self.push_notice(lines.join("\n"), false);
                                 }
                             }
