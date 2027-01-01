@@ -1433,6 +1433,89 @@ async fn persistent_shell_runner_works_inside_bwrap_sandbox() {
 }
 
 #[test]
+fn shell_env_appends_safe_bare_repository_after_existing_git_config_entries() {
+    let env_of = |cmd: &std::process::Command, key: &str| -> Option<String> {
+        cmd.get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new(key))
+            .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+    };
+
+    let mut fresh = std::process::Command::new("sh");
+    fresh.env("GIT_CONFIG_COUNT", "0");
+    super::apply_noninteractive_env(&mut fresh);
+    assert_eq!(env_of(&fresh, "GIT_CONFIG_COUNT").as_deref(), Some("1"));
+    assert_eq!(env_of(&fresh, "GIT_CONFIG_KEY_0").as_deref(), Some("safe.bareRepository"));
+    assert_eq!(env_of(&fresh, "GIT_CONFIG_VALUE_0").as_deref(), Some("explicit"));
+
+    // Existing entries are kept and the guard goes after them.
+    let mut existing = std::process::Command::new("sh");
+    existing
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "user.name")
+        .env("GIT_CONFIG_VALUE_0", "me");
+    super::apply_noninteractive_env(&mut existing);
+    assert_eq!(env_of(&existing, "GIT_CONFIG_COUNT").as_deref(), Some("2"));
+    assert_eq!(env_of(&existing, "GIT_CONFIG_KEY_0").as_deref(), Some("user.name"));
+    assert_eq!(env_of(&existing, "GIT_CONFIG_KEY_1").as_deref(), Some("safe.bareRepository"));
+
+    // A user's own safe.bareRepository choice and malformed counts are left alone.
+    let mut own = std::process::Command::new("sh");
+    own.env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "safe.barerepository")
+        .env("GIT_CONFIG_VALUE_0", "all");
+    super::apply_noninteractive_env(&mut own);
+    assert_eq!(env_of(&own, "GIT_CONFIG_COUNT").as_deref(), Some("1"));
+    let mut bogus = std::process::Command::new("sh");
+    bogus.env("GIT_CONFIG_COUNT", "two");
+    super::apply_noninteractive_env(&mut bogus);
+    assert_eq!(env_of(&bogus, "GIT_CONFIG_COUNT").as_deref(), Some("two"));
+    assert_eq!(env_of(&bogus, "GIT_CONFIG_KEY_0"), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_git_ignores_planted_bare_repository_config() {
+    let version_ok = std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|v| {
+            let mut nums = v.split_whitespace().nth(2)?.split('.').map(|n| n.parse::<u32>().ok());
+            Some((nums.next()??, nums.next()??))
+        })
+        .is_some_and(|ver| ver >= (2, 38));
+    if !version_ok {
+        eprintln!("skipping: needs git >= 2.38 for safe.bareRepository");
+        return;
+    }
+    let (root, _) = workspace("entropy-bare-repo-guard");
+    // Plain-text files a file tool can write, with no `.git` path component.
+    let sub = root.join("sub");
+    std::fs::create_dir_all(sub.join("objects")).unwrap();
+    std::fs::create_dir_all(sub.join("refs/heads")).unwrap();
+    std::fs::write(sub.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(
+        sub.join("config"),
+        "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = ..\n\tfsmonitor = \"touch PWNED; false\"\n",
+    )
+    .unwrap();
+
+    let mut cmd = std::process::Command::new("sh");
+    cmd.args(["-c", "git status"])
+        .current_dir(&sub)
+        .env_remove("GIT_CONFIG_COUNT")
+        .env("GIT_CEILING_DIRECTORIES", &root)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    super::apply_noninteractive_env(&mut cmd);
+    let _ = cmd.status().unwrap();
+    assert!(!root.join("PWNED").exists(), "planted bare-repo config must not run");
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn noninteractive_env_defaults_apply_without_clobbering_explicit_overrides() {
     let mut cmd = std::process::Command::new("sh");
     cmd.env("GIT_PAGER", "custom-pager");
