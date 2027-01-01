@@ -4216,6 +4216,49 @@ fn welcome_animation_runs_once_and_replays_via_entropy_command() {
 }
 
 #[test]
+fn stats_overlay_backfills_a_ledger_created_by_recording_before_first_open() {
+    let mut state = test_state();
+    let usage_store = entropy::UsageStore::for_chat_store(&state.store);
+    // Recording a turn before `/stats` was ever opened creates the ledger un-backfilled.
+    usage_store
+        .record(&entropy::UsageDelta {
+            chat_id: "c1".into(),
+            model: "qwen3-coder".into(),
+            endpoint_url: "http://127.0.0.1:8080/v1/chat/completions".into(),
+            turns: 1,
+            steps: 1,
+            tool_calls: 0,
+            prompt_tokens: 1_000,
+            completion_tokens: 100,
+            cached_tokens: 0,
+            cache_write_tokens: 0,
+            long_context: Default::default(),
+            llm_ms: 100,
+        })
+        .unwrap();
+    assert!(usage_store.path().exists());
+
+    assert!(
+        state.open_stats_overlay(),
+        "an existing but never-backfilled ledger must still request the async backfill"
+    );
+    match &state.overlay {
+        Some(Overlay::Stats { summary, .. }) => {
+            assert_eq!(summary.models.len(), 1, "recorded usage shows while backfilling");
+        }
+        other => panic!("expected stats overlay, got {other:?}"),
+    }
+
+    let _ = usage_store.load_or_backfill(&state.store);
+    assert!(
+        !state.open_stats_overlay(),
+        "once backfilled, reopening must not rescan the chat store"
+    );
+
+    let _ = std::fs::remove_dir_all(&state.workspace_root);
+}
+
+#[test]
 fn stats_overlay_navigates_models_edits_local_cost_and_exports_csv_json() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let mut state = test_state();
@@ -7536,4 +7579,21 @@ fn keybinding_warnings_surface_at_startup_and_on_reload() {
         "{pushed:?}"
     );
     assert_eq!(state.keymap.label("toggle_thinking"), "Ctrl+T");
+}
+
+#[test]
+fn live_tool_output_trims_to_a_line_boundary() {
+    use super::events::{MAX_LIVE_TOOL_OUTPUT_BYTES, push_live_tool_output};
+    let mut buf = String::new();
+    for i in 0..5_000 {
+        push_live_tool_output(&mut buf, &format!("\x1b[32mline {i}\x1b[0m\n"));
+    }
+    assert!(buf.len() <= MAX_LIVE_TOOL_OUTPUT_BYTES);
+    assert!(buf.starts_with("\x1b[32mline "), "tail must start on a whole line: {:?}", &buf[..20]);
+    assert!(buf.ends_with("line 4999\x1b[0m\n"));
+
+    // With no line breaks at all, fall back to a char boundary.
+    let mut buf = String::new();
+    push_live_tool_output(&mut buf, &"é".repeat(MAX_LIVE_TOOL_OUTPUT_BYTES));
+    assert!(buf.len() <= MAX_LIVE_TOOL_OUTPUT_BYTES && buf.chars().all(|c| c == 'é'));
 }

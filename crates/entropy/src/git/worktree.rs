@@ -1136,9 +1136,18 @@ pub async fn run_worktree_setup_command(
         Err(_) => {
             pg_guard.0 = None;
             crate::tools::kill_process_group_async(pid).await;
+            // Killing the group closes the inherited pipes, so the readers normally hit EOF
+            // right away. Keep what they already read (often the reason setup failed) and only
+            // give up on a grandchild that escaped the group and still holds a pipe open.
+            let kill_grace = Duration::from_secs(1);
+            let out = tokio::time::timeout(kill_grace, &mut out_handle).await;
+            let err = tokio::time::timeout(kill_grace, &mut err_handle).await;
             out_handle.abort();
             err_handle.abort();
-            (Vec::new(), Vec::new())
+            (
+                out.ok().and_then(Result::ok).unwrap_or_default(),
+                err.ok().and_then(Result::ok).unwrap_or_default(),
+            )
         }
     };
     pg_guard.0 = None;

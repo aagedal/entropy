@@ -109,10 +109,28 @@ impl McpToolCache {
         self.servers = merged.servers;
         self.updated_keys.clear();
 
-        let Ok(payload) = serde_json::to_vec_pretty(self) else {
+        let Some(payload) = self.serialize_within_limit() else {
             return;
         };
         let _ = crate::fs_util::atomic_write_private(path, &payload);
+    }
+
+    /// Serializes the cache, evicting the largest server manifests until the payload fits in
+    /// [`MAX_MCP_CACHE_BYTES`]. `load` discards an oversized file wholesale, so writing one would
+    /// silently drop every other server's cached tools on the next startup.
+    fn serialize_within_limit(&mut self) -> Option<Vec<u8>> {
+        loop {
+            let payload = serde_json::to_vec_pretty(self).ok()?;
+            if payload.len() <= MAX_MCP_CACHE_BYTES {
+                return Some(payload);
+            }
+            let largest = self
+                .servers
+                .iter()
+                .max_by_key(|(_, v)| serde_json::to_vec(v).map_or(usize::MAX, |b| b.len()))
+                .map(|(k, _)| k.clone())?;
+            self.servers.remove(&largest);
+        }
     }
 
     pub(super) fn get_tools(&self, server_name: &str, url: &str) -> Option<Vec<McpToolInfo>> {

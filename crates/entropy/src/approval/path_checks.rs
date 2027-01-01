@@ -79,7 +79,7 @@ impl ApprovalRules {
                     return Some("bash command references a configured hidden_paths target");
                 }
                 if !self.hidden_paths.is_empty()
-                    && self.bash_command_unsandboxed_bulk_reader_with_hidden_paths_depth(cmd, 0)
+                    && self.bash_command_unsandboxed_bulk_reader_with_hidden_paths_depth(cmd, 0, false)
                 {
                     return Some(
                         "unsandboxed bulk-reader command could expose configured hidden_paths",
@@ -281,6 +281,59 @@ impl ApprovalRules {
     }
 }
 
+/// Entries the glob walk may inspect before giving up and treating the glob as escaping.
+const MAX_GLOB_ESCAPE_ENTRIES: usize = 4_096;
+
+/// Returns `true` when an unquoted shell glob in `path` could expand to something that escapes
+/// the workspace (e.g. `rg KEY *` with a `docs -> ../outside` symlink in the folder).
+///
+/// Probing the literal token only finds a missing file, so each glob component is expanded
+/// against the filesystem instead. It over-approximates: every entry in a globbed directory
+/// counts, whether or not the pattern would match it, and a walk over budget counts as escaping.
+fn glob_matches_escape_workspace(
+    path: &std::path::Path,
+    check_path_escape: &impl Fn(&std::path::Path) -> bool,
+) -> bool {
+    fn walk(
+        dir: std::path::PathBuf,
+        rest: &[std::path::Component<'_>],
+        check_path_escape: &impl Fn(&std::path::Path) -> bool,
+        budget: &mut usize,
+    ) -> bool {
+        let mut dir = dir;
+        for (i, comp) in rest.iter().enumerate() {
+            if !comp.as_os_str().to_string_lossy().contains(['*', '?', '[']) {
+                dir.push(comp);
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                return false;
+            };
+            for entry in entries.flatten() {
+                if *budget == 0 {
+                    return true;
+                }
+                *budget -= 1;
+                let entry_path = entry.path();
+                if check_path_escape(&entry_path) {
+                    return true;
+                }
+                if i + 1 < rest.len()
+                    && entry_path.is_dir()
+                    && walk(entry_path, &rest[i + 1..], check_path_escape, budget)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+        check_path_escape(&dir)
+    }
+    let components: Vec<_> = path.components().collect();
+    let mut budget = MAX_GLOB_ESCAPE_ENTRIES;
+    walk(std::path::PathBuf::new(), &components, check_path_escape, &mut budget)
+}
+
 fn bash_command_escapes_workspace_via_symlink_depth(
     cmd: &str,
     initial_dir: &std::path::Path,
@@ -341,6 +394,8 @@ fn bash_command_escapes_workspace_via_symlink_depth(
             }
             seg_dir = next_dir;
         }
+        // Quoted patterns (e.g. `rg 'a.*b'`) never glob, so only expand when the shell would.
+        let seg_has_unquoted_glob = segment_has_unquoted_glob(&seg);
         let check_candidate_str = |raw: &str, base_dir: &std::path::Path, allow_dash: bool| -> bool {
             let check_one = |cand: &str| -> bool {
                 if cand.is_empty() || (!allow_dash && cand.starts_with('-')) {
@@ -352,6 +407,9 @@ fn bash_command_escapes_workspace_via_symlink_depth(
                     base_dir.join(cand)
                 };
                 check_path_escape(&p)
+                    || (seg_has_unquoted_glob
+                        && cand.contains(['*', '?', '['])
+                        && glob_matches_escape_workspace(&p, check_path_escape))
             };
             if check_one(raw) {
                 return true;
@@ -1027,17 +1085,27 @@ impl ApprovalRules {
     /// `command` invokes a directory- or repository-scanning reader (`rg`, `fd`, `tree`, `ls`,
     /// `diff`, `git grep`, `git show`, `git log`, `git diff`, `git ls-files`, `git blame`) that
     /// could traverse or dump hidden files not explicitly named on argv.
+    ///
+    /// With OS sandbox enforcement only the git readers stay gated: the sandbox masks hidden
+    /// files in the working tree, but not their copies in `.git` objects, the index or stashes,
+    /// so `git log -p` / `git show HEAD` / `git diff --cached` could still print a committed or
+    /// staged hidden file (matching how `git show HEAD:.env` is already gated).
     pub(super) fn bash_command_unsandboxed_bulk_reader_with_hidden_paths(&self, command: &str) -> bool {
-        if self.hidden_paths.is_empty() || self.sandbox_enforces_path_rules {
+        if self.hidden_paths.is_empty() {
             return false;
         }
-        self.bash_command_unsandboxed_bulk_reader_with_hidden_paths_depth(command, 0)
+        self.bash_command_unsandboxed_bulk_reader_with_hidden_paths_depth(
+            command,
+            0,
+            self.sandbox_enforces_path_rules,
+        )
     }
 
     fn bash_command_unsandboxed_bulk_reader_with_hidden_paths_depth(
         &self,
         command: &str,
         depth: usize,
+        git_only: bool,
     ) -> bool {
         if depth > 4 {
             return true;
@@ -1054,13 +1122,16 @@ impl ApprovalRules {
         }
         let pipe_slices: Vec<&[String]> = pipe_tokens.iter().map(Vec::as_slice).collect();
         for piped in extract_piped_echo_printf_commands(command, &pipe_slices) {
-            if self.bash_command_unsandboxed_bulk_reader_with_hidden_paths_depth(&piped, depth + 1)
-            {
+            if self.bash_command_unsandboxed_bulk_reader_with_hidden_paths_depth(
+                &piped,
+                depth + 1,
+                git_only,
+            ) {
                 return true;
             }
         }
         for seg in segments {
-            if segment_has_unquoted_glob(&seg) {
+            if !git_only && segment_has_unquoted_glob(&seg) {
                 return true;
             }
             let (raw_tokens, herestrings) = shell_split_unquote_for_deny_with_herestrings(&seg);
@@ -1071,7 +1142,8 @@ impl ApprovalRules {
             let lower_slice = &lower_tokens[stripped_start..];
             if let Some(first) = orig_tokens.first() {
                 let bin = normalize_cmd_basename(first);
-                if matches!(
+                if !git_only
+                    && matches!(
                     bin.as_str(),
                     "rg" | "grep"
                         | "ag"
@@ -1151,6 +1223,7 @@ impl ApprovalRules {
                 if self.bash_command_unsandboxed_bulk_reader_with_hidden_paths_depth(
                     &embedded,
                     depth + 1,
+                    git_only,
                 ) {
                     return true;
                 }

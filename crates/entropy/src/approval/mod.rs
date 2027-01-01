@@ -456,7 +456,7 @@ impl ApprovalRules {
             return Some("references permissions.hidden_paths");
         }
         if self.bash_command_unsandboxed_bulk_reader_with_hidden_paths(trimmed) {
-            return Some("unsandboxed bulk reader with permissions.hidden_paths");
+            return Some("bulk or git-history reader with permissions.hidden_paths");
         }
         if self.bash_command_mutates_write_protected_path(trimmed, effective_cwd) {
             return Some("mutates permissions.write_protected_paths");

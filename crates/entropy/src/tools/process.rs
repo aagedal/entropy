@@ -3085,6 +3085,46 @@ pub(crate) fn apply_noninteractive_env(cmd: &mut std::process::Command) {
             cmd.env(key, value);
         }
     }
+    apply_git_bare_repository_guard(cmd);
+}
+
+/// Adds `safe.bareRepository=explicit` to `cmd` through git's `GIT_CONFIG_COUNT` environment,
+/// appending after any entries already set on `cmd` or inherited from the host.
+///
+/// File tools refuse to write `.git` metadata, but a folder holding only plain-text `HEAD`,
+/// `config`, `objects/` and `refs/` is discovered as a bare repository. Its `config` can set
+/// `core.worktree` plus `core.fsmonitor` (or similar), so an auto-allowed `git status` run there
+/// (or at a non-git workspace root) would execute it. `explicit` stops implicit bare-repo
+/// discovery while `--git-dir`/`GIT_DIR` (which need approval) keep working, and git only
+/// honours this key from protected scopes, so repository config cannot turn it back off.
+/// Left alone when the key is already configured or the existing count is malformed.
+fn apply_git_bare_repository_guard(cmd: &mut std::process::Command) {
+    const KEY: &str = "safe.bareRepository";
+    let lookup = |name: &str| -> Option<Option<std::ffi::OsString>> {
+        cmd.get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new(name))
+            .map(|(_, v)| v.map(std::ffi::OsStr::to_os_string))
+            .or_else(|| std::env::var_os(name).map(Some))
+    };
+    let count = match lookup("GIT_CONFIG_COUNT") {
+        None | Some(None) => 0,
+        Some(Some(raw)) => match raw.to_str().map(str::trim).map(str::parse::<usize>) {
+            Some(Ok(n)) => n,
+            Some(Err(_)) if raw.to_str().is_some_and(|s| s.trim().is_empty()) => 0,
+            _ => return,
+        },
+    };
+    let already_set = (0..count).any(|i| {
+        lookup(&format!("GIT_CONFIG_KEY_{i}"))
+            .flatten()
+            .is_some_and(|k| k.to_str().is_some_and(|k| k.trim().eq_ignore_ascii_case(KEY)))
+    });
+    if already_set {
+        return;
+    }
+    cmd.env(format!("GIT_CONFIG_KEY_{count}"), KEY);
+    cmd.env(format!("GIT_CONFIG_VALUE_{count}"), "explicit");
+    cmd.env("GIT_CONFIG_COUNT", (count + 1).to_string());
 }
 
 /// Helper for running a `std::process::Command` with process-group isolation, head+tail capture,

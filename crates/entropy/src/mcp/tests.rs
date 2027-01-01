@@ -2354,6 +2354,47 @@ fn mcp_tool_cache_save_reloads_and_merges_concurrent_server_manifests() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn mcp_tool_cache_evicts_oversized_server_instead_of_losing_every_manifest() {
+    let dir = std::env::temp_dir().join(format!("entropy-mcp-cache-cap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cache_path = dir.join("mcp-tool-cache.json");
+
+    let mk_tool = |server: &str, name: &str, desc: String| McpToolInfo {
+        qualified_name: qualify_tool_name(server, name),
+        server: server.into(),
+        remote_name: name.into(),
+        description: desc,
+        input_schema: json!({"type": "object", "properties": {}}),
+        read_only_hint: None,
+        destructive_hint: None,
+    };
+
+    let mut seed = McpToolCache::default();
+    seed.put_tools("small", "https://small.example.com/mcp", &[mk_tool("small", "t", "ok".into())]);
+    seed.save(&cache_path);
+
+    // A later session caches a server whose manifest alone exceeds the on-disk cap.
+    let mut inst = McpToolCache::load(&cache_path);
+    inst.put_tools(
+        "huge",
+        "https://huge.example.com/mcp",
+        &[mk_tool("huge", "t", "x".repeat(3 * 1024 * 1024))],
+    );
+    inst.save(&cache_path);
+
+    assert!(std::fs::metadata(&cache_path).unwrap().len() <= 2 * 1024 * 1024);
+    let reloaded = McpToolCache::load(&cache_path);
+    assert_eq!(
+        reloaded.get_tools("small", "https://small.example.com/mcp").unwrap()[0].description,
+        "ok",
+        "other servers' manifests must survive one oversized server"
+    );
+    assert!(reloaded.get_tools("huge", "https://huge.example.com/mcp").is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn stdio_mcp_client_drains_idle_notifications_answers_idle_ping_multiplexes_and_cancels_without_killing() {

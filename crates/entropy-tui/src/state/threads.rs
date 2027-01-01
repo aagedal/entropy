@@ -13,7 +13,7 @@ use crate::connect::Connection;
 
 use super::events::{
     MAX_TRACKED_BASH_COMMANDS, MAX_TRACKED_BASH_OUTPUT_BYTES, classify_bash_tool_result,
-    push_capped_utf8_tail,
+    push_capped_utf8_tail, push_live_tool_output,
 };
 use super::{
     ActiveSubagent, AppState, BashCommandStatus, MAX_NOTICES, MAX_PERSISTED_CHECKPOINTS,
@@ -1109,7 +1109,7 @@ impl AppState {
                     );
                 }
                 let entry = bg.live_tool_outputs.entry(call).or_default();
-                push_capped_utf8_tail(entry, &chunk, 16_384);
+                push_live_tool_output(entry, &chunk);
             }
             HarnessEvent::Approval {
                 chat,

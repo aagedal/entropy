@@ -1078,13 +1078,20 @@ impl AppState {
     /// `load_or_backfill` onto `spawn_blocking` instead of scanning all historical chats on the UI thread).
     pub fn open_stats_overlay(&mut self) -> bool {
         let usage_store = entropy::UsageStore::for_chat_store(&self.store);
-        let needs_async_backfill = !usage_store.path().exists();
-        let summary = if needs_async_backfill {
-            entropy::UsageStatsSummary::default()
+        // A ledger can exist without ever having been backfilled: recording the first turn after
+        // an upgrade creates it with `backfilled: false`. Treat that like a missing file, or the
+        // one-time chat-store scan would never run here and would instead land on a synchronous
+        // `build_usage_stats_summary` call on the UI thread (custom pricing, export).
+        let ledger = if usage_store.path().exists() {
+            usage_store.load().ok()
         } else {
-            let ledger = usage_store.load().unwrap_or_default();
-            entropy::UsageStatsSummary::build(&ledger, &self.config.model_pricing)
+            None
         };
+        let needs_async_backfill = ledger.as_ref().is_none_or(|l| !l.backfilled);
+        // Show what is already recorded while the backfill runs.
+        let summary = ledger
+            .map(|l| entropy::UsageStatsSummary::build(&l, &self.config.model_pricing))
+            .unwrap_or_default();
         self.overlay_scroll = 0;
         self.overlay = Some(Overlay::Stats {
             summary: Box::new(summary),

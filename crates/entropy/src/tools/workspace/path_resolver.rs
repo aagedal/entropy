@@ -219,6 +219,15 @@ impl PathResolver {
                 real.display()
             ));
         }
+        if access == Access::Write
+            && (is_inside_git_metadata(&real, &folder.path)
+                || is_inside_git_metadata(&crate::path_rules::lexical_normalize(&joined), &folder.path))
+        {
+            return Err(format!(
+                "{} is inside git metadata (`.git`); file tools can't change it. Use git commands instead.",
+                self.show(&real)
+            ));
+        }
         if !self.path_rules.is_empty() {
             let roots = self.roots();
             let lexical = crate::path_rules::lexical_normalize(&joined);
@@ -279,6 +288,23 @@ impl PathResolver {
             Err(_) => path.display().to_string(),
         }
     }
+}
+
+/// Returns `true` when `path` lies in (or is) a `.git` entry below `folder`: a repository's git
+/// directory, a submodule's, or a linked worktree's `.git` gitdir file.
+///
+/// File tools run without approval under the default policy, while `git status`, `git diff`,
+/// `git log` and friends are auto-allowed. Repository config is executable (`core.fsmonitor`,
+/// `diff.external`, textconv/filter drivers, `gpg.program`, `include.path`, ...), and hooks run
+/// on the user's next commit, so letting a file tool write here would turn an unprompted edit
+/// into unprompted code execution. Compared case-insensitively for case-insensitive filesystems.
+fn is_inside_git_metadata(path: &Path, folder: &Path) -> bool {
+    path.strip_prefix(folder).is_ok_and(|rel| {
+        rel.components().any(|c| {
+            matches!(c, std::path::Component::Normal(name)
+                if name.to_str().is_some_and(|n| n.eq_ignore_ascii_case(".git")))
+        })
+    })
 }
 
 #[derive(Clone, Copy, PartialEq)]

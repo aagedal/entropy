@@ -6981,3 +6981,21 @@ fn rewind_picker_shows_compact_before_hint_and_compacted_turns() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn live_tool_body_shows_latest_progress_frame_instead_of_every_frame() {
+    // `curl -#`-style output: thousands of `\r` frames on one line, with ANSI colour.
+    let mut live = String::from("Downloading\n");
+    for pct in 0..2_000 {
+        live.push_str(&format!("\r\x1b[32m{:#<40}\x1b[0m {pct:>4}", ""));
+    }
+    let lines = super::transcript::build_live_tool_body_lines(&live, false, 100);
+    let text: String = lines
+        .iter()
+        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(lines.len() <= 6, "expected a couple of rows, got {}:\n{text}", lines.len());
+    assert!(text.contains("1999"), "latest frame must be shown:\n{text}");
+    assert!(!text.contains("[32m"), "ANSI codes must not leak into the body:\n{text}");
+}
