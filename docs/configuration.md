@@ -245,6 +245,7 @@ default_deny_dangerous = true
 - **macOS**: uses Seatbelt (`sandbox-exec`).
 - **Linux**: uses Bubblewrap (`bwrap`) with automatic kernel **Landlock LSM** fallback (Linux `>= 5.13`; ABI v4+ / `6.7+` also restricts TCP networking).
 - Sensitive credential directories (`~/.ssh`, `~/.aws`, `~/.gnupg`, etc.) are withheld from sandboxed shell writes/reads, and configured provider API keys are stripped from child shell environments and masked in output.
+- The `write`, `edit` and `apply_patch` tools never change git metadata (anything under a `.git` folder, or a worktree's `.git` file). Repository config and hooks can run commands, and `git status`/`git diff` are allowed without asking, so those changes have to go through shell commands you approve.
 
 ---
 

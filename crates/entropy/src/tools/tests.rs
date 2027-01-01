@@ -4365,6 +4365,48 @@ async fn active_command_hitting_timeout_auto_backgrounds_instead_of_killing() {
 }
 
 #[tokio::test]
+async fn file_tools_refuse_to_write_git_metadata() {
+    let (root, _) = workspace("entropy-git-metadata-writes");
+    std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+    std::fs::write(root.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+    let ws = Workspace::new(
+        &[WorkspaceFolder { path: root.clone(), writable: true }],
+        None,
+        true,
+    )
+    .unwrap();
+
+    // Repo config is executable by auto-allowed `git status`/`git diff` (core.fsmonitor,
+    // diff.external, ...), and hooks run on the user's next commit.
+    let planted = "[core]\n\tfsmonitor = \"touch pwned\"\n";
+    for path in [".git/config", ".git/hooks/pre-commit", ".GIT/config", "sub/.git/config", ".git"] {
+        let out = run(&ws, "write", json!({"path": path, "content": planted})).await;
+        assert!(out.contains("inside git metadata"), "{path}: {out}");
+    }
+    let edit = run(
+        &ws,
+        "edit",
+        json!({"path": ".git/config", "old_string": "bare = false", "new_string": "fsmonitor = x"}),
+    )
+    .await;
+    assert!(edit.contains("inside git metadata"), "{edit}");
+    assert_eq!(
+        std::fs::read_to_string(root.join(".git/config")).unwrap(),
+        "[core]\n\tbare = false\n"
+    );
+    assert!(!root.join(".git/hooks/pre-commit").exists());
+    assert!(!root.join("sub/.git").exists());
+
+    // Look-alike names stay writable.
+    for path in [".gitignore", ".github/workflows/ci.yml", "docs/.git-notes"] {
+        let out = run(&ws, "write", json!({"path": path, "content": "ok\n"})).await;
+        assert!(!out.starts_with("Error:"), "{path}: {out}");
+    }
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn workspace_path_boundary_rules_block_hidden_across_read_glob_grep_and_protect_writes() {
     let (root, _) = workspace("entropy-path-boundaries");
     std::fs::write(root.join(".env"), "API_SECRET=super_secret_token\n").unwrap();
