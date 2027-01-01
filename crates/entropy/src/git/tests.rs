@@ -1622,12 +1622,26 @@ async fn worktree_setup_command_does_not_hang_on_orphaned_stdout_holder() {
         &[],
     )
     .await;
-    assert!(res.is_ok(), "setup command should succeed: {res:?}");
+    assert!(
+        res.as_deref().is_ok_and(|out| out.contains("setup-ok")),
+        "setup command should succeed and keep its output: {res:?}"
+    );
     assert!(
         started.elapsed() < std::time::Duration::from_secs(3),
         "setup command must not hang waiting for background grandchild holding stdout (elapsed {:?})",
         started.elapsed()
     );
+
+    // A failing command with a lingering background job must still report why it failed.
+    let res = worktree::run_worktree_setup_command(
+        &dir,
+        "sleep 30 & echo install-broke >&2; exit 3",
+        std::time::Duration::from_secs(5),
+        &[],
+    )
+    .await;
+    let err = res.expect_err("non-zero exit must fail").to_string();
+    assert!(err.contains("status 3") && err.contains("install-broke"), "{err}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
