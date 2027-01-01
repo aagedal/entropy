@@ -183,7 +183,7 @@ pub use prompt::{
     global_memory_path, load_global_memory,
     load_project_memory, parse_learned_memory_bullets, parse_memory_notes, project_memory_path,
     project_memory_replacement, remove_project_memory_note_at, replace_project_memory_line,
-    save_raw_project_memory, tool_prompt_lines, update_project_memory_note_at,
+    save_learned_memory_bullets, save_raw_project_memory, tool_prompt_lines, update_project_memory_note_at,
 };
 pub use sandbox::{
     LandlockPolicy, LinuxSandboxBackend, SandboxMode, SandboxedShellRunner,

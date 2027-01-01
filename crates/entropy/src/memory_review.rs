@@ -8,6 +8,10 @@
 //! explicit "now"/"instead of"/"no longer" cue; see [`crate::memory_supersede`]) are offered as
 //! "replace line N" rather than appended, so contradicted notes don't pile up. The replacement
 //! still only happens on explicit approval, and is re-checked against the file at that moment.
+//!
+//! Producers today: `/learn` ([`crate::prompt::save_learned_memory_bullets`]) and the TUI's
+//! `/memory add` stage superseding notes via [`PendingReviewQueue::push_memory_update`]; plain
+//! new notes are still appended directly.
 
 use std::path::Path;
 
@@ -100,6 +104,22 @@ impl PendingReviewQueue {
             reason: reason.trim().to_string(),
             replaces: None,
         });
+        Some(id)
+    }
+
+    /// Stages a project-memory note that would replace existing `MEMORY.md` line
+    /// `replaces.line`, so the update is shown as "replace line N" and only applied on approval.
+    /// Returns `None` for an empty note or one already queued.
+    pub fn push_memory_update(
+        &mut self,
+        content: String,
+        reason: String,
+        replaces: MemoryReplacement,
+    ) -> Option<u64> {
+        let id = self.push(SuggestionTarget::ProjectMemory, content, reason)?;
+        if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
+            item.replaces = Some(replaces);
+        }
         Some(id)
     }
 
@@ -418,6 +438,53 @@ mod tests {
             .is_err()
         );
         assert_eq!(std::fs::read_to_string(&mem).unwrap(), MEMORY);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn learned_superseding_bullets_are_held_back_and_queued_as_replacements() {
+        let dir = temp_ws("learn");
+        let mem = dir.join(".entropy/MEMORY.md");
+        std::fs::write(&mem, MEMORY).unwrap();
+
+        let res = crate::prompt::save_learned_memory_bullets(
+            &dir,
+            &[
+                "Default branch is dev".into(),
+                "Prefer `rg` over grep".into(),
+                "- keep commits small".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(res.added, vec!["Prefer `rg` over grep".to_string()]);
+        assert_eq!(res.skipped_duplicates, 1);
+        let replaces = MemoryReplacement {
+            line: 7,
+            old: "Default branch is main".into(),
+        };
+        assert_eq!(
+            res.superseding,
+            vec![("Default branch is dev".to_string(), replaces.clone())]
+        );
+        // The superseding note was not appended; the old line is untouched.
+        let after = std::fs::read_to_string(&mem).unwrap();
+        assert!(after.contains("- Default branch is main\n") && !after.contains("is dev"));
+
+        let mut q = PendingReviewQueue::default();
+        let (note, r) = res.superseding[0].clone();
+        let id = q
+            .push_memory_update(note.clone(), "/learn".into(), r)
+            .unwrap();
+        assert_eq!(q.items()[0].replaces, Some(replaces));
+        // Re-queuing the same update is a no-op.
+        assert!(
+            q.push_memory_update(note, "/learn".into(), res.superseding[0].1.clone())
+                .is_none()
+        );
+        let msg = q.approve(id, &dir).unwrap();
+        assert!(msg.contains("replaced line 7"), "{msg}");
+        let after = std::fs::read_to_string(&mem).unwrap();
+        assert!(after.contains("- Default branch is dev\n") && !after.contains("is main"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

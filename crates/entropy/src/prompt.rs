@@ -672,6 +672,10 @@ pub struct LearnMemoryResult {
     pub added: Vec<String>,
     pub skipped_duplicates: usize,
     pub skipped_over_cap: usize,
+    /// Learned bullets that would supersede an existing `MEMORY.md` line (see
+    /// [`crate::memory_supersede`]). They are *not* written; callers stage them for explicit
+    /// review (e.g. [`crate::PendingReviewQueue::push_memory_update`]).
+    pub superseding: Vec<(String, crate::memory_supersede::MemoryReplacement)>,
     /// Estimated token usage of the distillation request, for spending-cap accounting.
     pub usage: Option<crate::engine::TokenUsage>,
 }
@@ -753,6 +757,7 @@ pub fn append_project_memory_bullets_capped(
             added,
             skipped_duplicates,
             skipped_over_cap,
+            superseding: Vec::new(),
             usage: None,
         });
     }
@@ -805,12 +810,40 @@ pub fn append_project_memory_bullets_capped(
         added,
         skipped_duplicates,
         skipped_over_cap,
+        superseding: Vec::new(),
         usage: None,
     })
 }
 
+/// Like [`append_project_memory_bullets_capped`], but bullets that would supersede an existing
+/// `.entropy/MEMORY.md` line are held back in [`LearnMemoryResult::superseding`] instead of
+/// being appended, so the caller can offer them as "replace line N" for explicit approval.
+pub fn save_learned_memory_bullets(
+    workspace_root: &Path,
+    bullets: &[String],
+) -> anyhow::Result<LearnMemoryResult> {
+    let path = validate_memory_write_path(workspace_root)?;
+    let existing = read_existing_project_memory_for_write(&path)?;
+    let mut superseding = Vec::new();
+    let mut plain = Vec::new();
+    for raw in bullets {
+        let cleaned = normalize_memory_bullet(raw);
+        if cleaned.is_empty() {
+            continue;
+        }
+        match crate::memory_supersede::find_superseded_line(&existing, &cleaned) {
+            Some(r) => superseding.push((cleaned, r)),
+            None => plain.push(cleaned),
+        }
+    }
+    let mut res = append_project_memory_bullets_capped(workspace_root, &plain)?;
+    res.superseding = superseding;
+    Ok(res)
+}
+
 /// Distills durable, project-specific lessons from the current conversation into `.entropy/MEMORY.md`
-/// within [`MAX_MEMORY_CHARS`].
+/// within [`MAX_MEMORY_CHARS`]. Lessons that update an existing bullet are returned in
+/// [`LearnMemoryResult::superseding`] rather than written (see [`save_learned_memory_bullets`]).
 pub async fn distill_project_memory(
     endpoint: &crate::engine::ModelEndpoint,
     chat: &crate::chat::Chat,
@@ -915,15 +948,13 @@ pub async fn distill_project_memory_with_masker(
         .map(|b| effective_masker.mask(&b).into_owned())
         .collect();
     let root_for_save = workspace_root.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        append_project_memory_bullets_capped(&root_for_save, &bullets)
-    })
-    .await
-    .map_err(|e| anyhow::anyhow!("project memory save task failed: {e}"))?
-    .map(|mut res| {
-        res.usage = Some(usage);
-        res
-    })
+    tokio::task::spawn_blocking(move || save_learned_memory_bullets(&root_for_save, &bullets))
+        .await
+        .map_err(|e| anyhow::anyhow!("project memory save task failed: {e}"))?
+        .map(|mut res| {
+            res.usage = Some(usage);
+            res
+        })
 }
 
 /// Configuration for building the harness system prompt.
