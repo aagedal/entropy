@@ -63,6 +63,9 @@ pub(super) const INTENT_WITHOUT_ACTION_NUDGE: &str =
     "You stated your next action without invoking a tool. Call the needed tool directly now, or provide your final answer if no tool call is required.";
 pub(crate) const MALFORMED_TOOL_CALL_NUDGE: &str =
     "Your previous message wrote a tool call as plain text (or with malformed syntax) instead of invoking it. Call the tool directly using structured tool calling with valid JSON arguments now.";
+/// Sent before the tools-off loop-breaker round (tool calling is disabled for the reply).
+pub(super) const LOOP_BREAKER_SUMMARY_PROMPT: &str =
+    "Your tool calls keep looping or failing, so tools are disabled for this reply. Summarize what you completed, what is blocking you, and what guidance you need to continue.";
 
 
 /// When the harness asks the user before running a tool call.

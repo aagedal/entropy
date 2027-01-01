@@ -22,7 +22,7 @@ use super::sse::is_truncated_tool_call;
 use super::{
     ApprovalPolicy, CONTINUE_CUT_THOUGHT, CONTINUE_TRUNCATED, CONTINUE_TRUNCATED_EMPTY, DECLINED,
     DELTA_EVERY, DoomLoopGuard, EventSink, HEADLESS_DECLINED, HarnessEvent,
-    INTENT_WITHOUT_ACTION_NUDGE, MALFORMED_TOOL_CALL_NUDGE, NOT_RUN, SKIPPED_STEERED,
+    INTENT_WITHOUT_ACTION_NUDGE, LOOP_BREAKER_SUMMARY_PROMPT, MALFORMED_TOOL_CALL_NUDGE, NOT_RUN, SKIPPED_STEERED,
     SessionManager, ToolCall, TurnConfig, TurnMetrics, contains_unparsed_tool_call,
     is_short_intent_without_action, offered_tool_names,
 };
@@ -506,6 +506,9 @@ struct TurnRecoveryState {
     malformed_tool_nudges: usize,
     stop_hook_retries: usize,
     goal_continuations: usize,
+    /// Consecutive tool batches in which every call named an unknown tool or had unparseable
+    /// arguments; two in a row trip the tools-off loop breaker.
+    invalid_tool_batches: usize,
     is_first_request_of_prompt: bool,
 }
 
@@ -520,6 +523,7 @@ impl TurnRecoveryState {
             malformed_tool_nudges: 0,
             stop_hook_retries: 0,
             goal_continuations: 0,
+            invalid_tool_batches: 0,
             is_first_request_of_prompt: true,
         }
     }
@@ -541,6 +545,7 @@ impl TurnRecoveryState {
         self.malformed_tool_nudges = 0;
         self.stop_hook_retries = 0;
         self.goal_continuations = 0;
+        self.invalid_tool_batches = 0;
         self.is_first_request_of_prompt = true;
         doom_guard.reset_nudges();
     }
@@ -939,10 +944,16 @@ async fn run_turn_inner(
         .map(super::verify::requested_verification_commands)
         .unwrap_or_default();
     let mut claim_nudged = false;
+    // Tools-off loop breaker: after repeated doom-loop nudges or invalid tool batches, run ONE
+    // round with tool calling disabled so the model writes a real status summary; the canned stop
+    // message is only the fallback when that round fails.
+    let mut loop_breaker_pending: Option<String> = None;
+    let mut loop_breaker_used = false;
     const MAX_INTENT_NUDGES: usize = 1;
     const MAX_MALFORMED_TOOL_NUDGES: usize = 2;
     const MAX_STOP_HOOK_RETRIES: usize = 2;
     const MAX_GOAL_CONTINUATIONS: usize = 6;
+    const MAX_INVALID_TOOL_BATCHES: usize = 2;
     let mut soft_step_nudged = false;
     let mut final_step_nudged = false;
     let mut next_step_effort_override: Option<crate::models::ReasoningEffort> = None;
@@ -1737,6 +1748,14 @@ async fn run_turn_inner(
             _ => std::borrow::Cow::Borrowed(&cfg.endpoint),
         };
 
+        // `Some(canned fallback)` when this request is the loop breaker's tools-off summary round.
+        let breaker_round = loop_breaker_pending.take();
+        // Disable tool calling on the loop-breaker round and on the final allowed step (matching the
+        // final-step budget note) so the model summarizes instead of starting work it cannot finish.
+        // Tool schemas stay in the request (`tool_choice: none`), keeping the KV/prompt-cache prefix.
+        let tools_off = breaker_round.is_some()
+            || (effective_max_steps >= 4 && step + 1 >= effective_max_steps);
+
         let llm_started = Instant::now();
         let mut reply = {
             let mut overflow_pruned = false;
@@ -1767,7 +1786,7 @@ async fn run_turn_inner(
                 let cache_hint = crate::wire::CacheHint::main(&chat.id);
                 let precomputed_prompt_tokens = calibrator.adjust(raw_sent_est);
                 let result = tokio::select! {
-                    r = crate::wire::stream_chat_with_cache(
+                    r = crate::wire::stream_chat_with_cache_and_tool_choice(
                         &client,
                         step_endpoint.as_ref(),
                         &cfg.system_prompt,
@@ -1777,6 +1796,7 @@ async fn run_turn_inner(
                         crate::wire::StreamOptions::for_endpoint(step_endpoint.as_ref())
                             .with_precomputed_prompt_tokens(precomputed_prompt_tokens),
                         Some(&cache_hint),
+                        tools_off,
                         if wants_deltas { Some(&mut emit_delta) } else { None },
                         Some(&mut emit_retry),
                     ) => r,
@@ -1908,6 +1928,21 @@ async fn run_turn_inner(
                                 continue;
                             }
                         }
+                        if let Some(canned) = &breaker_round {
+                            tracing::warn!(
+                                chat = %chat.id,
+                                error = %err,
+                                "tools-off loop-breaker round failed; using canned stop message"
+                            );
+                            append_and_save(
+                                sessions,
+                                sink.as_ref(),
+                                &cfg.store,
+                                chat,
+                                json!({ "role": "assistant", "content": canned }),
+                            )
+                            .await?;
+                        }
                         drain_and_close_pending(
                             sessions,
                             sink.as_ref(),
@@ -1917,9 +1952,28 @@ async fn run_turn_inner(
                             &mut follow_up_rx,
                         )
                         .await;
+                        if breaker_round.is_some() {
+                            metrics_guard.emit_now(true);
+                            return Ok(());
+                        }
                         return Err(err);
                     }
                     Err(err) => {
+                        if let Some(canned) = &breaker_round {
+                            tracing::warn!(
+                                chat = %chat.id,
+                                error = %err,
+                                "tools-off loop-breaker round failed; using canned stop message"
+                            );
+                            append_and_save(
+                                sessions,
+                                sink.as_ref(),
+                                &cfg.store,
+                                chat,
+                                json!({ "role": "assistant", "content": canned }),
+                            )
+                            .await?;
+                        }
                         drain_and_close_pending(
                             sessions,
                             sink.as_ref(),
@@ -1929,6 +1983,10 @@ async fn run_turn_inner(
                             &mut follow_up_rx,
                         )
                         .await;
+                        if breaker_round.is_some() {
+                            metrics_guard.emit_now(true);
+                            return Ok(());
+                        }
                         return Err(err);
                     }
                 }
@@ -1938,6 +1996,13 @@ async fn run_turn_inner(
         let llm_ms = llm_started.elapsed().as_millis() as u64;
         metrics_guard.llm_ms += llm_ms;
         metrics_guard.steps += 1;
+        if let Some(canned) = &breaker_round {
+            // Servers that ignore `tool_choice: none` may still emit calls; never run them here.
+            reply.calls.clear();
+            if reply.content.trim().is_empty() {
+                reply.content = canned.clone();
+            }
+        }
         metrics_guard.tool_calls += reply.calls.len();
         tracing::debug!(
             chat = %chat.id,
@@ -2114,6 +2179,25 @@ async fn run_turn_inner(
                     }
                 }
                 continue;
+            }
+            if breaker_round.is_some() {
+                // The tools-off summary IS the pause point: skip every continuation nudge.
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat.id.clone(),
+                    text: "Paused after the loop-breaker summary — reply with guidance to continue."
+                        .to_string(),
+                });
+                drain_and_close_pending(
+                    sessions,
+                    sink.as_ref(),
+                    &cfg.store,
+                    chat,
+                    &mut steer_rx,
+                    &mut follow_up_rx,
+                )
+                .await;
+                metrics_guard.emit_now(true);
+                return Ok(());
             }
             // Single-shot recovery when a repetition loop aborted inside Reasoning (with no visible
             // text yet) or ToolArgs (where partial tool calls were dropped even after a brief
@@ -2734,6 +2818,19 @@ async fn run_turn_inner(
         // `join_all` (preserving deterministic result order); mutating/approval calls execute
         // sequentially. Contiguous `edit`/`write` calls batch their `post-edit` hooks and
         // `post_edit_check` so project-wide checkers run ONCE per edit batch.
+        let all_calls_invalid = reply.calls.iter().all(|c| {
+            let known = tools.iter().any(|t| {
+                t.pointer("/function/name").and_then(Value::as_str) == Some(c.name.as_str())
+            }) || cfg.extra_tools.iter().any(|p| p.handles(&c.name));
+            let args_ok = c.arguments.trim().is_empty()
+                || crate::wire::parse_tool_args_object(&c.arguments).is_some();
+            !known || !args_ok
+        });
+        if all_calls_invalid {
+            recovery.invalid_tool_batches += 1;
+        } else {
+            recovery.invalid_tool_batches = 0;
+        }
         let tool_batch_started = Instant::now();
         let mut pending_steers: Vec<Value> = Vec::new();
         let mut pending_edited_paths: Vec<String> = Vec::new();
@@ -3596,29 +3693,70 @@ async fn run_turn_inner(
             tool_ms = batch_ms,
             "completed tool batch"
         );
-        // Circuit-breaker: if the model ignored repeated doom-loop nudges with no user steering,
-        // pause cleanly so the user can redirect instead of burning all remaining steps.
-        if !had_steers
-            && !*stopped.borrow()
-            && doom_guard.total_nudges() >= DoomLoopGuard::CIRCUIT_BREAKER_NUDGES
-        {
-            let notice = format!(
-                "Paused turn after {} repeated doom-loop detections — reply with guidance to continue.",
-                doom_guard.total_nudges()
-            );
+        // Circuit-breaker: if the model ignored repeated doom-loop nudges (or kept emitting invalid
+        // tool calls) with no user steering, pause cleanly so the user can redirect instead of
+        // burning all remaining steps. First give the model ONE tools-off round to summarize; the
+        // canned stop message is the fallback if that round fails.
+        let doom_tripped = doom_guard.total_nudges() >= DoomLoopGuard::CIRCUIT_BREAKER_NUDGES;
+        let invalid_tripped = recovery.invalid_tool_batches >= MAX_INVALID_TOOL_BATCHES;
+        if !had_steers && !*stopped.borrow() && (doom_tripped || invalid_tripped) {
+            let (notice, canned) = if doom_tripped {
+                (
+                    format!(
+                        "Paused turn after {} repeated doom-loop detections — reply with guidance to continue.",
+                        doom_guard.total_nudges()
+                    ),
+                    format!(
+                        "Stopped automatically after repeated tool-call loops ({} nudges). Please provide guidance or clarify the next step.",
+                        doom_guard.total_nudges()
+                    ),
+                )
+            } else {
+                (
+                    format!(
+                        "Paused turn after {} consecutive batches of invalid tool calls — reply with guidance to continue.",
+                        recovery.invalid_tool_batches
+                    ),
+                    format!(
+                        "Stopped automatically after {} consecutive batches of invalid tool calls. Please provide guidance or clarify the next step.",
+                        recovery.invalid_tool_batches
+                    ),
+                )
+            };
+            if !loop_breaker_used {
+                loop_breaker_used = true;
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat.id.clone(),
+                    text: "Tool calls are looping; asking the model to summarize with tools disabled…"
+                        .to_string(),
+                });
+                append_and_save(
+                    sessions,
+                    sink.as_ref(),
+                    &cfg.store,
+                    chat,
+                    json!({ "role": "user", "content": LOOP_BREAKER_SUMMARY_PROMPT }),
+                )
+                .await?;
+                if wire == crate::WireProtocol::OpenAiCompletions {
+                    recovery.last_reported_prompt_tokens = None;
+                }
+                if next_step >= effective_max_steps {
+                    effective_max_steps = effective_max_steps.saturating_add(1);
+                }
+                loop_breaker_pending = Some(canned);
+                continue;
+            }
             sink.emit(HarnessEvent::Notice {
                 chat: chat.id.clone(),
-                text: notice.clone(),
+                text: notice,
             });
             append_and_save(
                 sessions,
                 sink.as_ref(),
                 &cfg.store,
                 chat,
-                json!({
-                    "role": "assistant",
-                    "content": format!("Stopped automatically after repeated tool-call loops ({} nudges). Please provide guidance or clarify the next step.", doom_guard.total_nudges())
-                }),
+                json!({ "role": "assistant", "content": canned }),
             )
             .await?;
             drain_and_close_pending(
@@ -4848,6 +4986,7 @@ mod tests {
             malformed_tool_nudges: 2,
             stop_hook_retries: 2,
             goal_continuations: 0,
+            invalid_tool_batches: 2,
             is_first_request_of_prompt: false,
         };
         recovery.reset_on_user_input(WireProtocol::AnthropicMessages, &mut guard);
@@ -4858,6 +4997,7 @@ mod tests {
         assert_eq!(recovery.intent_nudges, 0);
         assert_eq!(recovery.malformed_tool_nudges, 0);
         assert_eq!(recovery.stop_hook_retries, 0);
+        assert_eq!(recovery.invalid_tool_batches, 0);
         assert!(recovery.is_first_request_of_prompt);
         assert_eq!(guard.total_nudges(), 0);
 

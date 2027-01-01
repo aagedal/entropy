@@ -5778,3 +5778,134 @@ async fn pass_claim_backed_by_a_passing_bash_run_is_not_nudged() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+async fn run_mock_turn(
+    dir: &std::path::Path,
+    responses: Vec<String>,
+    max_steps: usize,
+) -> (Chat, Vec<Value>, anyhow::Result<()>) {
+    let (url, captured) = spawn_engine_mock_sse_at("/v1/chat/completions", responses).await;
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p1");
+    chat.messages.push(json!({"role": "user", "content": "inspect note.txt"}));
+    store.save(&mut chat).unwrap();
+    let sessions = SessionManager::new();
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    let cfg = TurnConfig::new(store, ModelEndpoint::new(url, "", "local", 65_536), "sys", bash_workspace(dir))
+        .with_approvals(ApprovalPolicy::Never)
+        .with_non_interactive(true)
+        .with_max_steps(max_steps);
+    let res = run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx).await;
+    sessions.end_turn(&chat.id);
+    let bodies = captured
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|b| serde_json::from_str::<Value>(b).unwrap())
+        .collect();
+    (chat, bodies, res)
+}
+
+fn fresh_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("entropy-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("note.txt"), "hello\n").unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn doom_loop_breaker_runs_one_tools_off_summary_round_keeping_tool_schemas() {
+    let dir = fresh_dir("breaker-summary");
+    let read = sse_call("r", "read", &json!({"path": "note.txt"}));
+    // Identical reads nudge on every 3rd repeat, so the 5th nudge (breaker) lands on call 15.
+    let mut responses: Vec<String> = (0..15).map(|_| read.clone()).collect();
+    responses.push(sse_text("Summary: I kept re-reading note.txt; please clarify the goal."));
+    let (chat, bodies, res) = run_mock_turn(&dir, responses, 30).await;
+    res.unwrap();
+
+    assert_eq!(bodies.len(), 16, "15 looping steps + 1 summary round");
+    for body in &bodies[..15] {
+        assert!(body.get("tool_choice").is_none(), "tools stay enabled before the breaker");
+    }
+    assert_eq!(bodies[15]["tool_choice"], json!("none"));
+    assert!(
+        bodies[15]["tools"].as_array().is_some_and(|t| !t.is_empty()),
+        "tool schemas are kept so the cached prefix still matches"
+    );
+    assert_eq!(bodies[15]["tools"], bodies[14]["tools"]);
+    assert!(chat.messages.iter().any(|m| m["role"] == "user"
+        && m["content"].as_str() == Some(LOOP_BREAKER_SUMMARY_PROMPT)));
+    assert_eq!(
+        chat.messages.last().unwrap()["content"].as_str(),
+        Some("Summary: I kept re-reading note.txt; please clarify the goal.")
+    );
+    assert!(!chat.messages.iter().any(|m| m["content"]
+        .as_str()
+        .is_some_and(|c| c.starts_with("Stopped automatically"))));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn doom_loop_breaker_falls_back_to_canned_stop_when_summary_round_has_no_text() {
+    let dir = fresh_dir("breaker-fallback");
+    let read = sse_call("r", "read", &json!({"path": "note.txt"}));
+    // The 16th (tools-off) reply ignores `tool_choice: none` and emits only another call.
+    let responses: Vec<String> = (0..16).map(|_| read.clone()).collect();
+    let (chat, bodies, res) = run_mock_turn(&dir, responses, 30).await;
+    res.unwrap();
+    assert_eq!(bodies.len(), 16);
+    let last = chat.messages.last().unwrap();
+    assert!(last["tool_calls"].is_null(), "calls from the tools-off round never run: {last}");
+    assert!(
+        last["content"]
+            .as_str()
+            .is_some_and(|c| c.starts_with("Stopped automatically after repeated tool-call loops")),
+        "{last}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn two_consecutive_invalid_tool_batches_trip_the_tools_off_breaker() {
+    let dir = fresh_dir("breaker-invalid");
+    let responses = vec![
+        sse_call("x1", "no_such_tool", &json!({"a": 1})),
+        sse_call("x2", "also_missing", &json!({"a": 2})),
+        sse_text("I was calling tools that do not exist; which tool should I use?"),
+    ];
+    let (chat, bodies, res) = run_mock_turn(&dir, responses, 20).await;
+    res.unwrap();
+    assert_eq!(bodies.len(), 3);
+    assert!(bodies[1].get("tool_choice").is_none());
+    assert_eq!(bodies[2]["tool_choice"], json!("none"));
+    assert_eq!(
+        chat.messages.last().unwrap()["content"].as_str(),
+        Some("I was calling tools that do not exist; which tool should I use?")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn final_step_disables_tool_calls_so_the_model_summarizes() {
+    let dir = fresh_dir("final-step-tools-off");
+    let responses = vec![
+        sse_call("r0", "read", &json!({"path": "note.txt"})),
+        sse_call("r1", "bash", &json!({"command": "echo one"})),
+        sse_call("r2", "bash", &json!({"command": "echo two"})),
+        sse_text("Status: read note.txt and ran two commands; nothing left."),
+    ];
+    let (chat, bodies, res) = run_mock_turn(&dir, responses, 4).await;
+    res.expect("final tools-off step ends the turn cleanly");
+    assert_eq!(bodies.len(), 4);
+    for body in &bodies[..3] {
+        assert!(body.get("tool_choice").is_none());
+    }
+    assert_eq!(bodies[3]["tool_choice"], json!("none"));
+    assert_eq!(bodies[3]["tools"], bodies[2]["tools"]);
+    assert_eq!(
+        chat.messages.last().unwrap()["content"].as_str(),
+        Some("Status: read note.txt and ran two commands; nothing left.")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
