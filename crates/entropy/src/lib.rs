@@ -196,7 +196,8 @@ pub use secrets::{
 };
 pub use session_index::{SessionSearchHit, SessionSearchProvider, search_sessions_bm25};
 pub use skills::{
-    Skill, SkillScope, SkillStaleness, SkillUsageStore, format_skill_index, save_edited_skill_in,
+    Skill, SkillDescriptionIssue, SkillDescriptionLint, SkillScope, SkillStaleness,
+    SkillUsageStore, format_skill_index, lint_skill_descriptions, save_edited_skill_in,
 };
 pub use ssh::{SshCommandRunner, SshHostFileSystem, SshTarget, posix_single_quote};
 pub use subagent::{

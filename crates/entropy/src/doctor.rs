@@ -334,6 +334,61 @@ pub fn local_server_findings(snap: &LocalServerSnapshot) -> Vec<AuditFinding> {
     findings
 }
 
+/// Groups skill description lints into at most two `Skills` tips (vague, overlapping).
+fn skill_description_findings(lints: &[crate::skills::SkillDescriptionLint]) -> Vec<AuditFinding> {
+    use crate::skills::SkillDescriptionIssue as Issue;
+    let mut vague = Vec::new();
+    let mut overlaps = Vec::new();
+    for lint in lints {
+        match &lint.issue {
+            Issue::Missing => vague.push(format!("/{} (no description)", lint.name)),
+            Issue::TooShort { content_words } => {
+                vague.push(format!("/{} ({content_words} meaningful words)", lint.name));
+            }
+            Issue::Generic { generic_pct } => {
+                vague.push(format!("/{} ({generic_pct}% generic words)", lint.name));
+            }
+            Issue::Overlaps { other, shared_pct } => {
+                overlaps.push(format!("/{} ↔ /{other} ({shared_pct}% shared)", lint.name));
+            }
+        }
+    }
+    let mut findings = Vec::new();
+    if !vague.is_empty() {
+        findings.push(AuditFinding {
+            severity: AuditSeverity::Tip,
+            category: "Skills",
+            title: format!("{} skill description(s) too vague to route on", vague.len()),
+            detail: format!(
+                "The model picks skills from their descriptions: {}.",
+                vague.join(", ")
+            ),
+            suggestion: Some(
+                "Say what the skill does and when to use it, with concrete nouns (tools, file types, commands)."
+                    .into(),
+            ),
+        });
+    }
+    if !overlaps.is_empty() {
+        findings.push(AuditFinding {
+            severity: AuditSeverity::Tip,
+            category: "Skills",
+            title: format!(
+                "{} pair(s) of skills with overlapping descriptions",
+                overlaps.len()
+            ),
+            detail: format!(
+                "Near-duplicate descriptions make the model pick one at random: {}.",
+                overlaps.join(", ")
+            ),
+            suggestion: Some(
+                "Merge the skills, or reword each description around what sets it apart.".into(),
+            ),
+        });
+    }
+    findings
+}
+
 fn approx_tokens(text: &str) -> u64 {
     (text.chars().count() as u64).div_ceil(4)
 }
@@ -726,6 +781,16 @@ pub fn audit_workspace(
         });
     }
 
+    // 4c. Skill description lint (rule-based): vague or overlapping descriptions misroute skills.
+    let lint_skills = crate::skills::discover_in_with_trust(
+        Some(workspace_root),
+        &crate::skills::default_global_dirs(),
+        workspace_trusted,
+    );
+    findings.extend(skill_description_findings(
+        &crate::skills::lint_skill_descriptions(&lint_skills),
+    ));
+
     // 5. Verification / Stop gate & workspace trust.
     let has_stop_hook = resolve_post_edit_check_with_trust(
         config.done_check.as_deref(),
@@ -1106,5 +1171,56 @@ mod tests {
             "{}",
             report.to_markdown()
         );
+    }
+
+    #[test]
+    fn audit_workspace_lints_vague_and_overlapping_project_skill_descriptions() {
+        let base = std::env::temp_dir().join(format!(
+            "entropy-doctor-skill-lint-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let skills_dir = base.join(".entropy/skills");
+        std::fs::create_dir_all(&skills_dir).unwrap();
+        for (name, desc) in [
+            ("zz-lint-vague", "Helps with code tasks and other things"),
+            (
+                "zz-lint-notes",
+                "Draft release notes from merged pull requests grouped by crate",
+            ),
+            (
+                "zz-lint-changes",
+                "Draft release notes from merged pull requests grouped by crate and owner",
+            ),
+        ] {
+            crate::skills::save_skill_in(
+                &skills_dir,
+                crate::skills::SkillScope::Project,
+                name,
+                desc,
+                "body",
+            )
+            .unwrap();
+        }
+        let report = audit_workspace(
+            "demo",
+            &base,
+            32_768,
+            &EntropyConfig::default(),
+            &WorkspaceTrustStatus::NoProjectConfig,
+        );
+        let md = report.to_markdown();
+        assert!(md.contains("/zz-lint-vague ("), "{md}");
+        assert!(md.contains("too vague to route on"), "{md}");
+        assert!(
+            md.contains("/zz-lint-changes ↔ /zz-lint-notes")
+                || md.contains("/zz-lint-notes ↔ /zz-lint-changes"),
+            "{md}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -1178,6 +1178,115 @@ impl SkillUsageStore {
     }
 }
 
+/// Why a skill's `description` is likely to misroute skill selection.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SkillDescriptionIssue {
+    /// No description at all; the model only sees the slug.
+    Missing,
+    /// Fewer than [`MIN_SKILL_DESC_CONTENT_WORDS`] meaningful words.
+    TooShort { content_words: usize },
+    /// Mostly generic words ("helps with code tasks"), so it matches almost any request.
+    Generic { generic_pct: u32 },
+    /// Shares most of its meaningful words with another skill's description.
+    Overlaps { other: String, shared_pct: u32 },
+}
+
+/// One rule-based finding about a skill description.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkillDescriptionLint {
+    pub name: String,
+    pub issue: SkillDescriptionIssue,
+}
+
+/// Descriptions with fewer meaningful (non-stopword) words than this are flagged as too short.
+pub const MIN_SKILL_DESC_CONTENT_WORDS: usize = 4;
+/// Share of meaningful words that may be generic before a description counts as too broad.
+const GENERIC_DESC_RATIO: f64 = 0.6;
+/// Jaccard similarity of specific words above which two descriptions count as overlapping.
+const OVERLAP_DESC_RATIO: f64 = 0.6;
+
+const DESC_STOPWORDS: &[&str] = &[
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "in", "into", "is", "it",
+    "its", "of", "on", "or", "that", "the", "this", "to", "when", "with", "your", "you", "any",
+    "all", "if", "use", "used", "using", "via", "etc",
+];
+
+const DESC_GENERIC_WORDS: &[&str] = &[
+    "help", "helps", "helper", "helping", "assist", "assists", "assistant", "task", "tasks",
+    "thing", "things", "stuff", "general", "generic", "various", "misc", "miscellaneous", "code",
+    "coding", "work", "working", "useful", "tool", "tools", "utility", "utilities", "anything",
+    "everything", "handle", "handles", "manage", "manages", "do", "does", "make", "makes",
+    "improve", "improves", "better", "project", "projects", "file", "files", "skill", "skills",
+    "agent", "support", "supports", "common", "other", "some", "many", "good", "best",
+    "quality", "workflow", "workflows", "process", "processes", "request", "requests",
+    "user", "users", "issues", "problems", "fix", "fixes", "changes", "development", "software",
+];
+
+fn desc_content_words(desc: &str) -> Vec<String> {
+    desc.split(|c: char| !c.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|w| w.chars().count() >= 2 && !DESC_STOPWORDS.contains(&w.as_str()))
+        .collect()
+}
+
+/// Rule-based lint of skill descriptions (no model calls): flags missing, too-short, or generic
+/// descriptions and pairs of skills whose descriptions share most of their specific words, since
+/// either makes the model load the wrong skill or none at all.
+pub fn lint_skill_descriptions(skills: &[Skill]) -> Vec<SkillDescriptionLint> {
+    let mut out = Vec::new();
+    let mut specific: Vec<(&str, HashSet<String>)> = Vec::new();
+    for skill in skills {
+        let desc = skill.description.trim();
+        let words = desc_content_words(desc);
+        let issue = if desc.is_empty() {
+            Some(SkillDescriptionIssue::Missing)
+        } else if words.len() < MIN_SKILL_DESC_CONTENT_WORDS {
+            Some(SkillDescriptionIssue::TooShort {
+                content_words: words.len(),
+            })
+        } else {
+            let generic = words
+                .iter()
+                .filter(|w| DESC_GENERIC_WORDS.contains(&w.as_str()))
+                .count();
+            let ratio = generic as f64 / words.len() as f64;
+            (ratio >= GENERIC_DESC_RATIO).then(|| SkillDescriptionIssue::Generic {
+                generic_pct: (ratio * 100.0).round() as u32,
+            })
+        };
+        if let Some(issue) = issue {
+            out.push(SkillDescriptionLint {
+                name: skill.name.clone(),
+                issue,
+            });
+        }
+        let set: HashSet<String> = words
+            .into_iter()
+            .filter(|w| !DESC_GENERIC_WORDS.contains(&w.as_str()))
+            .collect();
+        if set.len() >= 3 {
+            specific.push((skill.name.as_str(), set));
+        }
+    }
+    for (i, (name_a, a)) in specific.iter().enumerate() {
+        for (name_b, b) in &specific[i + 1..] {
+            let shared = a.intersection(b).count();
+            let union = a.union(b).count();
+            let ratio = shared as f64 / union.max(1) as f64;
+            if ratio >= OVERLAP_DESC_RATIO {
+                out.push(SkillDescriptionLint {
+                    name: (*name_a).to_string(),
+                    issue: SkillDescriptionIssue::Overlaps {
+                        other: (*name_b).to_string(),
+                        shared_pct: (ratio * 100.0).round() as u32,
+                    },
+                });
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1629,5 +1738,64 @@ Real skill instructions.
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn skill(name: &str, description: &str) -> Skill {
+        Skill {
+            name: name.into(),
+            description: description.into(),
+            instructions: String::new(),
+            scope: SkillScope::Project,
+            path: PathBuf::from(format!("/tmp/{name}/SKILL.md")),
+        }
+    }
+
+    #[test]
+    fn lints_missing_short_generic_and_overlapping_skill_descriptions() {
+        let skills = vec![
+            skill("empty", "  "),
+            skill("tiny", "Deploy stuff"),
+            skill(
+                "vague",
+                "Helps with various code tasks and other things in the project",
+            ),
+            skill(
+                "release-notes",
+                "Draft release notes from merged pull requests grouped by crate and semver impact",
+            ),
+            skill(
+                "changelog",
+                "Draft changelog release notes from merged pull requests grouped by crate",
+            ),
+            skill(
+                "db-migrate",
+                "Create and verify Postgres schema migrations with sqlx before committing",
+            ),
+        ];
+        let lints = lint_skill_descriptions(&skills);
+        let find = |n: &str| lints.iter().filter(|l| l.name == n).collect::<Vec<_>>();
+        assert_eq!(find("empty")[0].issue, SkillDescriptionIssue::Missing);
+        assert!(matches!(
+            find("tiny")[0].issue,
+            SkillDescriptionIssue::TooShort { content_words: 2 }
+        ));
+        assert!(matches!(
+            find("vague")[0].issue,
+            SkillDescriptionIssue::Generic { generic_pct } if generic_pct >= 60
+        ));
+        let overlap = find("release-notes");
+        assert_eq!(overlap.len(), 1, "{lints:?}");
+        assert!(matches!(
+            &overlap[0].issue,
+            SkillDescriptionIssue::Overlaps { other, shared_pct } if other == "changelog" && *shared_pct >= 60
+        ));
+        assert!(
+            find("changelog").is_empty(),
+            "each pair is reported once: {lints:?}"
+        );
+        assert!(
+            find("db-migrate").is_empty(),
+            "specific descriptions pass: {lints:?}"
+        );
     }
 }
