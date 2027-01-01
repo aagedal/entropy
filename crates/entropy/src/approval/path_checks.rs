@@ -79,7 +79,7 @@ impl ApprovalRules {
                     return Some("bash command references a configured hidden_paths target");
                 }
                 if !self.hidden_paths.is_empty()
-                    && self.bash_command_unsandboxed_bulk_reader_with_hidden_paths_depth(cmd, 0)
+                    && self.bash_command_unsandboxed_bulk_reader_with_hidden_paths_depth(cmd, 0, false)
                 {
                     return Some(
                         "unsandboxed bulk-reader command could expose configured hidden_paths",
@@ -1085,17 +1085,27 @@ impl ApprovalRules {
     /// `command` invokes a directory- or repository-scanning reader (`rg`, `fd`, `tree`, `ls`,
     /// `diff`, `git grep`, `git show`, `git log`, `git diff`, `git ls-files`, `git blame`) that
     /// could traverse or dump hidden files not explicitly named on argv.
+    ///
+    /// With OS sandbox enforcement only the git readers stay gated: the sandbox masks hidden
+    /// files in the working tree, but not their copies in `.git` objects, the index or stashes,
+    /// so `git log -p` / `git show HEAD` / `git diff --cached` could still print a committed or
+    /// staged hidden file (matching how `git show HEAD:.env` is already gated).
     pub(super) fn bash_command_unsandboxed_bulk_reader_with_hidden_paths(&self, command: &str) -> bool {
-        if self.hidden_paths.is_empty() || self.sandbox_enforces_path_rules {
+        if self.hidden_paths.is_empty() {
             return false;
         }
-        self.bash_command_unsandboxed_bulk_reader_with_hidden_paths_depth(command, 0)
+        self.bash_command_unsandboxed_bulk_reader_with_hidden_paths_depth(
+            command,
+            0,
+            self.sandbox_enforces_path_rules,
+        )
     }
 
     fn bash_command_unsandboxed_bulk_reader_with_hidden_paths_depth(
         &self,
         command: &str,
         depth: usize,
+        git_only: bool,
     ) -> bool {
         if depth > 4 {
             return true;
@@ -1112,13 +1122,16 @@ impl ApprovalRules {
         }
         let pipe_slices: Vec<&[String]> = pipe_tokens.iter().map(Vec::as_slice).collect();
         for piped in extract_piped_echo_printf_commands(command, &pipe_slices) {
-            if self.bash_command_unsandboxed_bulk_reader_with_hidden_paths_depth(&piped, depth + 1)
-            {
+            if self.bash_command_unsandboxed_bulk_reader_with_hidden_paths_depth(
+                &piped,
+                depth + 1,
+                git_only,
+            ) {
                 return true;
             }
         }
         for seg in segments {
-            if segment_has_unquoted_glob(&seg) {
+            if !git_only && segment_has_unquoted_glob(&seg) {
                 return true;
             }
             let (raw_tokens, herestrings) = shell_split_unquote_for_deny_with_herestrings(&seg);
@@ -1129,7 +1142,8 @@ impl ApprovalRules {
             let lower_slice = &lower_tokens[stripped_start..];
             if let Some(first) = orig_tokens.first() {
                 let bin = normalize_cmd_basename(first);
-                if matches!(
+                if !git_only
+                    && matches!(
                     bin.as_str(),
                     "rg" | "grep"
                         | "ag"
@@ -1209,6 +1223,7 @@ impl ApprovalRules {
                 if self.bash_command_unsandboxed_bulk_reader_with_hidden_paths_depth(
                     &embedded,
                     depth + 1,
+                    git_only,
                 ) {
                     return true;
                 }

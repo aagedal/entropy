@@ -4966,3 +4966,33 @@ fn symlink_escape_check_expands_unquoted_globs() {
     }
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn sandboxed_hidden_paths_still_gate_git_history_readers() {
+    // The OS sandbox masks hidden working-tree files, not their copies in git objects/index.
+    let rules = ApprovalRules {
+        hidden_paths: vec![".env".into()],
+        sandbox_enforces_path_rules: true,
+        ..Default::default()
+    };
+    for cmd in [
+        "git log -p",
+        "git show HEAD",
+        "git diff --cached",
+        "git stash list -p",
+        "git grep API_KEY HEAD",
+        "git -C . log -p --all",
+    ] {
+        assert!(
+            rules.bash_command_unsandboxed_bulk_reader_with_hidden_paths(cmd),
+            "sandboxed `{cmd}` can print committed hidden files"
+        );
+    }
+    // Working-tree readers are covered by the sandbox itself.
+    for cmd in ["rg token .", "ls -la", "find . -type f", "ls *.rs", "git status", "git rev-parse HEAD"] {
+        assert!(
+            !rules.bash_command_unsandboxed_bulk_reader_with_hidden_paths(cmd),
+            "sandboxed `{cmd}` only sees the masked working tree"
+        );
+    }
+}
