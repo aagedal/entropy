@@ -926,6 +926,19 @@ async fn run_turn_inner(
     let mut executed_explicit_tools: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     let mut mutated_since_last_bash = false;
+    // Unverified-claim nudge state (outside persistent mode): whether the most recent `bash` run
+    // failed, which commands ran, and which backticked checks the user literally asked for.
+    let mut last_bash_failed = false;
+    let mut bash_commands_run: Vec<String> = Vec::new();
+    let requested_checks = chat
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m["role"].as_str() == Some("user"))
+        .and_then(|m| m["content"].as_str())
+        .map(super::verify::requested_verification_commands)
+        .unwrap_or_default();
+    let mut claim_nudged = false;
     const MAX_INTENT_NUDGES: usize = 1;
     const MAX_MALFORMED_TOOL_NUDGES: usize = 2;
     const MAX_STOP_HOOK_RETRIES: usize = 2;
@@ -2594,6 +2607,43 @@ async fn run_turn_inner(
                     recovery.last_reported_prompt_tokens = None;
                 }
                 continue;
+            } else if !stop_hook_failed
+                && !claim_nudged
+                && !*stopped.borrow()
+                && !reply.is_truncated()
+                && !cut_thought
+                && !reply.is_repetition_aborted()
+                && !reply.is_refusal()
+                && step + 2 < effective_max_steps
+                && tools
+                    .iter()
+                    .any(|t| t.pointer("/function/name").and_then(Value::as_str) == Some("bash"))
+                && let Some(gap) = super::verify::unverified_claim(
+                    &reply.content,
+                    mutated_since_last_bash,
+                    last_bash_failed,
+                    &requested_checks,
+                    &bash_commands_run,
+                )
+            {
+                claim_nudged = true;
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat.id.clone(),
+                    text: "Reply claims checks pass without supporting evidence; asking the model to verify…"
+                        .to_string(),
+                });
+                append_and_save(
+                    sessions,
+                    sink.as_ref(),
+                    &cfg.store,
+                    chat,
+                    json!({ "role": "user", "content": gap.nudge() }),
+                )
+                .await?;
+                if wire == crate::WireProtocol::OpenAiCompletions {
+                    recovery.last_reported_prompt_tokens = None;
+                }
+                continue;
             }
             if let Some(hooks) = &cfg.hooks
                 && hooks.has_event(HookEvent::PostTurn)
@@ -3336,6 +3386,16 @@ async fn run_turn_inner(
                 }
             }
 
+            if executed && call.name == "bash" {
+                // `result` is still the raw tool output here (PostTool hooks run later).
+                last_bash_failed = result.starts_with("Error:")
+                    || crate::tools::bash_output_has_failure_footer(&result);
+                if let Some(cmd) = parse_tool_args_repaired(&call.arguments)
+                    .and_then(|v| v.get("command").and_then(Value::as_str).map(str::to_string))
+                {
+                    bash_commands_run.push(cmd);
+                }
+            }
             if executed && !result.starts_with("Error:") {
                 let is_subagent_apply_patch_mutating = call.name == "subagent"
                     && extract_subagent_apply_patch_path(&call.arguments).is_some()

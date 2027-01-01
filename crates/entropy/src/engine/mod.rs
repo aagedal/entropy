@@ -5,6 +5,7 @@ mod compact;
 mod session;
 pub(crate) mod sse;
 mod turn;
+mod verify;
 #[cfg(test)]
 mod tests;
 

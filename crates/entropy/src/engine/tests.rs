@@ -5675,3 +5675,106 @@ fn model_spawned_subagents_receive_rewrite_hooks_without_subagent_stop() {
     assert!(passed.has_rewrite_for_tool("read") && !passed.has_event(HookEvent::SubagentStop));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn sse_text(text: &str) -> String {
+    format!(
+        "data: {{\"choices\":[{{\"delta\":{{\"content\":{}}}}}]}}\n\ndata: [DONE]\n\n",
+        serde_json::to_string(text).unwrap()
+    )
+}
+
+fn sse_call(id: &str, name: &str, args: &Value) -> String {
+    let call = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":id,"function":{"name":name,"arguments":args.to_string()}}]}}]});
+    format!("data: {call}\n\ndata: [DONE]\n\n")
+}
+
+fn bash_workspace(dir: &std::path::Path) -> Workspace {
+    let runner = Arc::new(crate::tools::LocalShellRunner::new(dir));
+    Workspace::new(
+        &[crate::tools::WorkspaceFolder { path: dir.to_path_buf(), writable: true }],
+        Some(runner),
+        true,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn unverified_pass_claim_after_edit_gets_one_nudge_outside_persistent_mode() {
+    let dir = std::env::temp_dir().join(format!("entropy-claim-nudge-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let url = spawn_engine_mock_sse(vec![
+        sse_call("w1", "write", &json!({"path": "lib.txt", "content": "fixed\n"})),
+        sse_text("Fixed it. All tests pass."),
+        sse_text("All tests pass."),
+    ])
+    .await;
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p1");
+    chat.messages.push(json!({"role": "user", "content": "fix lib.txt"}));
+    store.save(&mut chat).unwrap();
+    let sessions = SessionManager::new();
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    let cfg = TurnConfig::new(store, ModelEndpoint::new(url, "", "local", 65_536), "sys", bash_workspace(&dir))
+        .with_approvals(ApprovalPolicy::Never)
+        .with_non_interactive(true)
+        .with_max_steps(10);
+    run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+        .await
+        .unwrap();
+    sessions.end_turn(&chat.id);
+
+    let nudges: Vec<&str> = chat
+        .messages
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .filter_map(|m| m["content"].as_str())
+        .filter(|c| c.starts_with("Your reply says checks pass"))
+        .collect();
+    assert_eq!(nudges.len(), 1, "exactly one nudge per turn: {:?}", chat.messages);
+    assert!(nudges[0].contains("modified after the last command"), "{}", nudges[0]);
+    // The repeated unsupported claim is accepted as final (max once per turn).
+    assert_eq!(chat.messages.last().unwrap()["content"].as_str(), Some("All tests pass."));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn pass_claim_backed_by_a_passing_bash_run_is_not_nudged() {
+    let dir = std::env::temp_dir().join(format!("entropy-claim-ok-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let url = spawn_engine_mock_sse(vec![
+        sse_call("w1", "write", &json!({"path": "lib.txt", "content": "fixed\n"})),
+        sse_call("b1", "bash", &json!({"command": "true"})),
+        sse_text("Fixed it. All tests pass."),
+    ])
+    .await;
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p1");
+    chat.messages.push(json!({"role": "user", "content": "fix lib.txt and run `true`"}));
+    store.save(&mut chat).unwrap();
+    let sessions = SessionManager::new();
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    let cfg = TurnConfig::new(store, ModelEndpoint::new(url, "", "local", 65_536), "sys", bash_workspace(&dir))
+        .with_approvals(ApprovalPolicy::Never)
+        .with_non_interactive(true)
+        .with_max_steps(10);
+    run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+        .await
+        .unwrap();
+    sessions.end_turn(&chat.id);
+    assert!(
+        !chat.messages.iter().any(|m| m["content"]
+            .as_str()
+            .is_some_and(|c| c.starts_with("Your reply says checks pass"))),
+        "{:?}",
+        chat.messages
+    );
+    assert_eq!(
+        chat.messages.last().unwrap()["content"].as_str(),
+        Some("Fixed it. All tests pass.")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
