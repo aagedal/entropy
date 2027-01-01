@@ -9,6 +9,8 @@ All notable changes to Entropy are documented in this file.
 - Agent shell commands run with git's `safe.bareRepository=explicit`, so git won't treat a look-alike repository the agent wrote as plain files as real. Use `--git-dir` to work with a bare repository.
 - Commands with unquoted globs (`rg KEY *`) now ask first when the glob could reach a symlink pointing outside the project, the same as naming that symlink directly.
 - With `hidden_paths` set and the sandbox on, `git log -p`, `git show`, `git diff --cached` and similar now ask first, because they can print a hidden file that was committed or staged.
+- The shared MCP broker (`entropy --mcp-broker`) now requires a secret from `~/.config/entropy/mcp-broker.token`. Before, a sandboxed shell command could connect to its socket and have it start any program outside the sandbox.
+- In Plan mode, Entropy refuses edit, delete, move and run requests from external ACP agents, even with `approvals = "never"`. Before, an agent that didn't support a `plan` mode got them approved automatically.
 
 ### Fixes
 - `/stats` now loads your older history even if you ran a turn before opening it for the first time after upgrading.
@@ -16,6 +18,9 @@ All notable changes to Entropy are documented in this file.
 - Remote (SSH) commands that print more than 8 MiB report their real exit code, and oversized remote files say so instead of showing an empty error.
 - One MCP server with a very large tool list no longer erases the offline tool cache for all your other servers.
 - A failing `worktree_setup_command` that leaves a background job running now shows its output in the error.
+- If one file in an `apply_patch` fails to write (permissions, full disk), the files it already changed are put back, as intended. Before, they stayed changed.
+- `/undo` no longer silently skips changes made by shell commands when Entropy couldn't snapshot the repository at the end of the turn (for example, after a command left a file it can't read). If the problem is still there, `/undo` now stops with an error instead.
+- An `edit` whose `old_string` matches millions of times (a single character in a large file) no longer uses hundreds of MB just to report the ambiguity.
 
 ## [0.22.0] - 2026-12-30
 
