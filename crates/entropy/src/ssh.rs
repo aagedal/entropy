@@ -34,8 +34,27 @@ fn new_sanitized_ssh_command(args: &[String], remote_cmd: &str) -> Command {
 }
 
 async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
+    stream: R,
+    max_bytes: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    read_bounded_stream_inner(stream, max_bytes, false).await
+}
+
+/// Like [`read_bounded_stream`], but keeps draining (and discarding) bytes past the cap until
+/// EOF. Dropping the pipe early makes the local `ssh` die with SIGPIPE on its next write, which
+/// would replace the remote command's real exit code with "killed by a signal". Callers must
+/// bound this with a timeout, since a remote command may write forever.
+async fn read_bounded_stream_draining<R: tokio::io::AsyncRead + Unpin>(
+    stream: R,
+    max_bytes: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    read_bounded_stream_inner(stream, max_bytes, true).await
+}
+
+async fn read_bounded_stream_inner<R: tokio::io::AsyncRead + Unpin>(
     mut stream: R,
     max_bytes: usize,
+    drain_rest: bool,
 ) -> std::io::Result<(Vec<u8>, bool)> {
     let mut buf = Vec::new();
     let limit = (max_bytes as u64).saturating_add(1);
@@ -43,6 +62,9 @@ async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
     let truncated = buf.len() > max_bytes;
     if truncated {
         buf.truncate(max_bytes);
+        if drain_rest {
+            tokio::io::copy(&mut stream, &mut tokio::io::sink()).await?;
+        }
     }
     Ok((buf, truncated))
 }
@@ -303,13 +325,13 @@ impl CommandRunner for SshCommandRunner {
             let io_and_wait = async move {
                 let out_fut = async {
                     match stdout {
-                        Some(s) => read_bounded_stream(s, MAX_SSH_OUTPUT_BYTES).await,
+                        Some(s) => read_bounded_stream_draining(s, MAX_SSH_OUTPUT_BYTES).await,
                         None => Ok((Vec::new(), false)),
                     }
                 };
                 let err_fut = async {
                     match stderr {
-                        Some(s) => read_bounded_stream(s, MAX_SSH_OUTPUT_BYTES).await,
+                        Some(s) => read_bounded_stream_draining(s, MAX_SSH_OUTPUT_BYTES).await,
                         None => Ok((Vec::new(), false)),
                     }
                 };
@@ -461,18 +483,20 @@ impl HostFileSystem for SshHostFileSystem {
                     .await
                     .map_err(|_| "ssh read timed out".to_string())??;
 
+            // Check truncation before the exit status: we stop reading at the cap, so the local
+            // `ssh` usually dies with SIGPIPE and the status alone would hide the real reason.
+            if out_trunc {
+                return Err(format!(
+                    "remote file exceeds {} MiB limit",
+                    MAX_SSH_FILE_BYTES / (1024 * 1024)
+                ));
+            }
             if status.code() == Some(SSH_NOT_FOUND_EXIT_CODE) {
                 return Ok(None);
             }
             if !status.success() {
                 let stderr = String::from_utf8_lossy(&err_bytes);
                 return Err(format!("remote read failed: {}", stderr.trim()));
-            }
-            if out_trunc {
-                return Err(format!(
-                    "remote file exceeds {} MiB limit",
-                    MAX_SSH_FILE_BYTES / (1024 * 1024)
-                ));
             }
             String::from_utf8(out_bytes)
                 .map(Some)
@@ -562,6 +586,25 @@ impl HostFileSystem for SshHostFileSystem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bounded_reads_truncate_and_draining_reads_consume_the_rest() {
+        let data = vec![b'a'; 100];
+
+        let mut plain: &[u8] = &data;
+        let (buf, truncated) = read_bounded_stream(&mut plain, 10).await.unwrap();
+        assert_eq!((buf.len(), truncated), (10, true));
+        assert!(!plain.is_empty(), "plain reads stop at the cap");
+
+        let mut draining: &[u8] = &data;
+        let (buf, truncated) = read_bounded_stream_draining(&mut draining, 10).await.unwrap();
+        assert_eq!((buf.len(), truncated), (10, true));
+        assert!(draining.is_empty(), "draining reads consume the stream to EOF");
+
+        let mut short: &[u8] = b"abc";
+        let (buf, truncated) = read_bounded_stream_draining(&mut short, 10).await.unwrap();
+        assert_eq!((buf.as_slice(), truncated), (&b"abc"[..], false));
+    }
 
     #[test]
     fn parses_ssh_targets_and_rejects_option_injection() {
