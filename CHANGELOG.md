@@ -12,7 +12,10 @@ All notable changes to Entropy are documented in this file.
 - **Safer `/continue` after a crash.** An edit interrupted mid-turn is reported as applied, not applied or changed some other way, instead of "may have partially executed".
 - **Fewer wasted requests on local servers.** Entropy reads tool-calling and image support from llama.cpp and Ollama, strips images up front for text-only models, and warns once when a chat template has no tool calling.
 - **`doctor` checks your local server.** It flags a server context much smaller than the model supports, missing tool calling, vision turned off, or an unreachable server. It also flags vague or overlapping skill descriptions.
-- **Memory notes can replace old ones.** When a suggested memory updates an existing note ("default branch is now dev"), `/memory review` offers to replace that line; `approve <id> append` keeps both.
+- **Memory notes can replace old ones.** When a suggested memory updates an existing note ("default branch is now dev"), `/memory review` offers to replace that line; `approve <id> append` keeps both. `/learn` and `/memory add` queue such updates instead of writing them.
+- **Plan mode writes plans.** In Plan mode the agent can save its plan as markdown in `.entropy/plans/<name>/`, split into several files for big plans. Nothing else can be written, and a `.gitignore` keeps plans out of git. Switching to Build tells the agent where the plan is.
+- **Switching Plan and Build keeps the cache.** Both modes now send the same tool list, and side-effecting tools are refused in Plan mode instead of hidden, so switching no longer makes a local model reread the whole conversation.
+- **A warning before a full reprocess.** Switching model or profile, changing `/tools` or MCP servers on a long conversation warns how many tokens will be reprocessed; in the TUI, press Enter again to send.
 
 ### Security
 - Sandboxed commands can no longer read Agent Superviser's local API key (`~/.local/share/agentsuperviser/keys`, or the matching folder on macOS), which Entropy reads to connect to it.
