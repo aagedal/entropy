@@ -1787,7 +1787,8 @@ async fn probe_ollama_ps_contexts(
 }
 
 /// Best-effort probe of Ollama's `POST /api/show` to learn a model's configured Modelfile
-/// `num_ctx` and its maximum supported context length (`<arch>.context_length`).
+/// `num_ctx` and its maximum supported context length (`<arch>.context_length`). Also caches the
+/// reported `capabilities` (tools, vision, thinking) for the model.
 pub async fn probe_ollama_model_context(
     base_url: &str,
     api_key: &str,
@@ -1812,6 +1813,11 @@ pub async fn probe_ollama_model_context(
     }
     let raw_bytes = read_bounded_response_bytes(resp, 1024 * 1024).await.ok()?;
     let body: Value = serde_json::from_slice(&raw_bytes).ok()?;
+    crate::wire::record_local_model_capabilities(
+        base_url,
+        Some(model.trim()),
+        crate::wire::parse_ollama_show_capabilities(&body),
+    );
     let parsed = parse_ollama_show_context(&body);
     if parsed.0.is_none() && parsed.1.is_none() {
         None

@@ -5357,3 +5357,275 @@ async fn flooding_stdout_does_not_starve_process_timeout() {
         "flooding stdout starved deadline: took {elapsed:?}"
     );
 }
+
+#[tokio::test]
+async fn schema_derived_argument_errors_are_short_and_value_free() {
+    let (root, ws) = workspace("argcheck");
+    // Missing required field fails fast with the schema's field names.
+    let res = run(
+        &ws,
+        "write",
+        json!({"path": "src/x.rs", "contents": "SECRET_BODY"}),
+    )
+    .await;
+    assert_eq!(
+        res,
+        "Error: write: missing required `content`; remove unknown field `contents`"
+    );
+    assert!(!root.join("app/src/x.rs").exists());
+    // Other mismatches annotate the handler's own error without echoing values.
+    let res = run(
+        &ws,
+        "edit",
+        json!({"path": "src/lib.rs", "old": "SECRET_OLD", "new": "SECRET_NEW"}),
+    )
+    .await;
+    assert!(res.starts_with("Error: "), "{res}");
+    assert!(
+        res.contains("Schema: edit: remove unknown fields `old`, `new`"),
+        "{res}"
+    );
+    assert!(!res.contains("SECRET"), "{res}");
+    // Unknown tools list what is available.
+    let res = run(&ws, "frobnicate", json!({})).await;
+    assert_eq!(
+        res,
+        "Error: there is no tool called `frobnicate`; available: read, glob, grep, write, edit"
+    );
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[tokio::test]
+async fn plan_mode_keeps_tool_list_stable_and_refuses_mutations() {
+    let (root, build) = workspace("planmode");
+    let runner: Arc<dyn CommandRunner> = Arc::new(crate::LocalShellRunner::new(build.main()));
+    let folders = [WorkspaceFolder {
+        path: build.main().to_path_buf(),
+        writable: true,
+    }];
+    let build = Workspace::new(&folders, Some(Arc::clone(&runner)), true).unwrap();
+    let plan = Workspace::new(&folders, Some(runner), true)
+        .unwrap()
+        .with_plan_mode(true);
+    // Identical schemas in both modes so Plan <-> Build never invalidates the KV cache.
+    assert_eq!(plan.definitions(), build.definitions());
+    assert!(plan.is_plan_mode() && !plan.allows_edits() && !plan.allows_actions());
+    assert!(!plan.is_tool_enabled("edit") && !plan.is_tool_enabled("bash"));
+    assert!(plan.is_tool_enabled("read"));
+
+    let res = run(
+        &plan,
+        "edit",
+        json!({"path": "src/lib.rs", "old_string": "fn", "new_string": "x"}),
+    )
+    .await;
+    assert_eq!(
+        res,
+        "Error: `edit` is disabled in Plan mode except for plan files under `.entropy/plans/<name>/` (e.g. `overview.md`); describe other changes instead."
+    );
+    let res = run(
+        &plan,
+        "write",
+        json!({"path": "src/new.rs", "content": "x"}),
+    )
+    .await;
+    assert!(res.contains("disabled in Plan mode"), "{res}");
+    assert!(!root.join("app/src/new.rs").exists());
+    let res = run(&plan, "bash", json!({"command": "touch made.txt"})).await;
+    assert!(res.contains("`bash` is disabled in Plan mode"), "{res}");
+    assert!(!root.join("app/made.txt").exists());
+    assert!(
+        run(&plan, "read", json!({"path": "src/lib.rs"}))
+            .await
+            .contains("fn one")
+    );
+
+    // A fixed read-only session (e.g. read-only sub-agents) still hides edit tools entirely.
+    let fixed = Workspace::new(&folders, None, false).unwrap();
+    let names: Vec<String> = fixed
+        .definitions()
+        .iter()
+        .filter_map(|d| d["function"]["name"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        !names.iter().any(|n| n == "edit" || n == "write"),
+        "{names:?}"
+    );
+    std::fs::remove_dir_all(root).ok();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plan_mode_accepts_absolute_plan_path_spelled_through_a_symlink() {
+    // macOS temp dirs live under `/var` → `/private/var`; the stored main folder is canonical.
+    let (root, _) = workspace("planfiles-symlink");
+    let main = root.join("app");
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(&main, &alias).unwrap();
+    let folders = [WorkspaceFolder {
+        path: main.clone(),
+        writable: true,
+    }];
+    let plan = Workspace::new(&folders, None, true)
+        .unwrap()
+        .with_plan_mode(true);
+    let via_alias = alias.join(".entropy/plans/x/overview.md");
+    let res = run(&plan, "write", json!({"path": via_alias, "content": "plan\n"})).await;
+    assert!(!res.starts_with("Error"), "{res}");
+    assert!(main.join(".entropy/plans/x/overview.md").exists());
+    let outside = alias.join("src/lib.rs");
+    let res = run(&plan, "write", json!({"path": outside, "content": "x\n"})).await;
+    assert!(res.starts_with("Error"), "{res}");
+}
+
+#[tokio::test]
+async fn plan_mode_writes_only_plan_files_and_ignores_them_in_git() {
+    let (root, _) = workspace("planfiles");
+    let main = root.join("app");
+    let folders = [WorkspaceFolder {
+        path: main.clone(),
+        writable: true,
+    }];
+    let plan = Workspace::new(&folders, None, true)
+        .unwrap()
+        .with_plan_mode(true);
+    let build = Workspace::new(&folders, None, true).unwrap();
+    // No new schema: the tools array is identical across Plan and Build.
+    assert_eq!(plan.definitions(), build.definitions());
+
+    // Plan files (relative or absolute) are allowed, and the first write adds `.gitignore`.
+    let res = run(
+        &plan,
+        "write",
+        json!({"path": ".entropy/plans/auth-flow/overview.md", "content": "# Plan\n- step\n"}),
+    )
+    .await;
+    assert!(!res.starts_with("Error"), "{res}");
+    assert_eq!(
+        std::fs::read_to_string(main.join(".entropy/plans/.gitignore")).unwrap(),
+        "*\n"
+    );
+    let abs = main.join(".entropy/plans/auth-flow/01-storage.md");
+    let res = run(&plan, "write", json!({"path": abs, "content": "storage\n"})).await;
+    assert!(!res.starts_with("Error"), "{res}");
+    assert!(abs.exists());
+    let res = run(
+        &plan,
+        "edit",
+        json!({"path": ".entropy/plans/auth-flow/overview.md", "old_string": "- step", "new_string": "- step 1"}),
+    )
+    .await;
+    assert!(!res.starts_with("Error"), "{res}");
+    assert!(
+        std::fs::read_to_string(main.join(".entropy/plans/auth-flow/overview.md"))
+            .unwrap()
+            .contains("- step 1")
+    );
+
+    // An existing `.gitignore` is never overwritten.
+    std::fs::write(main.join(".entropy/plans/.gitignore"), "custom\n").unwrap();
+    let res = run(
+        &plan,
+        "write",
+        json!({"path": ".entropy/plans/b/overview.md", "content": "b"}),
+    )
+    .await;
+    assert!(!res.starts_with("Error"), "{res}");
+    assert_eq!(
+        std::fs::read_to_string(main.join(".entropy/plans/.gitignore")).unwrap(),
+        "custom\n"
+    );
+
+    // Everything else, and every path trick, is refused with a pointer to the plans dir.
+    for bad in [
+        "src/new.md",
+        ".entropy/plans/../../src/evil.md",
+        ".entropy/plans/a/../../../src/evil.md",
+        ".entropy/plans/x/notes.txt",
+        ".entropy/plans/.gitignore",
+        ".entropy/plans/overview.md",
+        ".entropy/plans/a/b/overview.md",
+        ".entropy/SYSTEM.md",
+        "../secret.md",
+        ".git/plans/a/overview.md",
+    ] {
+        let res = run(&plan, "write", json!({"path": bad, "content": "x"})).await;
+        assert!(res.contains(".entropy/plans/<name>/"), "{bad}: {res}");
+    }
+    assert!(!main.join("src/new.md").exists() && !main.join("src/evil.md").exists());
+    assert_eq!(
+        std::fs::read_to_string(main.join(".entropy/plans/.gitignore")).unwrap(),
+        "custom\n"
+    );
+    let res = run(
+        &plan,
+        "edit",
+        json!({"path": "src/lib.rs", "old_string": "fn one", "new_string": "fn uno"}),
+    )
+    .await;
+    assert!(res.contains("except for plan files"), "{res}");
+
+    // A symlinked plan dir (or `.entropy`) cannot redirect plan writes elsewhere in the project.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(main.join("src"), main.join(".entropy/plans/escape")).unwrap();
+        let res = run(
+            &plan,
+            "write",
+            json!({"path": ".entropy/plans/escape/overview.md", "content": "x"}),
+        )
+        .await;
+        assert!(res.starts_with("Error"), "{res}");
+        assert!(res.contains("not a plan file"), "{res}");
+        assert!(!main.join("src/overview.md").exists());
+
+        let other = root.join("other");
+        std::fs::create_dir_all(other.join("src")).unwrap();
+        std::os::unix::fs::symlink(main.join("src"), other.join(".entropy")).unwrap();
+        let other_plan = Workspace::new(
+            &[WorkspaceFolder {
+                path: other.clone(),
+                writable: true,
+            }],
+            None,
+            true,
+        )
+        .unwrap()
+        .with_plan_mode(true);
+        let res = run(
+            &other_plan,
+            "write",
+            json!({"path": ".entropy/plans/p/overview.md", "content": "x"}),
+        )
+        .await;
+        assert!(res.starts_with("Error"), "{res}");
+        assert!(!main.join("src/plans").exists());
+    }
+
+    // `hidden_paths` / `write_protected_paths` still apply to plan files.
+    let guarded = Workspace::new(&folders, None, true)
+        .unwrap()
+        .with_path_rules(crate::path_rules::PathBoundaryRules {
+            hidden_paths: Vec::new(),
+            write_protected_paths: vec![".entropy/**".into()],
+        })
+        .with_plan_mode(true);
+    let res = run(
+        &guarded,
+        "write",
+        json!({"path": ".entropy/plans/c/overview.md", "content": "x"}),
+    )
+    .await;
+    assert!(res.contains("write-protected"), "{res}");
+    assert!(!main.join(".entropy/plans/c").exists());
+
+    // Build mode is unaffected by the plan-only guard.
+    let res = run(
+        &build,
+        "write",
+        json!({"path": "src/new.md", "content": "x"}),
+    )
+    .await;
+    assert!(!res.starts_with("Error"), "{res}");
+    std::fs::remove_dir_all(root).ok();
+}

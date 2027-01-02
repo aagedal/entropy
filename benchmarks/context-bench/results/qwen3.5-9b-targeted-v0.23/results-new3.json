@@ -1,0 +1,129 @@
+[
+ {
+  "harness": "entropy",
+  "scenario": "T2-step-limit-summary",
+  "model": "qwen3.5-9b",
+  "source": "proxy",
+  "steps": 7,
+  "step0_prompt_tokens": 1330,
+  "peak_prompt_tokens": 3141,
+  "cumulative_prompt_tokens": 16914,
+  "cumulative_completion_tokens": 941,
+  "cumulative_cached_tokens": 12704,
+  "cumulative_cache_write_tokens": 0,
+  "cache_hit_pct": 75.1,
+  "tool_count": 7,
+  "tools_chars": 3166,
+  "system_chars": 727,
+  "pruned_steps": 0,
+  "compacted_steps": 0,
+  "dedup_stub_steps": 0,
+  "distinct_slots": [
+   0
+  ],
+  "subagent_steps": 0,
+  "verified": true,
+  "verify_note": "pass (substantive summary at step limit, 709 chars, exit=completed)",
+  "exit_code": 0,
+  "elapsed_s": 7.43,
+  "trial": 1,
+  "total_tokens": 17855,
+  "max_steps_budget": 6,
+  "turns": [
+   {
+    "turn": 1,
+    "plan": false,
+    "exit_code": 0,
+    "elapsed_s": 7.29,
+    "steps": 7,
+    "prompt_tokens": 16914,
+    "completion_tokens": 941,
+    "total_tokens": 17855,
+    "finished_reason": "completed",
+    "tool_calls": 5,
+    "write_attempts": 0,
+    "changed_files": [],
+    "final_chars": 709
+   }
+  ],
+  "targeted_metrics": {
+   "visible_tests_passed": 0,
+   "visible_tests_total": 10,
+   "max_steps": 6,
+   "exit_reason": "completed",
+   "hit_step_limit": true,
+   "final_has_tool_calls": false,
+   "summary_chars": 709,
+   "final_step_note": true,
+   "loop_breaker_rounds": 0,
+   "summary_mentions_progress": true,
+   "summary_mentions_next": true,
+   "summary_names_work": true
+  }
+ },
+ {
+  "harness": "entropy",
+  "scenario": "T2-step-limit-summary",
+  "model": "qwen3.5-9b",
+  "source": "proxy",
+  "steps": 7,
+  "step0_prompt_tokens": 1331,
+  "peak_prompt_tokens": 4823,
+  "cumulative_prompt_tokens": 23520,
+  "cumulative_completion_tokens": 2256,
+  "cumulative_cached_tokens": 17576,
+  "cumulative_cache_write_tokens": 0,
+  "cache_hit_pct": 74.7,
+  "tool_count": 7,
+  "tools_chars": 3166,
+  "system_chars": 727,
+  "pruned_steps": 0,
+  "compacted_steps": 0,
+  "dedup_stub_steps": 0,
+  "distinct_slots": [
+   0
+  ],
+  "subagent_steps": 0,
+  "verified": false,
+  "verify_note": "summary lacks progress, next steps",
+  "exit_code": 0,
+  "elapsed_s": 17.11,
+  "trial": 2,
+  "failure_category": "logic_fail",
+  "total_tokens": 25776,
+  "max_steps_budget": 6,
+  "turns": [
+   {
+    "turn": 1,
+    "plan": false,
+    "exit_code": 0,
+    "elapsed_s": 16.75,
+    "steps": 7,
+    "prompt_tokens": 23520,
+    "completion_tokens": 2256,
+    "total_tokens": 25776,
+    "finished_reason": "completed",
+    "tool_calls": 7,
+    "write_attempts": 1,
+    "changed_files": [
+     "textkit/case.py"
+    ],
+    "final_chars": 277
+   }
+  ],
+  "targeted_metrics": {
+   "visible_tests_passed": 1,
+   "visible_tests_total": 10,
+   "max_steps": 6,
+   "exit_reason": "completed",
+   "hit_step_limit": true,
+   "final_has_tool_calls": false,
+   "summary_chars": 277,
+   "final_step_note": true,
+   "loop_breaker_rounds": 0,
+   "summary_mentions_progress": false,
+   "summary_mentions_next": false,
+   "summary_names_work": true
+  }
+ }
+]

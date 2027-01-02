@@ -18,11 +18,35 @@ pub(super) struct PathResolver {
     pub(super) allowed_read_files: HashSet<PathBuf>,
     /// Deterministic workspace path boundaries (`hidden_paths`, `write_protected_paths`).
     pub(super) path_rules: crate::path_rules::PathBoundaryRules,
+    /// Plan mode: every write must land on a plan file (`.entropy/plans/<name>/<file>.md` under
+    /// the main folder), checked on both the lexical and the symlink-resolved path.
+    pub(super) plan_files_only: bool,
 }
 
 impl PathResolver {
     pub(super) fn main(&self) -> &Path {
         &self.folders[0].path
+    }
+
+    /// Returns `true` when raw path argument `raw` names a plan file in the main folder
+    /// (lexically, before symlink resolution; [`Self::resolve`] re-checks the real path).
+    pub(super) fn is_plan_file_arg(&self, raw: &str) -> bool {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return false;
+        }
+        let lexical = crate::path_rules::lexical_normalize(&self.join_unmapped(raw));
+        let main_plain = crate::fs_util::strip_windows_verbatim_prefix(self.main().to_path_buf());
+        let is_plan = |p: &Path| {
+            [self.main(), main_plain.as_path()].iter().any(|root| {
+                p.strip_prefix(root)
+                    .is_ok_and(|rel| crate::plans::plan_file_parts(rel).is_some())
+            })
+        };
+        // The main folder is stored canonical; an absolute path may spell it differently
+        // (macOS `/var` → `/private/var`, Windows 8.3 short names or `\\?\`), so also compare
+        // after canonicalizing the deepest existing ancestor. `resolve` re-checks the real path.
+        is_plan(&lexical) || canonical_existing_prefix(&lexical).is_some_and(|p| is_plan(&p))
     }
 
     fn roots(&self) -> Vec<PathBuf> {
@@ -213,6 +237,19 @@ impl PathResolver {
             }
             return Err(msg);
         };
+        if access == Access::Write
+            && self.plan_files_only
+            && !(self.is_plan_file_arg(raw_path)
+                && real
+                    .strip_prefix(self.main())
+                    .is_ok_and(|rel| crate::plans::plan_file_parts(rel).is_some()))
+        {
+            return Err(format!(
+                "{} is not a plan file; Plan mode only writes `{}/<name>/<file>.md`",
+                self.show(&real),
+                crate::plans::PLANS_DIR
+            ));
+        }
         if access == Access::Write && !folder.writable {
             return Err(format!(
                 "{} is in a read-only folder of this project",
@@ -298,6 +335,26 @@ impl PathResolver {
 /// `diff.external`, textconv/filter drivers, `gpg.program`, `include.path`, ...), and hooks run
 /// on the user's next commit, so letting a file tool write here would turn an unprompted edit
 /// into unprompted code execution. Compared case-insensitively for case-insensitive filesystems.
+/// Canonicalizes the deepest existing ancestor of `path` and re-appends the rest (which may not
+/// exist yet), with any Windows verbatim prefix stripped. `None` when no ancestor resolves.
+fn canonical_existing_prefix(path: &Path) -> Option<PathBuf> {
+    let mut base = path.to_path_buf();
+    let mut tail = Vec::new();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(&base) {
+            let mut out = crate::fs_util::strip_windows_verbatim_prefix(canon);
+            for part in tail.iter().rev() {
+                out.push(part);
+            }
+            return Some(out);
+        }
+        tail.push(base.file_name()?.to_os_string());
+        if !base.pop() {
+            return None;
+        }
+    }
+}
+
 fn is_inside_git_metadata(path: &Path, folder: &Path) -> bool {
     path.strip_prefix(folder).is_ok_and(|rel| {
         rel.components().any(|c| {

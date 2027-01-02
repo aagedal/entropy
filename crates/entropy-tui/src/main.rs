@@ -506,6 +506,41 @@ struct Cli {
     ssh: Option<String>,
 }
 
+/// Resolves the configured (or auto-detected) endpoint for `entropy doctor` with a hard time cap,
+/// then reads the probed local-server metadata. Remote endpoints and external harnesses are
+/// skipped; an unreachable local server is reported rather than failing the audit.
+async fn doctor_local_server_snapshot(
+    spec: &ConnectionSpec,
+) -> Option<entropy::LocalServerSnapshot> {
+    if spec.external_harness.is_some() {
+        return None;
+    }
+    let resolved = tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        connect::resolve_connection_spec(spec.clone()),
+    )
+    .await;
+    match resolved {
+        Ok(conn) if !conn.is_external_harness() => entropy::local_server_snapshot(
+            &conn.base_url,
+            &conn.model,
+            conn.reachable,
+            conn.startup_warning.as_deref(),
+            &conn.available_models,
+        ),
+        Ok(_) => None,
+        Err(_) => spec.url.as_deref().and_then(|url| {
+            entropy::local_server_snapshot(
+                url,
+                spec.model.as_deref().unwrap_or(""),
+                false,
+                Some("Timed out waiting for the server to answer."),
+                &[],
+            )
+        }),
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     struct OffloadCleanupGuard;
@@ -1005,13 +1040,15 @@ async fn main() -> anyhow::Result<()> {
                     .and_then(entropy::infer_context_window)
             })
             .unwrap_or(connect::DEFAULT_CONTEXT_WINDOW);
+        let server = doctor_local_server_snapshot(&spec).await;
         let report = entropy::audit_workspace(
             project_name,
             &raw_workspace_root,
             ctx_window,
             &loaded.config,
             &loaded.trust,
-        );
+        )
+        .with_local_server(server.as_ref());
         if cli.output == OutputFormat::Jsonl {
             println!("{}", serde_json::to_string(&report)?);
         } else {
@@ -1466,11 +1503,6 @@ async fn main() -> anyhow::Result<()> {
         bash: !cli.no_bash,
         subagents: !cli.no_subagents,
     };
-    let effective_capabilities = WorkspaceCapabilities {
-        edits: base_capabilities.edits && !cli.plan,
-        bash: base_capabilities.bash && !cli.plan,
-        subagents: base_capabilities.subagents,
-    };
     let max_steps = cli.max_steps.unwrap_or(MAX_STEPS).max(1);
 
     let mut initial_chat = if let Some(id) = cli.session {
@@ -1599,7 +1631,8 @@ async fn main() -> anyhow::Result<()> {
             connection,
             config,
             approvals,
-            effective_capabilities,
+            base_capabilities,
+            cli.plan,
             initial_chat,
             prompt_text,
             initial_images,
@@ -1740,6 +1773,11 @@ pub(crate) struct TurnHostOverrides {
     pub chat_id: Option<String>,
     /// Shared session spending tracker (`[budget]` / `--max-cost` / `/budget`).
     pub spend: Option<Arc<entropy::SpendTracker>>,
+    /// Plan mode: pass the Build-mode `capabilities` and toolset so the tool list stays
+    /// byte-identical across Plan ↔ Build (prompt caches survive the toggle); edits, commands and
+    /// other side-effecting calls are then refused at call time via
+    /// [`Workspace::with_plan_mode`]. Hooks are skipped and the prompt keeps its Plan-mode text.
+    pub plan_mode: bool,
 }
 
 /// Constructs a session-scoped [`entropy::PersistentShellRunner`] that applies OS sandboxing (if
@@ -1878,8 +1916,13 @@ pub(crate) fn build_turn_config_with_host(
             (!connection.model.is_empty()).then_some(connection.model.as_str()),
         )
     });
-    if host.minimal_context && capabilities.bash && capabilities.edits {
+    let plan_mode = host.plan_mode;
+    if host.minimal_context && capabilities.bash && capabilities.edits && !plan_mode {
         effective_toolset = entropy::ToolSet::from_preset(entropy::ToolPreset::Minimal);
+    }
+    if plan_mode && effective_toolset.is_bash_only() {
+        // Bash-only with `bash` refused would leave nothing to call; fall back to read-only tools.
+        effective_toolset = effective_toolset.for_plan_mode();
     }
     if !capabilities.edits {
         effective_toolset.write = false;
@@ -1893,8 +1936,10 @@ pub(crate) fn build_turn_config_with_host(
         effective_toolset.subagent = false;
         effective_toolset.swarm = false;
     }
-    let minimal_context =
-        (host.minimal_context || effective_toolset.is_bash_only()) && capabilities.bash && capabilities.edits;
+    let minimal_context = (host.minimal_context || effective_toolset.is_bash_only())
+        && capabilities.bash
+        && capabilities.edits
+        && !plan_mode;
     let effective_idle_bg =
         config.effective_idle_background_timeout_for_mode(non_interactive || minimal_context);
     let effective_fg_bg =
@@ -1910,8 +1955,11 @@ pub(crate) fn build_turn_config_with_host(
         // Use `prompt.rs`'s compact minimal environment line instead of repeating the folder path.
         prompt_cfg.environment_note = None;
     }
-    prompt_cfg.commands = capabilities.bash;
-    prompt_cfg.edits = capabilities.edits;
+    prompt_cfg.commands = capabilities.bash && !plan_mode;
+    prompt_cfg.edits = capabilities.edits && !plan_mode;
+    // Plan mode still lets `write`/`edit` create plan files under `.entropy/plans/<name>/`.
+    prompt_cfg.plan_files =
+        plan_mode && capabilities.edits && (effective_toolset.write || effective_toolset.edit);
     prompt_cfg.subagents = capabilities.subagents && effective_toolset.subagent && !minimal_context;
     prompt_cfg.trust_project_prompts = host.workspace_trusted;
     prompt_cfg.path_rules = config.permissions.path_boundary_rules();
@@ -1945,7 +1993,8 @@ pub(crate) fn build_turn_config_with_host(
         .with_foreground_background_timeout(effective_fg_bg)
         .with_toolset(effective_toolset)
         .with_bash_only(minimal_context)
-        .with_omit_bash_description(minimal_context && non_interactive);
+        .with_omit_bash_description(minimal_context && non_interactive)
+        .with_plan_mode(plan_mode);
     if sandbox.is_enabled() && capabilities.bash && !has_external_runner {
         workspace = workspace.with_unsandboxed_retry_runner(Arc::new(
             LocalShellRunner::new(workspace_root)
@@ -2045,7 +2094,7 @@ pub(crate) fn build_turn_config_with_host(
         }) as Arc<dyn SubagentHandler>
     });
 
-    let hooks = if capabilities.bash {
+    let hooks = if capabilities.bash && !plan_mode {
         let mut combined_hooks = config.hooks.clone();
         if let Some(done_cmd) = entropy::resolve_post_edit_check_with_trust(
             config.done_check.as_deref(),
@@ -3402,6 +3451,7 @@ async fn tui_event_loop<W: io::Write>(
                         toolset: Some(state.effective_toolset()),
                         chat_id: Some(state.chat.id.clone()),
                         spend: None,
+                        plan_mode: state.plan_mode,
                     };
                     if let Ok(mut turn_cfg) = build_turn_config_with_host(
                         &state.project_name,
@@ -3416,7 +3466,7 @@ async fn tui_event_loop<W: io::Write>(
                         &state.skills,
                         state.approvals,
                         state.sandbox,
-                        state.capabilities,
+                        state.turn_capabilities(),
                         Some(state.sessions.clone()),
                         None,
                         None,
@@ -3757,7 +3807,7 @@ pub(crate) fn spawn_mcp_connect_with_pending(
         return;
     }
     let allowed_mcp =
-        filter_allowed_mcp_servers(&state.config.mcp, state.capabilities, state.sandbox);
+        filter_allowed_mcp_servers(&state.config.mcp, state.turn_capabilities(), state.sandbox);
     if allowed_mcp.is_empty() {
         return;
     }
@@ -4370,6 +4420,11 @@ pub(crate) fn submit_user_message(
 
     if !launch_turn_task(state, stopped, steer_rx, follow_up_rx, checkpoint, tx, true) {
         state.chat.messages.pop();
+        // Keep the prompt (e.g. to confirm a reprocess warning by pressing Enter again).
+        state.restore_queued_prompt_to_composer(QueuedPrompt {
+            text,
+            images: Vec::new(),
+        });
         let max_idx = state.chat.messages.len();
         for notice in &mut state.notices {
             notice.after_message = notice.after_message.min(max_idx);
@@ -4449,6 +4504,27 @@ pub(crate) fn resume_interrupted_turn(state: &mut AppState, tx: &mpsc::Unbounded
     let _ = launch_turn_task(state, stopped, steer_rx, follow_up_rx, checkpoint, tx, false);
 }
 
+/// Asks for confirmation before a send that would reprocess a non-trivial conversation because
+/// the cached prefix changed (model/provider switch, different tools array, or a system prompt
+/// rewrite too large for a `<runtime_update>` delta). Returns `false` after warning; sending
+/// again with the same would-be prefix confirms and records it so the engine stays quiet.
+fn confirm_prefix_reprocess(state: &mut AppState, cfg: &TurnConfig) -> bool {
+    let Some(notice) = entropy::reprocess_notice(cfg, &state.chat) else {
+        state.pending_reprocess_confirm = None;
+        return true;
+    };
+    if state.pending_reprocess_confirm.take() == Some(notice.fingerprint) {
+        state.chat.prefix_fingerprint = Some(notice.fingerprint);
+        return true;
+    }
+    state.pending_reprocess_confirm = Some(notice.fingerprint);
+    state.push_notice(
+        format!("{} Press Enter again to send.", notice.message()),
+        false,
+    );
+    false
+}
+
 fn launch_turn_task(
     state: &mut AppState,
     stopped: tokio::sync::watch::Receiver<bool>,
@@ -4501,6 +4577,7 @@ fn launch_turn_task(
         toolset: Some(state.effective_toolset()),
         chat_id: Some(state.chat.id.clone()),
         spend: Some(state.spend.clone()),
+        plan_mode: state.plan_mode,
     };
     let mut cfg = match build_turn_config_with_host(
         &state.project_name,
@@ -4515,7 +4592,7 @@ fn launch_turn_task(
         &state.skills,
         state.approvals,
         state.sandbox,
-        state.capabilities,
+        state.turn_capabilities(),
         Some(state.sessions.clone()),
         Some(checkpoint.clone()),
         Some(tx.clone()),
@@ -4532,6 +4609,10 @@ fn launch_turn_task(
     cfg.max_steps = state.max_steps;
     cfg.ask_user = state.effective_toolset().ask_user;
     cfg.persistent = state.persistent_mode;
+    if save_before_run && !confirm_prefix_reprocess(state, &cfg) {
+        state.sessions.end_turn(&state.chat.id);
+        return false;
+    }
 
     let turn_id = state.allocate_turn_id();
     state.busy = true;
@@ -4676,6 +4757,7 @@ fn launch_background_turn_task(
         toolset: Some(bg_toolset),
         chat_id: Some(chat_id.to_string()),
         spend: Some(state.spend.clone()),
+        plan_mode: state.plan_mode,
     };
     let mut cfg = match build_turn_config_with_host(
         &state.project_name,
@@ -4690,7 +4772,7 @@ fn launch_background_turn_task(
         &state.skills,
         bg_approvals,
         state.sandbox,
-        state.capabilities,
+        state.turn_capabilities(),
         Some(state.sessions.clone()),
         Some(checkpoint.clone()),
         Some(tx.clone()),

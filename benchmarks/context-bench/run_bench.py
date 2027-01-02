@@ -43,6 +43,18 @@ from long_tasks import (
     prepare_long_context_workspace,
     verify_long_context_workspace,
 )
+from targeted_tasks import (
+    TARGETED_SCENARIOS,
+    analyze_entropy_turn,
+    changed_files,
+    format_targeted_metrics,
+    is_targeted_scenario,
+    prepare_targeted_workspace,
+    snapshot_workspace,
+    targeted_turns,
+    verify_targeted_workspace,
+    WRITE_TOOL_NAMES,
+)
 from charts import (
     render_ascii_range_charts,
     render_html_report,
@@ -125,10 +137,11 @@ SCENARIOS: dict[str, dict[str, Any]] = {
 CORE_SCENARIOS: list[str] = list(SCENARIOS.keys())
 SCENARIOS.update(CAPABILITY_SCENARIOS)
 SCENARIOS.update(LONG_CONTEXT_SCENARIOS)
+SCENARIOS.update(TARGETED_SCENARIOS)
 
 
 def select_suite_scenarios(suite: str, scenarios_arg: str | None = None) -> list[str]:
-    """Resolves scenario IDs from `--scenarios` or `--suite` (`core` | `capability` | `long` | `all`)."""
+    """Resolves scenario IDs from `--scenarios` or `--suite` (`core` | `capability` | `long` | `targeted` | `all`)."""
     if scenarios_arg:
         return [s.strip() for s in scenarios_arg.split(",") if s.strip()]
     cap_runnable = [
@@ -140,6 +153,8 @@ def select_suite_scenarios(suite: str, scenarios_arg: str | None = None) -> list
         return cap_runnable
     if suite == "long":
         return list(LONG_CONTEXT_SCENARIOS.keys())
+    if suite == "targeted":
+        return list(TARGETED_SCENARIOS.keys())
     if suite == "all":
         return list(CORE_SCENARIOS) + cap_runnable + list(LONG_CONTEXT_SCENARIOS.keys())
     return list(CORE_SCENARIOS)
@@ -1241,6 +1256,60 @@ def _format_prompt_blockquote(prompt: str) -> list[str]:
     return out
 
 
+def render_targeted_section(rows: list[dict[str, Any]]) -> list[str]:
+    """Extra REPORT.md tables for targeted (`T*`) rows: per-run behavior metrics + T4 plan-vs-build."""
+    t_rows = [r for r in rows if isinstance(r, dict) and "targeted_metrics" in r]
+    if not t_rows:
+        return []
+    lines = [
+        "## Targeted Harness-Behavior Probes",
+        "",
+        "| Scenario | Harness | Model | Trial | Result | Steps | Total Tok | Elapsed | Behavior Metrics |",
+        "| :--- | :--- | :--- | ---: | :--- | ---: | ---: | ---: | :--- |",
+    ]
+    for r in sorted(t_rows, key=lambda x: (x["scenario"], x["harness"], x.get("model") or "", x.get("trial") or 0)):
+        outcome = classify_row_outcome(r)
+        result = "PASS" if outcome == "pass" else ("SKIP" if outcome == "skipped" else f"FAIL [{FAILURE_CATEGORY_LABELS.get(outcome, outcome)}]")
+        total_tok = int(r.get("total_tokens") or (int(r.get("cumulative_prompt_tokens") or 0) + int(r.get("cumulative_completion_tokens") or 0)))
+        lines.append(
+            f"| {_md_cell(r['scenario'])} | **{_md_cell(r['harness'])}** | `{_md_cell(r.get('model') or '—')}` | "
+            f"{r.get('trial') or 1} | {result} | {r.get('steps', 0)} | {total_tok:,} | {float(r.get('elapsed_s') or 0):.1f}s | "
+            f"{_md_cell(format_targeted_metrics(r.get('targeted_metrics')))} |"
+        )
+    lines.append("")
+
+    t4 = [r for r in t_rows if str(r["scenario"]).startswith("T4-") and not row_is_skipped(r)]
+    if t4:
+        lines.extend(
+            [
+                "### Plan vs Build (T4, mean per variant)",
+                "",
+                "| Variant | Harness | Model | Pass | Total Tok | Steps | Elapsed | Plan-Turn Tok | Plan-Turn Writes | PLAN.md Written |",
+                "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
+            ]
+        )
+        groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+        for r in t4:
+            groups.setdefault((r["scenario"], r["harness"], r.get("model") or ""), []).append(r)
+        for (scen, harness, model_id), grp in sorted(groups.items()):
+            n = len(grp)
+            passed = sum(1 for r in grp if row_passed(r))
+            mean = lambda key: sum(float(r.get(key) or 0) for r in grp) / n  # noqa: E731
+            tm = [r.get("targeted_metrics") or {} for r in grp]
+            plan_tok = [m["plan_tokens"] for m in tm if "plan_tokens" in m]
+            plan_writes = [m["plan_write_attempts"] + m.get("plan_files_changed", 0) for m in tm if "plan_write_attempts" in m]
+            plan_md = [m["plan_file_written"] for m in tm if "plan_file_written" in m]
+            lines.append(
+                f"| {_md_cell(scen)} | **{_md_cell(harness)}** | `{_md_cell(model_id or '—')}` | {passed}/{n} | "
+                f"{mean('total_tokens'):,.0f} | {mean('steps'):.1f} | {mean('elapsed_s'):.1f}s | "
+                f"{(f'{sum(plan_tok) / len(plan_tok):,.0f}' if plan_tok else '—')} | "
+                f"{(str(sum(plan_writes)) if plan_writes else '—')} | "
+                f"{(f'{sum(plan_md)}/{len(plan_md)}' if plan_md else '—')} |"
+            )
+        lines.append("")
+    return lines
+
+
 def render_markdown_report(
     rows: list[dict[str, Any]],
     token_cost_weight: float = DEFAULT_TOKEN_COST_WEIGHT,
@@ -1319,6 +1388,8 @@ def render_markdown_report(
                     f"{cache_col} | {r['elapsed_s']:.1f}s |"
                 )
         lines.append("")
+
+    lines.extend(render_targeted_section(rows))
 
     agg = aggregate_trials(rows, token_cost_weight=token_cost_weight)
     harness_agg = aggregate_by_harness(rows, token_cost_weight=token_cost_weight)
@@ -1541,6 +1612,7 @@ def build_harness_command(
     context_window: int | None = None,
     cargo_target_dir: Path | None = None,
     enable_lsp: bool = False,
+    continue_session: bool = False,
 ) -> tuple[list[str], dict[str, str]]:
     env = os.environ.copy()
     if cargo_target_dir is not None:
@@ -1596,6 +1668,9 @@ def build_harness_command(
             cmd.append("--plan")
         if max_steps is not None:
             cmd.extend(["--max-steps", str(max_steps)])
+        if continue_session:
+            # `--continue` resumes the newest chat for this workspace in `--chats-dir` (v0.13+).
+            cmd.append("--continue")
         cmd.extend(
             [
                 "--output",
@@ -2040,6 +2115,22 @@ def run_one(
     timeout_s: int = 480,
     trial: int | None = None,
 ) -> dict[str, Any]:
+    if is_targeted_scenario(scenario):
+        return run_targeted_one(
+            harness=harness,
+            scenario=scenario,
+            upstream=upstream,
+            model=model,
+            repo=repo,
+            out_dir=out_dir,
+            entropy_bin=entropy_bin,
+            max_steps=max_steps,
+            mock=mock,
+            upstream_api_key=upstream_api_key,
+            context_window=context_window,
+            timeout_s=timeout_s,
+            trial=trial,
+        )
     suffix = f"__t{trial}" if trial is not None else ""
     log_path = out_dir / "traces" / f"{harness}__{scenario}{suffix}.jsonl"
     out_txt_dir = out_dir / "outputs"
@@ -2224,6 +2315,276 @@ def run_one(
     )
 
 
+# Harnesses that support `--plan` + `--continue` multi-turn sessions (entropy-minimal drops --plan).
+TARGETED_MULTI_TURN_HARNESSES: tuple[str, ...] = ("entropy", "entropy-hashline")
+
+
+def _decode_partial(data: Any) -> str:
+    if isinstance(data, str):
+        return data
+    return (data or b"").decode("utf-8", errors="replace")
+
+
+def run_targeted_one(
+    harness: str,
+    scenario: str,
+    upstream: str,
+    model: str,
+    repo: Path,
+    out_dir: Path,
+    entropy_bin: str,
+    max_steps: int | None,
+    mock: bool,
+    upstream_api_key: str | None = None,
+    context_window: int | None = None,
+    timeout_s: int = 480,
+    trial: int | None = None,
+) -> dict[str, Any]:
+    """
+    Runs one targeted (`T*`) scenario: one or more sequential harness turns against a single
+    recording proxy and temp workspace (turn N>1 resumes the session with `--continue`), then grades
+    the workspace + final answer and attaches `targeted_metrics` and per-turn `turns` stats.
+    """
+    del repo  # targeted workspaces are fully synthetic
+    suffix = f"__t{trial}" if trial is not None else ""
+    stem = f"{harness}__{scenario}{suffix}"
+    log_path = out_dir / "traces" / f"{stem}.jsonl"
+    out_txt_dir = out_dir / "outputs"
+    out_file = out_txt_dir / f"{stem}.txt"
+    stderr_file = out_txt_dir / f"{stem}.stderr.txt"
+    for stale in (log_path, out_file, stderr_file, *out_txt_dir.glob(f"{stem}__turn*.txt")):
+        if stale.exists():
+            stale.unlink()
+
+    scen_meta = SCENARIOS[scenario]
+    turns = targeted_turns(scenario)
+    source = "mock (exact payload)" if mock else "proxy"
+    if (len(turns) > 1 or any(t["plan"] for t in turns)) and harness not in TARGETED_MULTI_TURN_HARNESSES:
+        return summarize_trace(
+            [],
+            harness=harness,
+            scenario=scenario,
+            model_fallback=model,
+            measurement_source=source,
+            verified=None,
+            verify_note="skipped (Plan→Build multi-turn needs --plan/--continue: entropy harness only)",
+            trial=trial,
+        )
+
+    min_timeout_s = scen_meta.get("min_timeout_s")
+    effective_timeout_s = max(timeout_s, int(min_timeout_s)) if min_timeout_s else timeout_s
+    forced_steps = scen_meta.get("force_max_steps")
+    min_max_steps = scen_meta.get("min_max_steps")
+    if forced_steps:
+        effective_max_steps: int | None = int(forced_steps)
+    elif max_steps is not None:
+        effective_max_steps = max(max_steps, int(min_max_steps)) if min_max_steps else max_steps
+    else:
+        effective_max_steps = None
+
+    server, state, port = start_proxy_in_thread(
+        upstream_url=upstream,
+        log_path=log_path,
+        harness=harness,
+        scenario=scenario,
+        port=0,
+        mock=mock,
+        upstream_api_key=upstream_api_key,
+        upstream_timeout=max(300, effective_timeout_s),
+    )
+    proxy_url = f"http://127.0.0.1:{port}"
+
+    verified: bool | None = None
+    verify_note = ""
+    exit_code = 0
+    metrics: dict[str, Any] = {}
+    turn_rows: list[dict[str, Any]] = []
+    stdout_parts: list[str] = []
+    stderr_parts: list[str] = []
+    t0 = time.monotonic()
+    try:
+        with tempfile.TemporaryDirectory(prefix=f"entropy-bench-{harness}-") as tmp:
+            tmp_path = Path(tmp)
+            work_repo = prepare_targeted_workspace(scenario, tmp_path)
+            target_dir = (tmp_path / "cap-target").resolve()
+            initial_snap = snapshot_workspace(work_repo)
+            last_stdout = ""
+            last_analysis: dict[str, Any] | None = None
+            for idx, turn in enumerate(turns):
+                before = snapshot_workspace(work_repo)
+                rec_before = len(state.records)
+                cmd, env = build_harness_command(
+                    harness,
+                    turn["prompt"],
+                    proxy_url,
+                    upstream,
+                    model,
+                    work_repo,
+                    entropy_bin,
+                    effective_max_steps,
+                    temp_dir=tmp_path,
+                    writable=not turn["plan"],
+                    context_window=context_window,
+                    cargo_target_dir=target_dir,
+                    continue_session=idx > 0,
+                )
+                stdin_text = build_harness_stdin(harness, turn["prompt"])
+                t_turn = time.monotonic()
+                turn_stdout = ""
+                turn_stderr = ""
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        cwd=str(work_repo),
+                        env=env,
+                        input=stdin_text,
+                        capture_output=True,
+                        text=True,
+                        timeout=effective_timeout_s,
+                    )
+                    turn_exit = proc.returncode
+                    turn_stdout = proc.stdout or ""
+                    turn_stderr = proc.stderr or ""
+                    if turn_exit != 0:
+                        sys.stderr.write(
+                            f"[warn] {harness}/{scenario}{suffix} turn {idx + 1} exited {turn_exit}: {turn_stderr[:400]}\n"
+                        )
+                except subprocess.TimeoutExpired as exc:
+                    turn_exit = 124
+                    verify_note = f"timeout ({effective_timeout_s}s)"
+                    turn_stdout = _decode_partial(exc.stdout)
+                    turn_stderr = _decode_partial(exc.stderr)
+                    sys.stderr.write(f"[warn] {harness}/{scenario}{suffix} turn {idx + 1} timed out\n")
+                except FileNotFoundError:
+                    turn_exit = 127
+                    verify_note = f"binary not found: {cmd[0]}"
+                    sys.stderr.write(f"[warn] {harness}/{scenario}{suffix}: {verify_note}\n")
+                turn_elapsed = time.monotonic() - t_turn
+                exit_code = turn_exit
+                after = snapshot_workspace(work_repo)
+                recs = list(state.records)[rec_before:]
+                analysis = analyze_entropy_turn(turn_stdout) if harness.startswith("entropy") else None
+                if analysis is not None and analysis["events"] == 0:
+                    analysis = None
+                turn_text = (
+                    analysis["last_text"]
+                    if analysis is not None
+                    else extract_final_text_for_verify(harness, turn_stdout)
+                )
+                prompt_tok = sum(int(r.get("prompt_tokens") or 0) for r in recs)
+                comp_tok = sum(int(r.get("completion_tokens") or 0) for r in recs)
+                summary = (analysis or {}).get("summary") or {}
+                turn_rows.append(
+                    {
+                        "turn": idx + 1,
+                        "plan": bool(turn["plan"]),
+                        "exit_code": turn_exit,
+                        "elapsed_s": round(turn_elapsed, 2),
+                        "steps": len(recs),
+                        "prompt_tokens": prompt_tok,
+                        "completion_tokens": comp_tok,
+                        "total_tokens": prompt_tok + comp_tok,
+                        "finished_reason": summary.get("finished_reason"),
+                        "tool_calls": len(analysis["calls"]) if analysis else None,
+                        "write_attempts": (
+                            sum(1 for c in analysis["calls"] if c["name"] in WRITE_TOOL_NAMES)
+                            if analysis
+                            else 0
+                        ),
+                        "changed_files": changed_files(before, after),
+                        "final_chars": len(turn_text.strip()),
+                    }
+                )
+                if len(turns) > 1:
+                    out_txt_dir.mkdir(parents=True, exist_ok=True)
+                    (out_txt_dir / f"{stem}__turn{idx + 1}.txt").write_text(turn_stdout, encoding="utf-8")
+                    stdout_parts.append(f"# --- turn {idx + 1} ({'plan' if turn['plan'] else 'build'}) ---\n")
+                stdout_parts.append(turn_stdout)
+                if turn_stderr.strip():
+                    stderr_parts.append(turn_stderr)
+                last_stdout = turn_stdout
+                last_analysis = analysis
+                if turn_exit in (124, 127):
+                    break
+
+            if exit_code in (124, 127):
+                verified = None if mock else False
+            else:
+                ctx = {
+                    "scenario": scenario,
+                    "harness": harness,
+                    "workspace": work_repo,
+                    "final_text": (
+                        last_analysis["last_text"]
+                        if last_analysis is not None
+                        else extract_final_text_for_verify(harness, last_stdout)
+                    ),
+                    "analysis": last_analysis,
+                    "turns": turn_rows,
+                    "changed": changed_files(initial_snap, snapshot_workspace(work_repo)),
+                    "exit_code": exit_code,
+                    "steps": len(state.records),
+                }
+                try:
+                    v, note, metrics = verify_targeted_workspace(scenario, ctx)
+                except Exception as exc:  # noqa: BLE001 - grader bugs must not abort the suite
+                    v, note = False, f"grader error: {type(exc).__name__}: {exc}"
+                if mock:
+                    verified, verify_note = None, f"mock ({note})"
+                else:
+                    verified, verify_note = v, note
+    finally:
+        server.shutdown()
+        server.server_close()
+        records = state.close_and_snapshot()
+
+    elapsed_s = time.monotonic() - t0
+    stdout_text = "".join(stdout_parts)
+    stderr_text = "\n".join(stderr_parts)
+    if stdout_text:
+        out_txt_dir.mkdir(parents=True, exist_ok=True)
+        out_file.write_text(stdout_text, encoding="utf-8")
+    if stderr_text.strip():
+        out_txt_dir.mkdir(parents=True, exist_ok=True)
+        stderr_file.write_text(stderr_text, encoding="utf-8")
+
+    failure_category = detect_failure_category(
+        verified=verified,
+        verify_note=verify_note,
+        exit_code=exit_code,
+        steps=len(records),
+        stdout_text=stdout_text,
+        stderr_text=stderr_text,
+    )
+    exit_error = extract_sanitized_exit_error(
+        exit_code=exit_code,
+        stderr_text=stderr_text,
+        stdout_text=stdout_text,
+        verify_note=verify_note,
+    )
+    row = summarize_trace(
+        records,
+        harness=harness,
+        scenario=scenario,
+        model_fallback=model,
+        elapsed_s=elapsed_s,
+        measurement_source=source,
+        verified=verified,
+        verify_note=verify_note,
+        exit_code=exit_code,
+        trial=trial,
+        trace_path=str(log_path.relative_to(out_dir)) if log_path.exists() else None,
+        output_path=str(out_file.relative_to(out_dir)) if out_file.exists() else None,
+        failure_category=failure_category,
+        exit_error=exit_error,
+    )
+    row["total_tokens"] = int(row["cumulative_prompt_tokens"]) + int(row["cumulative_completion_tokens"])
+    row["max_steps_budget"] = effective_max_steps
+    row["turns"] = turn_rows
+    row["targeted_metrics"] = metrics
+    return row
+
+
 def load_imported_telemetry(path: Path) -> list[dict[str, Any]]:
     """
     Loads out-of-band native telemetry rows (e.g. from Antigravity or another closed-source
@@ -2276,9 +2637,9 @@ def main() -> int:
     )
     parser.add_argument(
         "--suite",
-        choices=["core", "capability", "long", "all"],
+        choices=["core", "capability", "long", "targeted", "all"],
         default="core",
-        help="Scenario suite to run when --scenarios is omitted (core=S1-S6, capability=10 Linux tasks C1-C4,C6-C11 + optional C5 Swift, long=L1-L2 long-context 256k/1M tasks, all=all suites)",
+        help="Scenario suite to run when --scenarios is omitted (core=S1-S6, capability=10 Linux tasks C1-C4,C6-C11 + optional C5 Swift, long=L1-L2 long-context 256k/1M tasks, targeted=T1-T4 harness-behavior probes, all=core+capability+long)",
     )
     parser.add_argument(
         "--scenarios",

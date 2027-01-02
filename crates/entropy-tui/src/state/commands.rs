@@ -2197,13 +2197,26 @@ impl AppState {
                 CommandAction::GitDiff { args }
             }
             "doctor" | "audit" => {
+                let conn = &self.connection;
+                let server = (!conn.is_external_harness())
+                    .then(|| {
+                        entropy::local_server_snapshot(
+                            &conn.base_url,
+                            &conn.model,
+                            conn.reachable,
+                            conn.startup_warning.as_deref(),
+                            &conn.available_models,
+                        )
+                    })
+                    .flatten();
                 let report = entropy::audit_workspace(
                     &self.project_name,
                     &self.workspace_root,
                     self.connection.context_window,
                     &self.config,
                     &self.workspace_trust,
-                );
+                )
+                .with_local_server(server.as_ref());
                 self.push_notice(report.to_markdown(), false);
                 if !self.keymap.warnings.is_empty() {
                     let mut keys_report = String::from("Keybindings (`[keybindings]`):");
@@ -2613,7 +2626,11 @@ impl AppState {
                         self.toolset.web_search = true;
                         self.toolset_user_override = true;
                         let prov = self.config.web_search.effective_provider();
-                        let suppressed_note = if self.plan_mode {
+                        // Plan mode keeps `web_search` listed (it is read-only); it is only
+                        // suppressed when the Plan toolset narrows (bash-only or read-only caps).
+                        let suppressed_note = if self.effective_toolset().web_search {
+                            ""
+                        } else if self.plan_mode {
                             " Note: currently suppressed while `/plan` mode is active (run `/plan off` to expose `web_search`)."
                         } else if self.minimal_context {
                             " Note: currently suppressed while `/minimal` mode is active (run `/minimal off` to expose `web_search`)."
@@ -2705,10 +2722,13 @@ impl AppState {
                         let mut parts = arg.split_whitespace();
                         let action = parts.next().unwrap_or("").to_ascii_lowercase();
                         let id_arg = parts.next().and_then(|s| s.parse::<u64>().ok());
+                        let append_flag = parts
+                            .next()
+                            .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "append" | "--append"));
                         match action.as_str() {
                             "approve" | "apply" | "accept" => {
                                 let Some(id) = id_arg else {
-                                    self.push_notice("Usage: /memory review approve <id>", true);
+                                    self.push_notice("Usage: /memory review approve <id> [append]", true);
                                     return CommandAction::None;
                                 };
                                 if !self.capabilities.edits {
@@ -2763,7 +2783,12 @@ impl AppState {
                                         target,
                                         entropy::SuggestionTarget::Skill { .. }
                                     );
-                                    match self.pending_reviews.approve(id, &self.workspace_root) {
+                                    let mode = if append_flag {
+                                        entropy::ApproveMode::Append
+                                    } else {
+                                        entropy::ApproveMode::Suggested
+                                    };
+                                    match self.pending_reviews.approve_with(id, &self.workspace_root, mode) {
                                         Ok(msg) => {
                                             if is_skill {
                                                 self.refresh_skills();
@@ -2794,10 +2819,11 @@ impl AppState {
                             _ => {
                                 if self.pending_reviews.is_empty() {
                                     self.push_notice(
-                                        "No pending memory/skill suggestions. Enable `background_review = true` in config.toml or run `/learn` to curate notes.",
+                                        "No pending memory/skill suggestions. Notes from `/learn` or `/memory add` that would replace an existing MEMORY.md line are queued here for approval.",
                                         false,
                                     );
                                 } else {
+                                    self.pending_reviews.refresh_replacements(&self.workspace_root);
                                     let mut lines = vec![format!(
                                         "Pending memory/skill review ({}):",
                                         self.pending_reviews.len()
@@ -2814,8 +2840,18 @@ impl AppState {
                                             entropy::tools::clip(&item.content, 72),
                                             item.reason
                                         ));
+                                        if let Some(r) = &item.replaces {
+                                            lines.push(format!(
+                                                "      ↳ replaces line {}: {}",
+                                                r.line,
+                                                entropy::tools::clip(&r.old, 72)
+                                            ));
+                                        }
                                     }
                                     lines.push("Run `/memory review approve <id>` or `/memory review dismiss <id>`.".into());
+                                    if self.pending_reviews.items().iter().any(|i| i.replaces.is_some()) {
+                                        lines.push("Notes marked ↳ replace that line on approval; add `append` (`/memory review approve <id> append`) to keep both.".into());
+                                    }
                                     self.push_notice(lines.join("\n"), false);
                                 }
                             }
@@ -2867,6 +2903,23 @@ impl AppState {
                     "add" => {
                         if arg.is_empty() {
                             self.push_notice("Usage: `/memory add <note>`.", true);
+                            return CommandAction::None;
+                        }
+                        // A note that updates an existing bullet is staged as "replace line N"
+                        // instead of appended next to the contradicted line.
+                        if let Ok(Some(r)) =
+                            entropy::project_memory_replacement(&self.workspace_root, arg)
+                        {
+                            let line = r.line;
+                            let old = entropy::tools::clip(&r.old, 72);
+                            let queued =
+                                self.queue_memory_update(arg.to_string(), "/memory add".into(), r);
+                            self.push_notice(
+                                format!(
+                                    "This note looks like an update to line {line} of {PROJECT_MEMORY_FILE} (\"{old}\"). {queued}"
+                                ),
+                                false,
+                            );
                             return CommandAction::None;
                         }
                         match append_project_memory(&self.workspace_root, arg) {
@@ -4108,7 +4161,7 @@ impl AppState {
                     } else {
                         crate::filter_allowed_mcp_servers(
                             &self.config.mcp,
-                            self.capabilities,
+                            self.turn_capabilities(),
                             self.sandbox,
                         )
                     };
@@ -4150,6 +4203,25 @@ impl AppState {
                     CommandAction::None
                 }
             }
+        }
+    }
+
+    /// Stages a project-memory note that supersedes an existing `MEMORY.md` bullet in the
+    /// pending review queue and returns a short user-facing sentence describing the outcome.
+    pub(crate) fn queue_memory_update(
+        &mut self,
+        content: String,
+        reason: String,
+        replaces: entropy::MemoryReplacement,
+    ) -> String {
+        match self
+            .pending_reviews
+            .push_memory_update(content, reason, replaces)
+        {
+            Some(id) => format!(
+                "Memory update queued as #{id} — `/memory review` (approve to replace, or `/memory review approve {id} append` to keep both)."
+            ),
+            None => "That update is already queued — `/memory review`.".to_string(),
         }
     }
 

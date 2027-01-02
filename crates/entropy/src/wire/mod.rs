@@ -16,7 +16,9 @@
 
 
 mod anthropic;
+mod arg_check;
 mod capabilities;
+mod model_caps;
 pub(crate) mod gemini;
 mod recovery;
 mod repair;
@@ -30,6 +32,11 @@ pub use anthropic::{
     build_anthropic_request_with_effort, consume_anthropic_sse,
 };
 pub(crate) use capabilities::is_local_props_probed;
+pub use model_caps::{
+    LocalModelCapabilities, cached_local_model_capabilities, local_tool_support_warning,
+    parse_llama_props_capabilities, parse_ollama_show_capabilities,
+    record_local_model_capabilities, take_local_tool_support_notice,
+};
 pub use capabilities::{
     LocalServerTelemetry, cached_local_server_n_ctx, cached_local_telemetry,
     cached_local_thinking_levels, cached_local_total_slots, clear_endpoint_capability_caches,
@@ -69,6 +76,7 @@ use capabilities::{get_cached_ttl, insert_cached_ttl};
 use recovery::parse_http_date_unix_secs;
 #[allow(unused_imports)]
 pub(crate) use repair::{find_inline_code_span_ranges, is_valid_json_object};
+pub use arg_check::{ArgDiagnostics, diagnose_tool_arguments, unknown_tool_message};
 pub use repair::{
     coerce_value_with_schema, extract_text_tool_calls, find_tool_parameters_schema,
     parse_tool_args_object, repair_tool_arguments, repair_tool_arguments_with_schema,

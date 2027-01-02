@@ -4,6 +4,21 @@ All notable changes to Entropy are documented in this file.
 
 ## [Unreleased]
 
+## [0.23.0] - 2027-01-02
+
+### What's new
+- **Checks before "tests pass".** If the agent says tests or the build pass, but it edited files after the last run, the last run failed, or it never ran a command you asked for (like `` `cargo test` ``), it is asked once to run the check first.
+- **A real summary at the step limit.** On its last step, or when it gets stuck in a loop, the agent writes a summary with tools switched off, instead of stopping with a canned message.
+- **Background job notices.** When a background command finishes, the agent is told on its next tool result (`[bg_3 exited 0: cargo test]`), so it doesn't have to keep checking.
+- **Clearer tool-call errors.** A call missing a required field gets a short fix-it message, and calling a tool that doesn't exist lists the ones that do.
+- **Safer `/continue` after a crash.** An edit interrupted mid-turn is reported as applied, not applied or changed some other way, instead of "may have partially executed".
+- **Fewer wasted requests on local servers.** Entropy reads tool-calling and image support from llama.cpp and Ollama, strips images up front for text-only models, and warns once when a chat template has no tool calling.
+- **`doctor` checks your local server.** It flags a server context much smaller than the model supports, missing tool calling, vision turned off, or an unreachable server. It also flags vague or overlapping skill descriptions.
+- **Memory notes can replace old ones.** When a suggested memory updates an existing note ("default branch is now dev"), `/memory review` offers to replace that line; `approve <id> append` keeps both. `/learn` and `/memory add` queue such updates instead of writing them.
+- **Plan mode writes plans.** In Plan mode the agent can save its plan as markdown in `.entropy/plans/<name>/`, split into several files for big plans. Nothing else can be written, and a `.gitignore` keeps plans out of git. Switching to Build tells the agent where the plan is.
+- **Switching Plan and Build keeps the cache.** Both modes now send the same tool list, and side-effecting tools are refused in Plan mode instead of hidden, so switching no longer makes a local model reread the whole conversation.
+- **A warning before a full reprocess.** Switching model or profile, changing `/tools` or MCP servers on a long conversation warns how many tokens will be reprocessed; in the TUI, press Enter again to send.
+
 ### Security
 - Sandboxed commands can no longer read Agent Superviser's local API key (`~/.local/share/agentsuperviser/keys`, or the matching folder on macOS), which Entropy reads to connect to it.
 - The agent can no longer edit files inside `.git` (repository config, hooks) with `write`, `edit` or `apply_patch`. Git config can run commands, and `git status`/`git diff` run without asking, so such edits now need a shell command you approve.
@@ -14,6 +29,8 @@ All notable changes to Entropy are documented in this file.
 - In Plan mode, Entropy refuses edit, delete, move and run requests from external ACP agents, even with `approvals = "never"`. Before, an agent that didn't support a `plan` mode got them approved automatically.
 
 ### Fixes
+- Commands ending in `&` (`cd dir && ./slow_tests.sh > log 2>&1 &`) now run as tracked background jobs. Before, they were killed as soon as the command returned, so the agent kept restarting them.
+- At the step limit, a local model that writes its next tool call as text instead of a summary is asked once more for a plain summary, and the markup never ends up as the final answer.
 - `/stats` now loads your older history even if you ran a turn before opening it for the first time after upgrading.
 - Live output from commands with progress bars (`curl -#`, `docker pull`) shows the latest frame instead of filling the screen.
 - Remote (SSH) commands that print more than 8 MiB report their real exit code, and oversized remote files say so instead of showing an empty error.

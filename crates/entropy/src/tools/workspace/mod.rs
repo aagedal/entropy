@@ -113,6 +113,10 @@ pub struct Workspace {
     /// Lazily cached fallback [`SecretMasker`] used when callers omit an explicit masker.
     fallback_secret_masker: OnceLock<crate::secrets::SecretMasker>,
     edits: bool,
+    /// Plan mode toggle: edit tools and `bash` stay listed with identical schemas (so switching
+    /// Plan ↔ Build never changes the tool-list prefix or invalidates the KV cache) but every
+    /// call is refused. Unlike `edits = false`, which hides edit tools for a fixed session.
+    plan_mode: bool,
     /// When `true`, exposes only the `bash` tool (minimal context mode) and refuses other
     /// built-in workspace tools even if invoked directly.
     bash_only: bool,
@@ -165,6 +169,7 @@ impl Workspace {
                 path_mapper: None,
                 allowed_read_files: HashSet::new(),
                 path_rules: crate::path_rules::PathBoundaryRules::default(),
+                plan_files_only: false,
             }),
             runner,
             unsandboxed_runner: None,
@@ -187,6 +192,7 @@ impl Workspace {
             direct_secrets: Vec::new(),
             fallback_secret_masker: OnceLock::new(),
             edits,
+            plan_mode: false,
             bash_only: false,
             toolset: None,
             omit_bash_description: false,
@@ -207,6 +213,81 @@ impl Workspace {
         self
     }
 
+    /// Toggles Plan mode without changing the offered tool list: `write`/`edit`/`apply_patch`,
+    /// `bash`, and the mutating `lsp` ops keep their schemas but calls are refused with a short
+    /// "disabled in Plan mode" error. Build the workspace with the Build-mode capabilities and
+    /// toolset, then flip this flag, so Plan ↔ Build switches keep the KV cache warm.
+    ///
+    /// The one exception is plan files: `write` / `edit` may create or update
+    /// `.entropy/plans/<name>/<file>.md` (see [`crate::plans`]). The resolver then confines every
+    /// write to that tree after symlink resolution, and `.git` / `hidden_paths` /
+    /// `write_protected_paths` guards still apply.
+    pub fn with_plan_mode(mut self, plan_mode: bool) -> Self {
+        self.plan_mode = plan_mode;
+        Arc::make_mut(&mut self.resolver).plan_files_only = plan_mode;
+        self
+    }
+
+    /// Returns `true` when Plan mode is active (see [`Self::with_plan_mode`]).
+    pub fn is_plan_mode(&self) -> bool {
+        self.plan_mode
+    }
+
+    /// Returns the Plan-mode refusal for a call that would mutate files or run commands, or
+    /// `None` when the call is allowed (or Plan mode is off). Callers should check this before
+    /// asking for approval so users are never prompted for a call that will be refused.
+    pub fn plan_mode_refusal(&self, name: &str, raw_args: &str) -> Option<String> {
+        if !self.plan_mode {
+            return None;
+        }
+        match name {
+            "write" | "edit"
+                if crate::wire::parse_tool_args_object(raw_args)
+                    .and_then(|args| args["path"].as_str().map(str::to_string))
+                    .is_some_and(|path| self.resolver.is_plan_file_arg(&path)) =>
+            {
+                None
+            }
+            "write" | "edit" => Some(format!(
+                "Error: `{name}` is disabled in Plan mode except for plan files under `{}/<name>/` (e.g. `overview.md`); describe other changes instead.",
+                crate::plans::PLANS_DIR
+            )),
+            "apply_patch" => Some(
+                "Error: `apply_patch` is disabled in Plan mode; describe the change instead."
+                    .to_string(),
+            ),
+            "bash" => Some(
+                "Error: `bash` is disabled in Plan mode; suggest the command instead.".to_string(),
+            ),
+            "lsp" if crate::lsp::is_lsp_mutating_args(raw_args) => Some(
+                "Error: LSP `rename` and applying `code_action` edits are disabled in Plan mode; describe the change instead."
+                    .to_string(),
+            ),
+            _ => None,
+        }
+    }
+
+    /// Creates `.entropy/plans/.gitignore` (`*`) after the first plan-file write so plans are not
+    /// committed by accident. Never overwrites an existing file (or symlink) and skips remote
+    /// host filesystems. Best effort: failures are ignored.
+    fn ensure_plans_gitignore(&self) {
+        if self.host_fs.as_ref().is_some_and(|fs| fs.is_remote()) {
+            return;
+        }
+        let main = self.main();
+        let dir = main.join(crate::plans::PLANS_DIR);
+        let is_real_dir =
+            |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir());
+        if !is_real_dir(&main.join(".entropy")) || !is_real_dir(&dir) {
+            return;
+        }
+        let target = dir.join(".gitignore");
+        if std::fs::symlink_metadata(&target).is_ok() {
+            return;
+        }
+        let _ = path_resolver::write_file_contained(main, &target, b"*\n", false);
+    }
+
     /// Configures a granular [`super::ToolSet`] controlling which built-in workspace tools
     /// (`read`, `glob`, `grep`, `write`, `edit`, `bash`, `lsp`) are exposed and executable.
     pub fn with_toolset(mut self, toolset: super::ToolSet) -> Self {
@@ -225,21 +306,30 @@ impl Workspace {
         }
     }
 
+    /// Returns `true` for the names of built-in workspace tools (whether or not this workspace
+    /// currently exposes them), so callers can route them here for precise refusal messages.
+    pub fn is_builtin_tool_name(name: &str) -> bool {
+        matches!(
+            name,
+            "read" | "glob" | "grep" | "write" | "edit" | "apply_patch" | "bash" | "lsp"
+        )
+    }
+
     /// Returns `true` when workspace tool `name` is permitted by both hard capabilities and the
     /// active [`super::ToolSet`].
     pub fn is_tool_enabled(&self, name: &str) -> bool {
         if self.is_bash_only() {
-            return name == "bash" && self.runner.is_some();
+            return name == "bash" && self.runner.is_some() && !self.plan_mode;
         }
         let ts = self.toolset.unwrap_or_default();
         match name {
             "read" => ts.read,
             "glob" => ts.glob,
             "grep" => ts.grep,
-            "write" => self.edits && ts.write,
-            "edit" => self.edits && ts.edit,
-            "apply_patch" => self.edits && ts.apply_patch,
-            "bash" => self.runner.is_some() && ts.bash,
+            "write" => self.edits && !self.plan_mode && ts.write,
+            "edit" => self.edits && !self.plan_mode && ts.edit,
+            "apply_patch" => self.edits && !self.plan_mode && ts.apply_patch,
+            "bash" => self.runner.is_some() && !self.plan_mode && ts.bash,
             "lsp" => self.lsp.is_some() && ts.lsp,
             _ => false,
         }
@@ -555,7 +645,7 @@ impl Workspace {
 
     /// Returns `true` when file edits (`write`/`edit`/patch apply) are enabled on this workspace.
     pub fn allows_edits(&self) -> bool {
-        self.edits && self.toolset().allows_edits()
+        self.edits && !self.plan_mode && self.toolset().allows_edits()
     }
 
     /// Records a pre-modification snapshot of `rel_or_abs_path` into the active turn checkpoint
@@ -571,6 +661,9 @@ impl Workspace {
     /// Returns `true` when this workspace enables mutating or command-execution tools
     /// (`edit`/`write` or `bash`), and `false` in strictly read-only / Plan mode.
     pub fn allows_actions(&self) -> bool {
+        if self.plan_mode {
+            return false;
+        }
         let ts = self.toolset();
         (self.edits && ts.allows_edits()) || (self.runner.is_some() && ts.bash)
     }
@@ -673,7 +766,8 @@ impl Workspace {
             ));
         }
         if self.lsp.is_some() && ts.lsp {
-            if self.allows_edits() {
+            // Keyed on the hard `edits` capability, not Plan mode, so the schema stays stable.
+            if self.edits && ts.allows_edits() {
                 tools.push(tool(
                     "lsp",
                     "LSP lookup/refactor (line optional with symbol).",
@@ -886,6 +980,50 @@ impl Workspace {
         on_output: Option<OutputCallback>,
         secret_masker: Option<&crate::secrets::SecretMasker>,
     ) -> String {
+        let mut out = self
+            .run_call_masked_inner(
+                call_id,
+                name,
+                arguments,
+                max_inline_chars,
+                defer_post_edit,
+                cancel,
+                on_output,
+                secret_masker,
+            )
+            .await;
+        self.append_bg_finished_notices(&mut out, secret_masker);
+        out
+    }
+
+    /// Appends one line per background job that exited since the model last saw its status, so
+    /// it learns about completions without polling `bg=list`. Zero cost when nothing finished.
+    fn append_bg_finished_notices(
+        &self,
+        out: &mut String,
+        secret_masker: Option<&crate::secrets::SecretMasker>,
+    ) {
+        let notices = self.background_processes.take_finished_notices();
+        if notices.is_empty() {
+            return;
+        }
+        let mut note = format!("\n{}", notices.join("\n"));
+        self.mask_text_for_offload(&mut note, secret_masker);
+        crate::attachments::append_tool_result_note(out, &note);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_call_masked_inner(
+        &self,
+        call_id: &str,
+        name: &str,
+        arguments: &str,
+        max_inline_chars: Option<usize>,
+        defer_post_edit: bool,
+        cancel: watch::Receiver<bool>,
+        on_output: Option<OutputCallback>,
+        secret_masker: Option<&crate::secrets::SecretMasker>,
+    ) -> String {
         let raw_args = if arguments.trim().is_empty() { "{}" } else { arguments };
         let defs = self.cached_definitions();
         let schema = crate::wire::find_tool_parameters_schema(defs, name);
@@ -919,6 +1057,21 @@ impl Workspace {
         {
             return format!("Error: tool `{name}` is disabled in the active toolset.");
         }
+        if let Some(refusal) = self.plan_mode_refusal(name, raw_args) {
+            return refusal;
+        }
+        // Schema-derived, value-free argument diagnostics. A missing required field fails every
+        // handler, so report it up front; other mismatches only annotate a handler error because
+        // handlers accept some documented aliases (e.g. `lsp` `op: "refs"`).
+        let arg_hint = schema
+            .map(|schema| crate::wire::diagnose_tool_arguments(&args, schema))
+            .filter(|diag| !diag.is_empty());
+        if let Some(diag) = &arg_hint
+            && diag.has_missing_required()
+            && let Some(msg) = diag.message(name)
+        {
+            return format!("Error: {msg}");
+        }
         let defer_offload = max_inline_chars == Some(super::DEFER_OFFLOAD_INLINE_CAP);
         let read_budget = max_inline_chars
             .filter(|_| !defer_offload)
@@ -948,10 +1101,20 @@ impl Workspace {
                 self.bash_for_call(call_id, &args, cancel.clone(), on_output)
                     .await
             }
-            _ => Err(format!("there is no tool called `{name}` here")),
+            _ => Err(crate::wire::unknown_tool_message(
+                name,
+                &crate::engine::offered_tool_names(defs),
+            )),
         };
         match result {
             Ok(mut text) => {
+                if matches!(name, "write" | "edit")
+                    && args["path"]
+                        .as_str()
+                        .is_some_and(|p| self.resolver.is_plan_file_arg(p))
+                {
+                    self.ensure_plans_gitignore();
+                }
                 if matches!(name, "read" | "write" | "edit") {
                     let instr_note = if let Some(paths) = read_processed_paths {
                         self.collect_lazy_subdir_instructions_for_paths(paths).await
@@ -1011,7 +1174,10 @@ impl Workspace {
                     }
                 }
             }
-            Err(e) => format!("Error: {e}"),
+            Err(e) => match arg_hint.and_then(|diag| diag.message(name)) {
+                Some(hint) => format!("Error: {e}\nSchema: {hint}"),
+                None => format!("Error: {e}"),
+            },
         }
     }
 

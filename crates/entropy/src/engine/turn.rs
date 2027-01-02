@@ -22,7 +22,8 @@ use super::sse::is_truncated_tool_call;
 use super::{
     ApprovalPolicy, CONTINUE_CUT_THOUGHT, CONTINUE_TRUNCATED, CONTINUE_TRUNCATED_EMPTY, DECLINED,
     DELTA_EVERY, DoomLoopGuard, EventSink, HEADLESS_DECLINED, HarnessEvent,
-    INTENT_WITHOUT_ACTION_NUDGE, MALFORMED_TOOL_CALL_NUDGE, NOT_RUN, SKIPPED_STEERED,
+    INTENT_WITHOUT_ACTION_NUDGE, LOOP_BREAKER_SUMMARY_PROMPT, MALFORMED_TOOL_CALL_NUDGE, NOT_RUN, SKIPPED_STEERED,
+    TOOLS_OFF_RETRY_PROMPT,
     SessionManager, ToolCall, TurnConfig, TurnMetrics, contains_unparsed_tool_call,
     is_short_intent_without_action, offered_tool_names,
 };
@@ -296,9 +297,54 @@ fn is_swarm_control_or_bg_subagent(arguments: &str) -> bool {
     has_action || is_bg
 }
 
+/// Plan-mode guard covering every tool the engine dispatches, returned before hooks or approval
+/// so nothing is prompted (or auto-approved under `approvals = "never"`) only to be refused.
+///
+/// Plan mode keeps the Build-mode tool list byte-identical (prompt caches survive the toggle),
+/// so side-effecting tools stay listed and are refused here instead: workspace edits, `bash`
+/// and mutating `lsp` ops, `verify`/`worktree` sub-agents and worktree patch applies, steering a
+/// background worker, custom tools, and any provider tool not known to be read-only (MCP tools,
+/// `memory`/`board` writes). Read-only tools plus `tasks` (session to-do list) and `ask_user`
+/// stay available.
+pub(super) fn plan_mode_call_refusal(call: &ToolCall, cfg: &TurnConfig) -> Option<String> {
+    if !cfg.workspace.is_plan_mode() {
+        return None;
+    }
+    if call.name == "subagent" && cfg.subagents.is_some() {
+        let args = crate::wire::parse_tool_args_object(&call.arguments);
+        let flag = |key: &str| {
+            args.as_ref()
+                .and_then(|v| v.get(key).and_then(Value::as_bool))
+                .unwrap_or(false)
+        };
+        let action = args
+            .as_ref()
+            .and_then(|v| v.get("action").and_then(Value::as_str))
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let refused = if let Some(action) = action {
+            !matches!(action.as_str(), "status" | "wait" | "cancel")
+        } else if extract_subagent_apply_patch_path(&call.arguments).is_some() {
+            !flag("dry_run")
+        } else {
+            !SubagentMode::from_args(&call.arguments).is_readonly()
+        };
+        return refused.then(|| {
+            "Error: only `read_only` sub-agents run in Plan mode (`verify`/`worktree` modes, applying patches and steering workers are disabled); describe the work instead.".to_string()
+        });
+    }
+    if let Some(provider) = cfg.extra_tools.iter().find(|p| p.handles(&call.name)) {
+        return provider.plan_mode_refusal(&call.name, &call.arguments);
+    }
+    cfg.workspace.plan_mode_refusal(&call.name, &call.arguments)
+}
+
 /// Returns true when a tool call is purely read-only and never requires interactive approval,
 /// making it safe to execute concurrently alongside other read-only calls in the same batch.
 pub(super) fn is_parallel_readonly_call(call: &ToolCall, cfg: &TurnConfig) -> bool {
+    if plan_mode_call_refusal(call, cfg).is_some() {
+        return false;
+    }
     // `has_rewrite_for_tool` also covers `batch` when a redaction hook is scoped to an operation
     // it can chain (`read`, `grep`, ...); such calls must take the sequential hook-running path.
     if cfg.hooks.as_ref().is_some_and(|h| {
@@ -334,6 +380,9 @@ pub(super) fn is_parallel_readonly_call(call: &ToolCall, cfg: &TurnConfig) -> bo
 /// Returns true when a `subagent` call runs in an isolated context (`read_only` or ephemeral
 /// `worktree`) and the sub-agent handler allows concurrent execution.
 fn is_parallel_isolated_subagent_call(call: &ToolCall, cfg: &TurnConfig) -> bool {
+    if plan_mode_call_refusal(call, cfg).is_some() {
+        return false;
+    }
     if cfg.hooks.as_ref().is_some_and(|h| {
         h.has_event_for_tool(HookEvent::PreTool, &call.name)
             || h.has_event_for_tool(HookEvent::PostTool, &call.name)
@@ -506,6 +555,9 @@ struct TurnRecoveryState {
     malformed_tool_nudges: usize,
     stop_hook_retries: usize,
     goal_continuations: usize,
+    /// Consecutive tool batches in which every call named an unknown tool or had unparseable
+    /// arguments; two in a row trip the tools-off loop breaker.
+    invalid_tool_batches: usize,
     is_first_request_of_prompt: bool,
 }
 
@@ -520,6 +572,7 @@ impl TurnRecoveryState {
             malformed_tool_nudges: 0,
             stop_hook_retries: 0,
             goal_continuations: 0,
+            invalid_tool_batches: 0,
             is_first_request_of_prompt: true,
         }
     }
@@ -541,6 +594,7 @@ impl TurnRecoveryState {
         self.malformed_tool_nudges = 0;
         self.stop_hook_retries = 0;
         self.goal_continuations = 0;
+        self.invalid_tool_batches = 0;
         self.is_first_request_of_prompt = true;
         doom_guard.reset_nudges();
     }
@@ -612,7 +666,9 @@ pub(super) fn build_bg_compaction_chat(
         prune_state: chat.prune_state.clone(),
         frozen_system_prompt: chat.frozen_system_prompt.clone(),
         last_system_prompt: chat.last_system_prompt.clone(),
+        prefix_fingerprint: chat.prefix_fingerprint,
         archived: false,
+        pending_edits: Default::default(),
     };
     let bg_plan = context::CompactionPlan {
         split_index: plan.split_index.saturating_sub(start),
@@ -890,7 +946,16 @@ async fn run_turn_inner(
         }
     }
     let tools = cfg.tool_definitions();
-    let latest_system_prompt = cfg.system_prompt.clone();
+    let latest_system_prompt = super::prefix::turn_system_prompt(&cfg, chat);
+    let (prefix_fingerprint, reprocess) =
+        super::prefix::check_prefix(&cfg, chat, &tools, &latest_system_prompt);
+    if let Some(notice) = reprocess {
+        sink.emit(HarnessEvent::Notice {
+            chat: chat.id.clone(),
+            text: notice.message(),
+        });
+    }
+    chat.prefix_fingerprint = Some(prefix_fingerprint);
     cfg.system_prompt = chat.sync_system_prompt_for_turn(&latest_system_prompt);
     let mut system = json!({ "role": "system", "content": cfg.system_prompt });
     let client = crate::wire::http_client();
@@ -926,10 +991,31 @@ async fn run_turn_inner(
     let mut executed_explicit_tools: std::collections::HashSet<String> =
         std::collections::HashSet::new();
     let mut mutated_since_last_bash = false;
+    // Unverified-claim nudge state (outside persistent mode): whether the most recent `bash` run
+    // failed, which commands ran, and which backticked checks the user literally asked for.
+    let mut last_bash_failed = false;
+    let mut bash_commands_run: Vec<String> = Vec::new();
+    let requested_checks = chat
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m["role"].as_str() == Some("user"))
+        .and_then(|m| m["content"].as_str())
+        .map(super::verify::requested_verification_commands)
+        .unwrap_or_default();
+    let mut claim_nudged = false;
+    // Tools-off loop breaker: after repeated doom-loop nudges or invalid tool batches, run ONE
+    // round with tool calling disabled so the model writes a real status summary; the canned stop
+    // message is only the fallback when that round fails.
+    let mut loop_breaker_pending: Option<String> = None;
+    let mut loop_breaker_used = false;
+    // One retry when a tools-off reply is just a tool call written as text.
+    let mut tools_off_retry_used = false;
     const MAX_INTENT_NUDGES: usize = 1;
     const MAX_MALFORMED_TOOL_NUDGES: usize = 2;
     const MAX_STOP_HOOK_RETRIES: usize = 2;
     const MAX_GOAL_CONTINUATIONS: usize = 6;
+    const MAX_INVALID_TOOL_BATCHES: usize = 2;
     let mut soft_step_nudged = false;
     let mut final_step_nudged = false;
     let mut next_step_effort_override: Option<crate::models::ReasoningEffort> = None;
@@ -1211,6 +1297,7 @@ async fn run_turn_inner(
             for item in dangling {
                 let policy = replay_policy_for_tool_call(&item.call, &cfg);
                 let tool_disabled = cfg.minimal_context
+                    || plan_mode_call_refusal(&item.call, &cfg).is_some()
                     || (matches!(item.call.name.as_str(), "read" | "glob" | "grep" | "lsp")
                         && !cfg.workspace.is_tool_enabled(&item.call.name))
                     || (item.call.name == "tasks" && (cfg.non_interactive || !cfg.tasks_enabled));
@@ -1292,7 +1379,7 @@ async fn run_turn_inner(
                     } else {
                         interrupted_other += 1;
                     }
-                    interrupted_tool_receipt(&item.call.name, policy)
+                    chat.interrupted_receipt_for(&item.call, policy)
                 };
                 let mut tool_msg = crate::attachments::build_tool_message(&item.call.id, &content);
                 secret_masker.mask_tool_message(&mut tool_msg);
@@ -1305,6 +1392,7 @@ async fn run_turn_inner(
                 )
                 .await?;
             }
+            chat.pending_edits.clear();
             let mut parts = Vec::new();
             if replayed > 0 {
                 parts.push(format!(
@@ -1724,6 +1812,14 @@ async fn run_turn_inner(
             _ => std::borrow::Cow::Borrowed(&cfg.endpoint),
         };
 
+        // `Some(canned fallback)` when this request is the loop breaker's tools-off summary round.
+        let breaker_round = loop_breaker_pending.take();
+        // Disable tool calling on the loop-breaker round and on the final allowed step (matching the
+        // final-step budget note) so the model summarizes instead of starting work it cannot finish.
+        // Tool schemas stay in the request (`tool_choice: none`), keeping the KV/prompt-cache prefix.
+        let tools_off = breaker_round.is_some()
+            || (effective_max_steps >= 4 && step + 1 >= effective_max_steps);
+
         let llm_started = Instant::now();
         let mut reply = {
             let mut overflow_pruned = false;
@@ -1754,7 +1850,7 @@ async fn run_turn_inner(
                 let cache_hint = crate::wire::CacheHint::main(&chat.id);
                 let precomputed_prompt_tokens = calibrator.adjust(raw_sent_est);
                 let result = tokio::select! {
-                    r = crate::wire::stream_chat_with_cache(
+                    r = crate::wire::stream_chat_with_cache_and_tool_choice(
                         &client,
                         step_endpoint.as_ref(),
                         &cfg.system_prompt,
@@ -1764,6 +1860,7 @@ async fn run_turn_inner(
                         crate::wire::StreamOptions::for_endpoint(step_endpoint.as_ref())
                             .with_precomputed_prompt_tokens(precomputed_prompt_tokens),
                         Some(&cache_hint),
+                        tools_off,
                         if wants_deltas { Some(&mut emit_delta) } else { None },
                         Some(&mut emit_retry),
                     ) => r,
@@ -1895,6 +1992,21 @@ async fn run_turn_inner(
                                 continue;
                             }
                         }
+                        if let Some(canned) = &breaker_round {
+                            tracing::warn!(
+                                chat = %chat.id,
+                                error = %err,
+                                "tools-off loop-breaker round failed; using canned stop message"
+                            );
+                            append_and_save(
+                                sessions,
+                                sink.as_ref(),
+                                &cfg.store,
+                                chat,
+                                json!({ "role": "assistant", "content": canned }),
+                            )
+                            .await?;
+                        }
                         drain_and_close_pending(
                             sessions,
                             sink.as_ref(),
@@ -1904,9 +2016,28 @@ async fn run_turn_inner(
                             &mut follow_up_rx,
                         )
                         .await;
+                        if breaker_round.is_some() {
+                            metrics_guard.emit_now(true);
+                            return Ok(());
+                        }
                         return Err(err);
                     }
                     Err(err) => {
+                        if let Some(canned) = &breaker_round {
+                            tracing::warn!(
+                                chat = %chat.id,
+                                error = %err,
+                                "tools-off loop-breaker round failed; using canned stop message"
+                            );
+                            append_and_save(
+                                sessions,
+                                sink.as_ref(),
+                                &cfg.store,
+                                chat,
+                                json!({ "role": "assistant", "content": canned }),
+                            )
+                            .await?;
+                        }
                         drain_and_close_pending(
                             sessions,
                             sink.as_ref(),
@@ -1916,6 +2047,10 @@ async fn run_turn_inner(
                             &mut follow_up_rx,
                         )
                         .await;
+                        if breaker_round.is_some() {
+                            metrics_guard.emit_now(true);
+                            return Ok(());
+                        }
                         return Err(err);
                     }
                 }
@@ -1925,6 +2060,67 @@ async fn run_turn_inner(
         let llm_ms = llm_started.elapsed().as_millis() as u64;
         metrics_guard.llm_ms += llm_ms;
         metrics_guard.steps += 1;
+        if tools_off {
+            // Servers that ignore `tool_choice: none` may still emit calls; never run them here.
+            reply.calls.clear();
+            // Local models often keep writing their next tool call as text (Qwen XML, `<tool_call>`)
+            // when tool calling is off. That is not a summary: drop the reply and ask once, plainly.
+            let offered = offered_tool_names(&tools);
+            if contains_unparsed_tool_call(&reply.content, &offered) {
+                if !tools_off_retry_used && !*stopped.borrow() {
+                    tools_off_retry_used = true;
+                    sink.emit(HarnessEvent::Notice {
+                        chat: chat.id.clone(),
+                        text: "Model tried to call a tool with tools off; asking for a plain-text summary…"
+                            .to_string(),
+                    });
+                    append_and_save(
+                        sessions,
+                        sink.as_ref(),
+                        &cfg.store,
+                        chat,
+                        json!({ "role": "user", "content": TOOLS_OFF_RETRY_PROMPT }),
+                    )
+                    .await?;
+                    if wire == crate::WireProtocol::OpenAiCompletions {
+                        recovery.last_reported_prompt_tokens = None;
+                    }
+                    if next_step >= effective_max_steps {
+                        effective_max_steps = effective_max_steps.saturating_add(1);
+                    }
+                    // Keep the retry tools-off: the breaker keeps its canned fallback, and the final
+                    // step stays final because the budget was only extended by one.
+                    loop_breaker_pending = breaker_round.clone();
+                    continue;
+                }
+                let (cleaned, _) = crate::wire::extract_text_tool_calls(&reply.content, &tools);
+                reply.content = if contains_unparsed_tool_call(&cleaned, &offered) {
+                    String::new()
+                } else {
+                    cleaned
+                };
+                // What is left is usually "Let me fix X:", so say plainly that the run stopped.
+                let stop = match &breaker_round {
+                    Some(canned) => canned.clone(),
+                    None => format!(
+                        "Stopped at the step limit ({effective_max_steps} steps) before finishing; send a message or `/continue` to resume."
+                    ),
+                };
+                reply.content = if reply.content.trim().is_empty() {
+                    stop
+                } else {
+                    format!("{}\n\n{stop}", reply.content.trim_end())
+                };
+            }
+            if reply.content.trim().is_empty() {
+                reply.content = match &breaker_round {
+                    Some(canned) => canned.clone(),
+                    None => format!(
+                        "Stopped at the step limit ({effective_max_steps} steps) before finishing; send a message or `/continue` to resume."
+                    ),
+                };
+            }
+        }
         metrics_guard.tool_calls += reply.calls.len();
         tracing::debug!(
             chat = %chat.id,
@@ -2034,6 +2230,32 @@ async fn run_turn_inner(
             // that reset IDs (`call_0`, `0`, `1`) per turn never collide in `PruneState` or
             // rewrite earlier turns' pruned stubs.
             seen_call_ids.ensure_unique(&chat.messages, &mut reply.calls);
+            // Fingerprint files that `write`/`edit`/`apply_patch` calls are about to change and
+            // persist them with the assistant message, so a crash mid-call can be reconciled on
+            // `/continue` as applied vs. not applied.
+            if cfg.workspace.allows_edits() {
+                let pending: Vec<(String, String, String)> = reply
+                    .calls
+                    .iter()
+                    .filter(|c| matches!(c.name.as_str(), "write" | "edit" | "apply_patch"))
+                    .map(|c| (c.id.clone(), c.name.clone(), c.arguments.clone()))
+                    .collect();
+                if !pending.is_empty() {
+                    let root = cfg.workspace.main().to_path_buf();
+                    let records = tokio::task::spawn_blocking(move || {
+                        pending
+                            .into_iter()
+                            .filter_map(|(id, name, args)| {
+                                crate::edit_journal::record_for_call(&name, &args, &root)
+                                    .map(|r| (id, r))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .await
+                    .unwrap_or_default();
+                    chat.pending_edits.extend(records);
+                }
+            }
             message["tool_calls"] = json!(
                 reply
                     .calls
@@ -2101,6 +2323,25 @@ async fn run_turn_inner(
                     }
                 }
                 continue;
+            }
+            if breaker_round.is_some() {
+                // The tools-off summary IS the pause point: skip every continuation nudge.
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat.id.clone(),
+                    text: "Paused after the loop-breaker summary — reply with guidance to continue."
+                        .to_string(),
+                });
+                drain_and_close_pending(
+                    sessions,
+                    sink.as_ref(),
+                    &cfg.store,
+                    chat,
+                    &mut steer_rx,
+                    &mut follow_up_rx,
+                )
+                .await;
+                metrics_guard.emit_now(true);
+                return Ok(());
             }
             // Single-shot recovery when a repetition loop aborted inside Reasoning (with no visible
             // text yet) or ToolArgs (where partial tool calls were dropped even after a brief
@@ -2594,6 +2835,43 @@ async fn run_turn_inner(
                     recovery.last_reported_prompt_tokens = None;
                 }
                 continue;
+            } else if !stop_hook_failed
+                && !claim_nudged
+                && !*stopped.borrow()
+                && !reply.is_truncated()
+                && !cut_thought
+                && !reply.is_repetition_aborted()
+                && !reply.is_refusal()
+                && step + 2 < effective_max_steps
+                && tools
+                    .iter()
+                    .any(|t| t.pointer("/function/name").and_then(Value::as_str) == Some("bash"))
+                && let Some(gap) = super::verify::unverified_claim(
+                    &reply.content,
+                    mutated_since_last_bash,
+                    last_bash_failed,
+                    &requested_checks,
+                    &bash_commands_run,
+                )
+            {
+                claim_nudged = true;
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat.id.clone(),
+                    text: "Reply claims checks pass without supporting evidence; asking the model to verify…"
+                        .to_string(),
+                });
+                append_and_save(
+                    sessions,
+                    sink.as_ref(),
+                    &cfg.store,
+                    chat,
+                    json!({ "role": "user", "content": gap.nudge() }),
+                )
+                .await?;
+                if wire == crate::WireProtocol::OpenAiCompletions {
+                    recovery.last_reported_prompt_tokens = None;
+                }
+                continue;
             }
             if let Some(hooks) = &cfg.hooks
                 && hooks.has_event(HookEvent::PostTurn)
@@ -2684,6 +2962,19 @@ async fn run_turn_inner(
         // `join_all` (preserving deterministic result order); mutating/approval calls execute
         // sequentially. Contiguous `edit`/`write` calls batch their `post-edit` hooks and
         // `post_edit_check` so project-wide checkers run ONCE per edit batch.
+        let all_calls_invalid = reply.calls.iter().all(|c| {
+            let known = tools.iter().any(|t| {
+                t.pointer("/function/name").and_then(Value::as_str) == Some(c.name.as_str())
+            }) || cfg.extra_tools.iter().any(|p| p.handles(&c.name));
+            let args_ok = c.arguments.trim().is_empty()
+                || crate::wire::parse_tool_args_object(&c.arguments).is_some();
+            !known || !args_ok
+        });
+        if all_calls_invalid {
+            recovery.invalid_tool_batches += 1;
+        } else {
+            recovery.invalid_tool_batches = 0;
+        }
         let tool_batch_started = Instant::now();
         let mut pending_steers: Vec<Value> = Vec::new();
         let mut pending_edited_paths: Vec<String> = Vec::new();
@@ -3035,6 +3326,8 @@ async fn run_turn_inner(
                     "Error: Your `{}` tool call arguments were truncated at the output/context token limit and could not be parsed. Retry with a smaller edit or shorter arguments.",
                     call.name
                 )
+            } else if let Some(refusal) = plan_mode_call_refusal(call, &cfg) {
+                refusal
             } else if let Some(hooks) = &cfg.hooks
                 && hooks.has_event(HookEvent::PreTool)
                 && let Some(hook_short_circuit) = match hooks
@@ -3203,6 +3496,14 @@ async fn run_turn_inner(
                     }
                     Err(msg) => msg,
                 }
+            } else if !crate::tools::Workspace::is_builtin_tool_name(&call.name)
+                && !offered_tool_names(&tools).contains(&call.name.as_str())
+            {
+                let offered = offered_tool_names(&tools);
+                format!(
+                    "Error: {}",
+                    crate::wire::unknown_tool_message(&call.name, &offered)
+                )
             } else {
                 match authorize_call(
                     sessions,
@@ -3336,6 +3637,16 @@ async fn run_turn_inner(
                 }
             }
 
+            if executed && call.name == "bash" {
+                // `result` is still the raw tool output here (PostTool hooks run later).
+                last_bash_failed = result.starts_with("Error:")
+                    || crate::tools::bash_output_has_failure_footer(&result);
+                if let Some(cmd) = parse_tool_args_repaired(&call.arguments)
+                    .and_then(|v| v.get("command").and_then(Value::as_str).map(str::to_string))
+                {
+                    bash_commands_run.push(cmd);
+                }
+            }
             if executed && !result.starts_with("Error:") {
                 let is_subagent_apply_patch_mutating = call.name == "subagent"
                     && extract_subagent_apply_patch_path(&call.arguments).is_some()
@@ -3503,6 +3814,10 @@ async fn run_turn_inner(
             idx += 1;
         }
 
+        // Every call in the batch now has a persisted result; the pre-edit fingerprints are only
+        // needed for calls interrupted mid-flight (persisted with the next save).
+        chat.pending_edits.clear();
+
         // Drain any steering messages that arrived while the final tool call / batch was running
         // so the doom-loop circuit breaker respects late user redirection instead of stopping.
         while let Ok(steer_msg) = steer_rx.try_recv() {
@@ -3536,29 +3851,70 @@ async fn run_turn_inner(
             tool_ms = batch_ms,
             "completed tool batch"
         );
-        // Circuit-breaker: if the model ignored repeated doom-loop nudges with no user steering,
-        // pause cleanly so the user can redirect instead of burning all remaining steps.
-        if !had_steers
-            && !*stopped.borrow()
-            && doom_guard.total_nudges() >= DoomLoopGuard::CIRCUIT_BREAKER_NUDGES
-        {
-            let notice = format!(
-                "Paused turn after {} repeated doom-loop detections — reply with guidance to continue.",
-                doom_guard.total_nudges()
-            );
+        // Circuit-breaker: if the model ignored repeated doom-loop nudges (or kept emitting invalid
+        // tool calls) with no user steering, pause cleanly so the user can redirect instead of
+        // burning all remaining steps. First give the model ONE tools-off round to summarize; the
+        // canned stop message is the fallback if that round fails.
+        let doom_tripped = doom_guard.total_nudges() >= DoomLoopGuard::CIRCUIT_BREAKER_NUDGES;
+        let invalid_tripped = recovery.invalid_tool_batches >= MAX_INVALID_TOOL_BATCHES;
+        if !had_steers && !*stopped.borrow() && (doom_tripped || invalid_tripped) {
+            let (notice, canned) = if doom_tripped {
+                (
+                    format!(
+                        "Paused turn after {} repeated doom-loop detections — reply with guidance to continue.",
+                        doom_guard.total_nudges()
+                    ),
+                    format!(
+                        "Stopped automatically after repeated tool-call loops ({} nudges). Please provide guidance or clarify the next step.",
+                        doom_guard.total_nudges()
+                    ),
+                )
+            } else {
+                (
+                    format!(
+                        "Paused turn after {} consecutive batches of invalid tool calls — reply with guidance to continue.",
+                        recovery.invalid_tool_batches
+                    ),
+                    format!(
+                        "Stopped automatically after {} consecutive batches of invalid tool calls. Please provide guidance or clarify the next step.",
+                        recovery.invalid_tool_batches
+                    ),
+                )
+            };
+            if !loop_breaker_used {
+                loop_breaker_used = true;
+                sink.emit(HarnessEvent::Notice {
+                    chat: chat.id.clone(),
+                    text: "Tool calls are looping; asking the model to summarize with tools disabled…"
+                        .to_string(),
+                });
+                append_and_save(
+                    sessions,
+                    sink.as_ref(),
+                    &cfg.store,
+                    chat,
+                    json!({ "role": "user", "content": LOOP_BREAKER_SUMMARY_PROMPT }),
+                )
+                .await?;
+                if wire == crate::WireProtocol::OpenAiCompletions {
+                    recovery.last_reported_prompt_tokens = None;
+                }
+                if next_step >= effective_max_steps {
+                    effective_max_steps = effective_max_steps.saturating_add(1);
+                }
+                loop_breaker_pending = Some(canned);
+                continue;
+            }
             sink.emit(HarnessEvent::Notice {
                 chat: chat.id.clone(),
-                text: notice.clone(),
+                text: notice,
             });
             append_and_save(
                 sessions,
                 sink.as_ref(),
                 &cfg.store,
                 chat,
-                json!({
-                    "role": "assistant",
-                    "content": format!("Stopped automatically after repeated tool-call loops ({} nudges). Please provide guidance or clarify the next step.", doom_guard.total_nudges())
-                }),
+                json!({ "role": "assistant", "content": canned }),
             )
             .await?;
             drain_and_close_pending(
@@ -4788,6 +5144,7 @@ mod tests {
             malformed_tool_nudges: 2,
             stop_hook_retries: 2,
             goal_continuations: 0,
+            invalid_tool_batches: 2,
             is_first_request_of_prompt: false,
         };
         recovery.reset_on_user_input(WireProtocol::AnthropicMessages, &mut guard);
@@ -4798,6 +5155,7 @@ mod tests {
         assert_eq!(recovery.intent_nudges, 0);
         assert_eq!(recovery.malformed_tool_nudges, 0);
         assert_eq!(recovery.stop_hook_retries, 0);
+        assert_eq!(recovery.invalid_tool_batches, 0);
         assert!(recovery.is_first_request_of_prompt);
         assert_eq!(guard.total_nudges(), 0);
 

@@ -2,9 +2,11 @@
 //! automatic context pruning & compaction, and pluggable sub-agent execution.
 
 mod compact;
+mod prefix;
 mod session;
 pub(crate) mod sse;
 mod turn;
+mod verify;
 #[cfg(test)]
 mod tests;
 
@@ -13,6 +15,10 @@ pub use compact::{
     estimate_compaction_usage,
     compact_chat_with_focus, handoff_chat, normalize_side_chat_history, side_chat_reply,
     side_chat_reply_with_masker, side_chat_reply_with_usage,
+};
+pub use prefix::{
+    PrefixChange, PrefixFingerprint, REPROCESS_WARN_MIN_TOKENS, ReprocessNotice,
+    is_reprocess_notice, reprocess_notice,
 };
 pub use session::SessionManager;
 pub use sse::{
@@ -62,7 +68,14 @@ pub(super) const INTENT_WITHOUT_ACTION_NUDGE: &str =
     "You stated your next action without invoking a tool. Call the needed tool directly now, or provide your final answer if no tool call is required.";
 pub(crate) const MALFORMED_TOOL_CALL_NUDGE: &str =
     "Your previous message wrote a tool call as plain text (or with malformed syntax) instead of invoking it. Call the tool directly using structured tool calling with valid JSON arguments now.";
+/// Sent before the tools-off loop-breaker round (tool calling is disabled for the reply).
+pub(super) const LOOP_BREAKER_SUMMARY_PROMPT: &str =
+    "Your tool calls keep looping or failing, so tools are disabled for this reply. Summarize what you completed, what is blocking you, and what guidance you need to continue.";
 
+
+/// Sent when a tools-off reply (final step or loop breaker) was a tool call written as text.
+pub(super) const TOOLS_OFF_RETRY_PROMPT: &str =
+    "Tools are disabled for this reply, so that tool call was not run. Do not write tool calls. In plain text, summarize what you completed, what remains, and the next steps.";
 
 /// When the harness asks the user before running a tool call.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

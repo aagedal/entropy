@@ -670,6 +670,11 @@ impl EventSink for AcpEventSink {
             HarnessEvent::Tasks { tasks, .. } => {
                 self.enqueue_durable(build_plan_update(&tasks));
             }
+            // ACP has no notice channel; surface only the "this change reprocesses the whole
+            // context" warning (as a thought chunk) and drop routine status notices.
+            HarnessEvent::Notice { text, .. } if entropy::is_reprocess_notice(&text) => {
+                self.enqueue_durable_text("agent_thought_chunk", &text);
+            }
             HarnessEvent::UserQuestion { .. }
             | HarnessEvent::UserQuestionResolved { .. }
             | HarnessEvent::Notice { .. }

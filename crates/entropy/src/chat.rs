@@ -395,9 +395,18 @@ pub struct Chat {
     /// `frozen_system_prompt` or via append-only `<runtime_update>` deltas).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_system_prompt: Option<String>,
+    /// Model / tools / wire-system-prompt fingerprint of the last request prefix, used to warn
+    /// before an in-session change forces a full reprocess (see [`crate::reprocess_notice`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_fingerprint: Option<crate::engine::PrefixFingerprint>,
     /// Whether the user archived this thread from the multi-thread overview.
     #[serde(default, skip_serializing_if = "is_false")]
     pub archived: bool,
+    /// Pre-execution fingerprints for in-flight `write`/`edit`/`apply_patch` calls (keyed by
+    /// tool-call id) so an interrupted call can be reconciled as applied / not applied. Cleared
+    /// once the tool batch finishes or the interruption is reconciled.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub pending_edits: std::collections::BTreeMap<String, crate::edit_journal::PendingEdit>,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -1275,6 +1284,7 @@ impl Chat {
             prune_state: PruneState::default(),
             frozen_system_prompt: None,
             last_system_prompt: None,
+            prefix_fingerprint: None,
             parent_id: None,
             forked_at: None,
             subagent: None,
@@ -1285,6 +1295,7 @@ impl Chat {
             session_prompt_tokens: 0,
             session_completion_tokens: 0,
             archived: false,
+            pending_edits: Default::default(),
         }
     }
 
@@ -1374,6 +1385,34 @@ impl Chat {
         self.prune_state.reset();
         self.frozen_system_prompt = None;
         self.last_system_prompt = None;
+    }
+
+    /// The system prompt [`Self::sync_system_prompt_for_turn`] would send for
+    /// `current_system_prompt`, without recording anything: the frozen prompt while an
+    /// append-only delta suffices, otherwise `current_system_prompt` (a full prefix refresh).
+    pub fn wire_system_prompt_preview<'a>(&'a self, current_system_prompt: &'a str) -> &'a str {
+        let active = &self.messages[self.active_start_index()..];
+        let Some(frozen) = self.frozen_system_prompt.as_deref() else {
+            return current_system_prompt;
+        };
+        if !active
+            .iter()
+            .any(|m| m["role"].as_str() == Some("assistant"))
+        {
+            return current_system_prompt;
+        }
+        let prev = self.last_system_prompt.as_deref().unwrap_or(frozen);
+        let tail_is_user = active
+            .last()
+            .is_some_and(|m| m["role"].as_str() == Some("user"));
+        if prev == current_system_prompt
+            || (tail_is_user
+                && crate::prompt::compute_prompt_delta(prev, current_system_prompt).is_some())
+        {
+            frozen
+        } else {
+            current_system_prompt
+        }
     }
 
     /// Resolves the wire system prompt for the upcoming turn while keeping Message 0 byte-for-byte
@@ -1543,6 +1582,17 @@ impl Chat {
         out
     }
 
+    /// Model-facing receipt for an interrupted dangling `call`: for `write`/`edit`/`apply_patch`
+    /// calls with a recorded [`crate::edit_journal::PendingEdit`], reports whether the change was
+    /// applied by comparing current file content to the recorded states; otherwise the generic
+    /// [`interrupted_tool_receipt`].
+    pub fn interrupted_receipt_for(&self, call: &ToolCall, policy: ReplayPolicy) -> String {
+        self.pending_edits
+            .get(&call.id)
+            .and_then(|edit| edit.interrupted_receipt(&call.name))
+            .unwrap_or_else(|| interrupted_tool_receipt(&call.name, policy))
+    }
+
     /// Repairs any dangling assistant `tool_calls` using the default built-in argument-aware
     /// [`crate::tools::replay_policy_for_args`].
     pub fn reconcile_interrupted(&mut self) -> ReconcileReport {
@@ -1616,13 +1666,14 @@ impl Chat {
                     rebuilt.push(json!({
                         "role": "tool",
                         "tool_call_id": call.id,
-                        "content": interrupted_tool_receipt(&call.name, policy),
+                        "content": self.interrupted_receipt_for(&call, policy),
                     }));
                 }
             }
             i = j;
         }
 
+        self.pending_edits.clear();
         if report.repaired_calls > 0 {
             self.messages = rebuilt;
             if let Some(comp) = &mut self.compaction
@@ -3249,6 +3300,43 @@ mod tests {
         assert!(report.is_empty());
         assert_eq!(chat.messages, before);
         assert_eq!(chat.compaction.as_ref().unwrap().before_index, 2);
+    }
+
+    #[test]
+    fn reconcile_interrupted_reports_edit_status_from_recorded_fingerprints() {
+        let dir = std::env::temp_dir().join(format!("entropy-reconcile-edit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f.txt"), "old\n").unwrap();
+        let args = json!({"path": "f.txt", "content": "new\n"}).to_string();
+        let mut chat = Chat::new("p1");
+        chat.messages = vec![
+            json!({"role": "user", "content": "go"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [
+                {"id": "w1", "type": "function", "function": {"name": "write", "arguments": args}},
+                {"id": "b1", "type": "function", "function": {"name": "bash", "arguments": "{\"command\":\"make\"}"}},
+            ]}),
+            json!({"role": "user", "content": "later message"}),
+        ];
+        chat.pending_edits.insert(
+            "w1".into(),
+            crate::edit_journal::record_for_call("write", &args, &dir).unwrap(),
+        );
+
+        let report = chat.reconcile_interrupted();
+        assert_eq!(report.repaired_calls, 2);
+        let content = |id: &str| {
+            chat.messages
+                .iter()
+                .find(|m| m["tool_call_id"] == id)
+                .and_then(|m| m["content"].as_str())
+                .unwrap()
+                .to_string()
+        };
+        assert!(content("w1").contains("NOT applied"), "{}", content("w1"));
+        assert!(content("b1").contains("may have partially executed"), "{}", content("b1"));
+        assert!(chat.pending_edits.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

@@ -24,6 +24,7 @@ pub mod config;
 pub mod context;
 pub mod doctor;
 pub mod edit;
+pub mod edit_journal;
 pub mod engine;
 pub mod events;
 pub mod explain;
@@ -35,9 +36,11 @@ pub mod import;
 pub mod lsp;
 pub mod mcp;
 pub mod memory_review;
+pub mod memory_supersede;
 pub mod mentions;
 pub mod models;
 pub mod path_rules;
+pub mod plans;
 pub mod profile;
 pub mod prompt;
 pub mod sandbox;
@@ -97,7 +100,10 @@ pub use context::{
     ANTHROPIC_1M_SOFT_COMPACT_TOKENS, price_tier_compaction_cap, COMPACT_TARGET_FRACTION, CompactionPlan, ContextBudget,
     PruneReport, PruneState, TokenCalibrator, parse_compaction_buffer, plan_compaction_for_budget,
 };
-pub use doctor::{AuditFinding, AuditSeverity, AuditSourceSummary, DoctorReport, audit_workspace};
+pub use doctor::{
+    AuditFinding, AuditSeverity, AuditSourceSummary, DoctorReport, LocalServerSnapshot,
+    audit_workspace, local_server_findings, local_server_snapshot,
+};
 pub use edit::{
     EditMode, EditOutcome, EditPreview, EditSpec, HashlineEditSpec, MAX_PREVIEW_FILE_BYTES,
     MatchStrategy, apply_edit, apply_hashline_edits, apply_multi_edit, format_hashline,
@@ -106,11 +112,12 @@ pub use edit::{
 };
 pub use engine::{
     ApprovalPolicy, DoomLoopGuard, EventSink, GOAL_MAX_STEPS, HandoffResult, HarnessEvent,
-    MAX_STEPS, ModelEndpoint, PendingUserQuestion, SessionManager, StopReason, StreamReply,
+    MAX_STEPS, ModelEndpoint, PendingUserQuestion, PrefixChange, PrefixFingerprint,
+    REPROCESS_WARN_MIN_TOKENS, ReprocessNotice, SessionManager, StopReason, StreamReply,
     SubagentHandler, TokenUsage, ToolCall, TurnConfig, TurnMetrics, UserQuestionAnswer,
     UserQuestionItem, ask_user_tool_definition, compact_chat, compact_chat_before,
     compact_chat_with_config, compact_chat_with_focus, contains_unparsed_tool_call,
-    estimate_compaction_usage, handoff_chat,
+    estimate_compaction_usage, handoff_chat, is_reprocess_notice, reprocess_notice,
     is_short_intent_without_action, normalize_inline_thinking, normalize_side_chat_history,
     run_turn, side_chat_reply, side_chat_reply_with_masker, side_chat_reply_with_usage,
 };
@@ -177,15 +184,18 @@ pub use prompt::{
     clear_project_memory, distill_project_memory, distill_project_memory_with_masker,
     global_memory_path, load_global_memory,
     load_project_memory, parse_learned_memory_bullets, parse_memory_notes, project_memory_path,
-    remove_project_memory_note_at, save_raw_project_memory, tool_prompt_lines,
-    update_project_memory_note_at,
+    project_memory_replacement, remove_project_memory_note_at, replace_project_memory_line,
+    save_learned_memory_bullets, save_raw_project_memory, tool_prompt_lines, update_project_memory_note_at,
 };
 pub use sandbox::{
     LandlockPolicy, LinuxSandboxBackend, SandboxMode, SandboxedShellRunner,
     build_linux_landlock_policy, build_linux_landlock_policy_with_rules, expand_sandbox_path,
     is_sandbox_denial_output,
 };
-pub use memory_review::{PendingMemorySuggestion, PendingReviewQueue, SuggestionTarget};
+pub use memory_review::{
+    ApproveMode, PendingMemorySuggestion, PendingReviewQueue, SuggestionTarget,
+};
+pub use memory_supersede::MemoryReplacement;
 pub use secrets::{
     MIN_MASKABLE_SECRET_LEN, PROVIDER_SECRET_ENV_VARS, SecretMasker, StreamingSecretMasker,
     collect_config_direct_secrets, collect_config_secret_env_vars,
@@ -193,7 +203,8 @@ pub use secrets::{
 };
 pub use session_index::{SessionSearchHit, SessionSearchProvider, search_sessions_bm25};
 pub use skills::{
-    Skill, SkillScope, SkillStaleness, SkillUsageStore, format_skill_index, save_edited_skill_in,
+    Skill, SkillDescriptionIssue, SkillDescriptionLint, SkillScope, SkillStaleness,
+    SkillUsageStore, format_skill_index, lint_skill_descriptions, save_edited_skill_in,
 };
 pub use ssh::{SshCommandRunner, SshHostFileSystem, SshTarget, posix_single_quote};
 pub use subagent::{

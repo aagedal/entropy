@@ -5675,3 +5675,779 @@ fn model_spawned_subagents_receive_rewrite_hooks_without_subagent_stop() {
     assert!(passed.has_rewrite_for_tool("read") && !passed.has_event(HookEvent::SubagentStop));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn sse_text(text: &str) -> String {
+    format!(
+        "data: {{\"choices\":[{{\"delta\":{{\"content\":{}}}}}]}}\n\ndata: [DONE]\n\n",
+        serde_json::to_string(text).unwrap()
+    )
+}
+
+fn sse_call(id: &str, name: &str, args: &Value) -> String {
+    let call = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":id,"function":{"name":name,"arguments":args.to_string()}}]}}]});
+    format!("data: {call}\n\ndata: [DONE]\n\n")
+}
+
+fn bash_workspace(dir: &std::path::Path) -> Workspace {
+    let runner = Arc::new(crate::tools::LocalShellRunner::new(dir));
+    Workspace::new(
+        &[crate::tools::WorkspaceFolder { path: dir.to_path_buf(), writable: true }],
+        Some(runner),
+        true,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn unverified_pass_claim_after_edit_gets_one_nudge_outside_persistent_mode() {
+    let dir = std::env::temp_dir().join(format!("entropy-claim-nudge-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let url = spawn_engine_mock_sse(vec![
+        sse_call("w1", "write", &json!({"path": "lib.txt", "content": "fixed\n"})),
+        sse_text("Fixed it. All tests pass."),
+        sse_text("All tests pass."),
+    ])
+    .await;
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p1");
+    chat.messages.push(json!({"role": "user", "content": "fix lib.txt"}));
+    store.save(&mut chat).unwrap();
+    let sessions = SessionManager::new();
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    let cfg = TurnConfig::new(store, ModelEndpoint::new(url, "", "local", 65_536), "sys", bash_workspace(&dir))
+        .with_approvals(ApprovalPolicy::Never)
+        .with_non_interactive(true)
+        .with_max_steps(10);
+    run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+        .await
+        .unwrap();
+    sessions.end_turn(&chat.id);
+
+    let nudges: Vec<&str> = chat
+        .messages
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .filter_map(|m| m["content"].as_str())
+        .filter(|c| c.starts_with("Your reply says checks pass"))
+        .collect();
+    assert_eq!(nudges.len(), 1, "exactly one nudge per turn: {:?}", chat.messages);
+    assert!(nudges[0].contains("modified after the last command"), "{}", nudges[0]);
+    // The repeated unsupported claim is accepted as final (max once per turn).
+    assert_eq!(chat.messages.last().unwrap()["content"].as_str(), Some("All tests pass."));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn pass_claim_backed_by_a_passing_bash_run_is_not_nudged() {
+    let dir = std::env::temp_dir().join(format!("entropy-claim-ok-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let url = spawn_engine_mock_sse(vec![
+        sse_call("w1", "write", &json!({"path": "lib.txt", "content": "fixed\n"})),
+        sse_call("b1", "bash", &json!({"command": "true"})),
+        sse_text("Fixed it. All tests pass."),
+    ])
+    .await;
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p1");
+    chat.messages.push(json!({"role": "user", "content": "fix lib.txt and run `true`"}));
+    store.save(&mut chat).unwrap();
+    let sessions = SessionManager::new();
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    let cfg = TurnConfig::new(store, ModelEndpoint::new(url, "", "local", 65_536), "sys", bash_workspace(&dir))
+        .with_approvals(ApprovalPolicy::Never)
+        .with_non_interactive(true)
+        .with_max_steps(10);
+    run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+        .await
+        .unwrap();
+    sessions.end_turn(&chat.id);
+    assert!(
+        !chat.messages.iter().any(|m| m["content"]
+            .as_str()
+            .is_some_and(|c| c.starts_with("Your reply says checks pass"))),
+        "{:?}",
+        chat.messages
+    );
+    assert_eq!(
+        chat.messages.last().unwrap()["content"].as_str(),
+        Some("Fixed it. All tests pass.")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+async fn run_mock_turn(
+    dir: &std::path::Path,
+    responses: Vec<String>,
+    max_steps: usize,
+) -> (Chat, Vec<Value>, anyhow::Result<()>) {
+    let (url, captured) = spawn_engine_mock_sse_at("/v1/chat/completions", responses).await;
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p1");
+    chat.messages.push(json!({"role": "user", "content": "inspect note.txt"}));
+    store.save(&mut chat).unwrap();
+    let sessions = SessionManager::new();
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    let cfg = TurnConfig::new(store, ModelEndpoint::new(url, "", "local", 65_536), "sys", bash_workspace(dir))
+        .with_approvals(ApprovalPolicy::Never)
+        .with_non_interactive(true)
+        .with_max_steps(max_steps);
+    let res = run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx).await;
+    sessions.end_turn(&chat.id);
+    let bodies = captured
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|b| serde_json::from_str::<Value>(b).unwrap())
+        .collect();
+    (chat, bodies, res)
+}
+
+fn fresh_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("entropy-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("note.txt"), "hello\n").unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn doom_loop_breaker_runs_one_tools_off_summary_round_keeping_tool_schemas() {
+    let dir = fresh_dir("breaker-summary");
+    let read = sse_call("r", "read", &json!({"path": "note.txt"}));
+    // Identical reads nudge on every 3rd repeat, so the 5th nudge (breaker) lands on call 15.
+    let mut responses: Vec<String> = (0..15).map(|_| read.clone()).collect();
+    responses.push(sse_text("Summary: I kept re-reading note.txt; please clarify the goal."));
+    let (chat, bodies, res) = run_mock_turn(&dir, responses, 30).await;
+    res.unwrap();
+
+    assert_eq!(bodies.len(), 16, "15 looping steps + 1 summary round");
+    for body in &bodies[..15] {
+        assert!(body.get("tool_choice").is_none(), "tools stay enabled before the breaker");
+    }
+    assert_eq!(bodies[15]["tool_choice"], json!("none"));
+    assert!(
+        bodies[15]["tools"].as_array().is_some_and(|t| !t.is_empty()),
+        "tool schemas are kept so the cached prefix still matches"
+    );
+    assert_eq!(bodies[15]["tools"], bodies[14]["tools"]);
+    assert!(chat.messages.iter().any(|m| m["role"] == "user"
+        && m["content"].as_str() == Some(LOOP_BREAKER_SUMMARY_PROMPT)));
+    assert_eq!(
+        chat.messages.last().unwrap()["content"].as_str(),
+        Some("Summary: I kept re-reading note.txt; please clarify the goal.")
+    );
+    assert!(!chat.messages.iter().any(|m| m["content"]
+        .as_str()
+        .is_some_and(|c| c.starts_with("Stopped automatically"))));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn doom_loop_breaker_falls_back_to_canned_stop_when_summary_round_has_no_text() {
+    let dir = fresh_dir("breaker-fallback");
+    let read = sse_call("r", "read", &json!({"path": "note.txt"}));
+    // The 16th (tools-off) reply ignores `tool_choice: none` and emits only another call.
+    let responses: Vec<String> = (0..16).map(|_| read.clone()).collect();
+    let (chat, bodies, res) = run_mock_turn(&dir, responses, 30).await;
+    res.unwrap();
+    assert_eq!(bodies.len(), 16);
+    let last = chat.messages.last().unwrap();
+    assert!(last["tool_calls"].is_null(), "calls from the tools-off round never run: {last}");
+    assert!(
+        last["content"]
+            .as_str()
+            .is_some_and(|c| c.starts_with("Stopped automatically after repeated tool-call loops")),
+        "{last}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn two_consecutive_invalid_tool_batches_trip_the_tools_off_breaker() {
+    let dir = fresh_dir("breaker-invalid");
+    let responses = vec![
+        sse_call("x1", "no_such_tool", &json!({"a": 1})),
+        sse_call("x2", "also_missing", &json!({"a": 2})),
+        sse_text("I was calling tools that do not exist; which tool should I use?"),
+    ];
+    let (chat, bodies, res) = run_mock_turn(&dir, responses, 20).await;
+    res.unwrap();
+    assert_eq!(bodies.len(), 3);
+    assert!(bodies[1].get("tool_choice").is_none());
+    assert_eq!(bodies[2]["tool_choice"], json!("none"));
+    assert_eq!(
+        chat.messages.last().unwrap()["content"].as_str(),
+        Some("I was calling tools that do not exist; which tool should I use?")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn final_step_disables_tool_calls_so_the_model_summarizes() {
+    let dir = fresh_dir("final-step-tools-off");
+    let responses = vec![
+        sse_call("r0", "read", &json!({"path": "note.txt"})),
+        sse_call("r1", "bash", &json!({"command": "echo one"})),
+        sse_call("r2", "bash", &json!({"command": "echo two"})),
+        sse_text("Status: read note.txt and ran two commands; nothing left."),
+    ];
+    let (chat, bodies, res) = run_mock_turn(&dir, responses, 4).await;
+    res.expect("final tools-off step ends the turn cleanly");
+    assert_eq!(bodies.len(), 4);
+    for body in &bodies[..3] {
+        assert!(body.get("tool_choice").is_none());
+    }
+    assert_eq!(bodies[3]["tool_choice"], json!("none"));
+    assert_eq!(bodies[3]["tools"], bodies[2]["tools"]);
+    assert_eq!(
+        chat.messages.last().unwrap()["content"].as_str(),
+        Some("Status: read note.txt and ran two commands; nothing left.")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn final_step_text_tool_call_is_retried_once_for_a_plain_summary() {
+    let dir = fresh_dir("final-step-text-call");
+    let text_call = "Let me fix it:\n\n<tool_call>\n<function=edit>\n<parameter=path>\nnote.txt\n</parameter>\n</function>\n</tool_call>";
+    let responses = vec![
+        sse_call("r0", "read", &json!({"path": "note.txt"})),
+        sse_call("r1", "bash", &json!({"command": "echo one"})),
+        sse_call("r2", "bash", &json!({"command": "echo two"})),
+        sse_text(text_call),
+        sse_text("Done: read note.txt. Remaining: apply the fix to note.txt next."),
+    ];
+    let (chat, bodies, res) = run_mock_turn(&dir, responses, 4).await;
+    res.expect("retry ends the turn cleanly");
+    assert_eq!(bodies.len(), 5);
+    assert_eq!(bodies[3]["tool_choice"], json!("none"));
+    assert_eq!(bodies[4]["tool_choice"], json!("none"));
+    assert_eq!(bodies[4]["tools"], bodies[3]["tools"]);
+    assert!(chat.messages.iter().all(|m| !m["content"].as_str().unwrap_or("").contains("<tool_call>")));
+    assert!(chat.messages.iter().any(|m| m["content"].as_str() == Some(TOOLS_OFF_RETRY_PROMPT)));
+    assert_eq!(
+        chat.messages.last().unwrap()["content"].as_str(),
+        Some("Done: read note.txt. Remaining: apply the fix to note.txt next.")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn final_step_repeated_text_tool_call_falls_back_to_a_stop_message() {
+    let dir = fresh_dir("final-step-text-call-twice");
+    let text_call = "<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>";
+    let responses = vec![
+        sse_call("r0", "read", &json!({"path": "note.txt"})),
+        sse_call("r1", "bash", &json!({"command": "echo one"})),
+        sse_call("r2", "bash", &json!({"command": "echo two"})),
+        sse_text(text_call),
+        sse_text(&format!("Let me list the files:\n\n{text_call}")),
+    ];
+    let (chat, bodies, res) = run_mock_turn(&dir, responses, 4).await;
+    res.expect("fallback ends the turn cleanly");
+    assert_eq!(bodies.len(), 5, "only one retry");
+    let last = chat.messages.last().unwrap()["content"].as_str().unwrap().to_string();
+    assert!(last.starts_with("Let me list the files:\n\nStopped at the step limit"), "{last}");
+    assert!(!last.contains("<tool_call>"), "{last}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn continue_reconciles_interrupted_write_as_applied_or_not_applied() {
+    let dir = fresh_dir("interrupted-edit");
+    std::fs::write(dir.join("a.txt"), "old\n").unwrap();
+    std::fs::write(dir.join("b.txt"), "old\n").unwrap();
+    let root = std::fs::canonicalize(&dir).unwrap();
+    let write_a = json!({"path": "a.txt", "content": "new\n"}).to_string();
+    let write_b = json!({"path": "b.txt", "content": "new\n"}).to_string();
+
+    let url = spawn_engine_mock_sse(vec![sse_text("Resumed.")]).await;
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p1");
+    chat.messages.push(json!({"role": "user", "content": "update both"}));
+    chat.messages.push(json!({"role": "assistant", "content": "", "tool_calls": [
+        {"id": "wa", "type": "function", "function": {"name": "write", "arguments": write_a}},
+        {"id": "wb", "type": "function", "function": {"name": "write", "arguments": write_b}},
+    ]}));
+    for (id, args) in [("wa", &write_a), ("wb", &write_b)] {
+        let rec = crate::edit_journal::record_for_call("write", args, &root).unwrap();
+        chat.pending_edits.insert(id.to_string(), rec);
+    }
+    store.save(&mut chat).unwrap();
+    // The process died after `a.txt` was written but before `b.txt`.
+    std::fs::write(dir.join("a.txt"), "new\n").unwrap();
+
+    let sessions = SessionManager::new();
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    let cfg = TurnConfig::new(store.clone(), ModelEndpoint::new(url, "", "local", 65_536), "sys", bash_workspace(&dir))
+        .with_approvals(ApprovalPolicy::Never)
+        .with_non_interactive(true)
+        .with_max_steps(5);
+    run_turn(&sessions, Arc::new(NoopSink), cfg, &mut chat, stopped, steer_rx, follow_up_rx)
+        .await
+        .unwrap();
+    sessions.end_turn(&chat.id);
+
+    let receipt = |id: &str| {
+        chat.messages
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == id)
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    assert!(receipt("wa").contains("WAS applied"), "{}", receipt("wa"));
+    assert!(receipt("wb").contains("NOT applied"), "{}", receipt("wb"));
+    assert!(chat.pending_edits.is_empty());
+    assert!(store.load("p1", &chat.id).unwrap().pending_edits.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn completed_write_batch_leaves_no_pending_edit_fingerprints() {
+    let dir = fresh_dir("pending-cleared");
+    let responses = vec![
+        sse_call("w1", "write", &json!({"path": "c.txt", "content": "x\n"})),
+        sse_text("Wrote c.txt."),
+    ];
+    let (chat, _bodies, res) = run_mock_turn(&dir, responses, 10).await;
+    res.unwrap();
+    assert_eq!(std::fs::read_to_string(dir.join("c.txt")).unwrap(), "x\n");
+    assert!(chat.pending_edits.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn run_turn_unknown_tool_error_lists_offered_tools() {
+    let dir = std::env::temp_dir().join(format!("entropy-unknown-tool-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let step1 = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[",
+        "{\"index\":0,\"id\":\"u1\",\"function\":{\"name\":\"frobnicate\",\"arguments\":\"{}\"}}",
+        "]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+    )
+    .to_string();
+    let step2 = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string();
+    let (url, _captured) =
+        spawn_engine_mock_sse_at("/v1/chat/completions", vec![step1, step2]).await;
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p1");
+    chat.messages.push(json!({"role": "user", "content": "go"}));
+    store.save(&mut chat).unwrap();
+    let sessions = SessionManager::new();
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    let ws = Workspace::new(
+        &[crate::tools::WorkspaceFolder {
+            path: dir.clone(),
+            writable: true,
+        }],
+        None,
+        false,
+    )
+    .unwrap();
+    let cfg = TurnConfig::new(
+        store,
+        ModelEndpoint::new(url, "", "qwen4-35b", 32_768),
+        "sys",
+        ws,
+    )
+    .with_approvals(ApprovalPolicy::Never)
+    .with_non_interactive(true)
+    .with_max_steps(3);
+    run_turn(
+        &sessions,
+        Arc::new(NoopSink),
+        cfg,
+        &mut chat,
+        stopped,
+        steer_rx,
+        follow_up_rx,
+    )
+    .await
+    .unwrap();
+    sessions.end_turn(&chat.id);
+    let out = chat
+        .messages
+        .iter()
+        .find(|m| m["tool_call_id"] == "u1")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        out.starts_with("Error: there is no tool called `frobnicate`; available: read, glob, grep"),
+        "got: {out}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn plan_mode_keeps_tool_list_identical_and_refuses_side_effects_before_approval() {
+    struct RecordingSubagent {
+        ran: Arc<Mutex<Vec<String>>>,
+    }
+    impl SubagentHandler for RecordingSubagent {
+        fn run(
+            &self,
+            _chat_id: String,
+            call: ToolCall,
+            _cancel: watch::Receiver<bool>,
+        ) -> Pin<Box<dyn Future<Output = String> + Send + '_>> {
+            self.ran.lock().unwrap().push(call.id.clone());
+            Box::pin(async move { format!("sub:{}", call.id) })
+        }
+    }
+    struct FlaggedTool {
+        name: &'static str,
+        safe: bool,
+        ran: Arc<Mutex<Vec<String>>>,
+    }
+    impl ToolProvider for FlaggedTool {
+        fn definitions(&self) -> Vec<Value> {
+            vec![json!({
+                "type": "function",
+                "function": {"name": self.name, "parameters": {"type": "object", "properties": {}}}
+            })]
+        }
+        fn handles(&self, name: &str) -> bool {
+            name == self.name
+        }
+        fn needs_approval(&self, _name: &str, _policy: ApprovalPolicy) -> bool {
+            false
+        }
+        fn replay_policy(&self, _name: &str) -> crate::tools::ReplayPolicy {
+            if self.safe {
+                crate::tools::ReplayPolicy::Safe
+            } else {
+                crate::tools::ReplayPolicy::Unsafe
+            }
+        }
+        fn run(
+            &self,
+            name: &str,
+            _arguments: &str,
+            _cancel: watch::Receiver<bool>,
+            _on_output: Option<OutputCallback>,
+        ) -> Pin<Box<dyn Future<Output = String> + Send + '_>> {
+            self.ran.lock().unwrap().push(name.to_string());
+            let out = format!("ran:{name}");
+            Box::pin(async move { out })
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-plan-stable-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("note.txt"), "original\n").unwrap();
+    let runner: Arc<dyn crate::tools::CommandRunner> =
+        Arc::new(crate::LocalShellRunner::new(&dir));
+    let folders = [crate::tools::WorkspaceFolder {
+        path: dir.clone(),
+        writable: true,
+    }];
+    let provider_runs = Arc::new(Mutex::new(Vec::new()));
+    let subagent_runs = Arc::new(Mutex::new(Vec::new()));
+    let make_cfg = |url: &str, plan: bool| {
+        let ws = Workspace::new(&folders, Some(runner.clone()), true)
+            .unwrap()
+            .with_plan_mode(plan);
+        let custom = crate::tools::CustomToolRegistry::new(
+            vec![crate::config::CustomToolConfig {
+                name: "lint".into(),
+                description: "Lint".into(),
+                command: "touch custom_ran.txt".into(),
+                parameters: None,
+                read_only: true,
+            }],
+            runner.clone(),
+        );
+        TurnConfig::new(
+            ChatStore::at(dir.join("chats")),
+            ModelEndpoint::new(url, "", "test", 32_768),
+            "sys",
+            ws,
+        )
+        .with_approvals(ApprovalPolicy::Never)
+        .with_subagents(Arc::new(RecordingSubagent {
+            ran: subagent_runs.clone(),
+        }))
+        .with_extra_tool(Arc::new(FlaggedTool {
+            name: "mcp__demo__deploy",
+            safe: false,
+            ran: provider_runs.clone(),
+        }))
+        .with_extra_tool(Arc::new(FlaggedTool {
+            name: "mcp__demo__lookup",
+            safe: true,
+            ran: provider_runs.clone(),
+        }))
+        .with_extra_tool(Arc::new(custom))
+        .with_max_steps(4)
+    };
+
+    // Plan <-> Build must not change a single byte of the tools array.
+    let tools_json = |plan: bool| {
+        serde_json::to_string(&make_cfg("http://127.0.0.1:9/v1", plan).tool_definitions()).unwrap()
+    };
+    let plan_tools = tools_json(true);
+    assert_eq!(plan_tools, tools_json(false));
+    for name in ["edit", "write", "bash", "subagent", "mcp__demo__deploy", "lint"] {
+        assert!(
+            plan_tools.contains(&format!("\"name\":\"{name}\"")),
+            "{name} missing from {plan_tools}"
+        );
+    }
+
+    let calls = [
+        ("c_edit", "edit", json!({"path": "note.txt", "old_string": "original", "new_string": "changed"})),
+        ("c_bash", "bash", json!({"command": "touch bash_ran.txt"})),
+        ("c_deploy", "mcp__demo__deploy", json!({})),
+        ("c_lint", "lint", json!({})),
+        ("c_wt", "subagent", json!({"mode": "worktree", "prompt": "edit it"})),
+        ("c_verify", "subagent", json!({"mode": "verify", "prompt": "run tests"})),
+        ("c_ro", "subagent", json!({"prompt": "look around"})),
+        ("c_lookup", "mcp__demo__lookup", json!({})),
+        ("c_read", "read", json!({"path": "note.txt"})),
+    ];
+    let tool_calls: Vec<Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(i, (id, name, args))| {
+            json!({"index": i, "id": id, "function": {"name": name, "arguments": args.to_string()}})
+        })
+        .collect();
+    let step1 = format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        json!({"choices": [{"delta": {"tool_calls": tool_calls}, "finish_reason": "tool_calls"}]})
+    );
+    let step2 = "data: {\"choices\":[{\"delta\":{\"content\":\"Planned.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string();
+    let url = spawn_engine_mock_sse(vec![step1, step2]).await;
+
+    let store = ChatStore::at(dir.join("chats"));
+    let mut chat = Chat::new("p1");
+    chat.messages.push(json!({"role": "user", "content": "plan it"}));
+    store.save(&mut chat).unwrap();
+    let sessions = SessionManager::new();
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    run_turn(
+        &sessions,
+        Arc::new(NoopSink),
+        make_cfg(&url, true),
+        &mut chat,
+        stopped,
+        steer_rx,
+        follow_up_rx,
+    )
+    .await
+    .unwrap();
+    sessions.end_turn(&chat.id);
+
+    let result = |id: &str| -> String {
+        chat.messages
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == id)
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    for id in ["c_edit", "c_bash", "c_deploy", "c_lint", "c_wt", "c_verify"] {
+        assert!(result(id).contains("Plan mode"), "{id}: {}", result(id));
+    }
+    assert_eq!(result("c_ro"), "sub:c_ro");
+    assert_eq!(result("c_lookup"), "ran:mcp__demo__lookup");
+    assert!(result("c_read").contains("original"), "{}", result("c_read"));
+    assert_eq!(*subagent_runs.lock().unwrap(), vec!["c_ro".to_string()]);
+    assert_eq!(*provider_runs.lock().unwrap(), vec!["mcp__demo__lookup".to_string()]);
+    assert_eq!(std::fs::read_to_string(dir.join("note.txt")).unwrap(), "original\n");
+    assert!(!dir.join("bash_ran.txt").exists());
+    assert!(!dir.join("custom_ran.txt").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reprocess_notice_ignores_plan_toggle_and_flags_model_tool_and_prompt_rewrites() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-prefix-notice-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let folders = [crate::tools::WorkspaceFolder {
+        path: dir.clone(),
+        writable: true,
+    }];
+    let mut prompt_cfg = crate::prompt::PromptConfig::local("demo", dir.clone(), "bash");
+    prompt_cfg.include_global_memory = false;
+    let build_prompt = crate::prompt::build(&prompt_cfg);
+    prompt_cfg.edits = false;
+    prompt_cfg.commands = false;
+    prompt_cfg.plan_files = true;
+    let plan_prompt = crate::prompt::build(&prompt_cfg);
+    let make = |model: &str, plan: bool, toolset: Option<crate::tools::ToolSet>| {
+        let mut ws = Workspace::new(&folders, None, true).unwrap();
+        if let Some(ts) = toolset {
+            ws = ws.with_toolset(ts);
+        }
+        TurnConfig::new(
+            ChatStore::at(dir.join("chats")),
+            ModelEndpoint::new("http://127.0.0.1:9/v1", "", model, 32_768),
+            if plan {
+                plan_prompt.clone()
+            } else {
+                build_prompt.clone()
+            },
+            ws.with_plan_mode(plan),
+        )
+    };
+    let record = |cfg: &TurnConfig, chat: &mut Chat| {
+        let tools = cfg.tool_definitions();
+        let system = super::prefix::turn_system_prompt(cfg, chat);
+        let (fp, notice) = super::prefix::check_prefix(cfg, chat, &tools, &system);
+        chat.prefix_fingerprint = Some(fp);
+        (chat.sync_system_prompt_for_turn(&system), notice)
+    };
+
+    // Turn 1 (Build) on a large conversation records the prefix.
+    let mut chat = Chat::new("p1");
+    chat.messages
+        .push(json!({"role": "user", "content": "x".repeat(40_000)}));
+    let build = make("m1", false, None);
+    let (wire1, notice) = record(&build, &mut chat);
+    assert!(notice.is_none() && wire1 == build_prompt);
+    chat.messages
+        .push(json!({"role": "assistant", "content": "ok"}));
+    chat.messages
+        .push(json!({"role": "user", "content": "plan next"}));
+
+    // Plan <-> Build: same tools array and the same (frozen) system prompt, so no reprocess.
+    let plan = make("m1", true, None);
+    assert_eq!(
+        serde_json::to_string(&plan.tool_definitions()).unwrap(),
+        serde_json::to_string(&build.tool_definitions()).unwrap()
+    );
+    assert!(crate::reprocess_notice(&plan, &chat).is_none());
+    let (wire2, notice) = record(&plan, &mut chat);
+    assert!(notice.is_none());
+    assert_eq!(wire2, wire1, "system prompt prefix stays byte-identical");
+    let delta = chat.messages.last().unwrap()["entropy_runtime_delta"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        delta.contains("read-only (Plan mode)") && delta.contains(".entropy/plans"),
+        "{delta}"
+    );
+    chat.messages
+        .push(json!({"role": "assistant", "content": "planned"}));
+    chat.messages
+        .push(json!({"role": "user", "content": "build it"}));
+    assert!(crate::reprocess_notice(&build, &chat).is_none());
+
+    // Model switch, toolset change and a wholesale prompt rewrite all force a reprocess.
+    let notice = crate::reprocess_notice(&make("m2", false, None), &chat).expect("model switch");
+    assert_eq!(notice.change, crate::PrefixChange::Model);
+    assert!(
+        notice.tokens >= crate::REPROCESS_WARN_MIN_TOKENS,
+        "{}",
+        notice.tokens
+    );
+    let msg = notice.message();
+    assert!(
+        msg.starts_with("Switching model will reprocess ~1"),
+        "{msg}"
+    );
+    assert!(
+        msg.ends_with("k tokens of context (slow on local models)."),
+        "{msg}"
+    );
+    assert!(crate::is_reprocess_notice(&msg) && !crate::is_reprocess_notice("Compacted."));
+    let lean = crate::tools::ToolSet::from_preset(crate::tools::ToolPreset::Lean);
+    let notice = crate::reprocess_notice(&make("m1", false, Some(lean)), &chat).expect("tools");
+    assert_eq!(notice.change, crate::PrefixChange::Tools);
+    let mut rewritten = make("m1", false, None);
+    rewritten.system_prompt = "You are a pirate. Answer in rhymes only.".into();
+    let notice = crate::reprocess_notice(&rewritten, &chat).expect("prompt rewrite");
+    assert_eq!(notice.change, crate::PrefixChange::SystemPrompt);
+
+    // Small conversations reprocess quickly: no notice below the threshold.
+    let mut small = Chat::new("p1");
+    small
+        .messages
+        .push(json!({"role": "user", "content": "hi"}));
+    let _ = record(&build, &mut small);
+    small
+        .messages
+        .push(json!({"role": "assistant", "content": "hello"}));
+    small
+        .messages
+        .push(json!({"role": "user", "content": "again"}));
+    assert!(crate::reprocess_notice(&make("m2", false, None), &small).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn build_turn_after_plan_writes_names_the_plan_in_the_runtime_delta() {
+    let dir = std::env::temp_dir().join(format!("entropy-plan-handoff-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = std::fs::canonicalize(&dir).unwrap();
+    let folders = [crate::tools::WorkspaceFolder {
+        path: dir.clone(),
+        writable: true,
+    }];
+    let make = |plan: bool| {
+        TurnConfig::new(
+            ChatStore::at(dir.join("chats")),
+            ModelEndpoint::new("http://127.0.0.1:9/v1", "", "m", 32_768),
+            "You are Entropy.\nTools: read, write, edit.\nWorkspace: /repo.",
+            Workspace::new(&folders, None, true)
+                .unwrap()
+                .with_plan_mode(plan),
+        )
+    };
+    let mut chat = Chat::new("p1");
+    chat.messages
+        .push(json!({"role": "user", "content": "plan it"}));
+    let plan = make(true);
+    let sys = super::prefix::turn_system_prompt(&plan, &chat);
+    let frozen = chat.sync_system_prompt_for_turn(&sys);
+    chat.messages.push(json!({"role": "assistant", "content": "", "tool_calls": [{
+        "id": "w1", "type": "function", "function": {"name": "write",
+        "arguments": json!({"path": ".entropy/plans/cache/overview.md", "content": "# Plan"}).to_string()}
+    }]}));
+    chat.messages
+        .push(json!({"role": "tool", "tool_call_id": "w1", "content": "Wrote 1 line"}));
+    chat.messages
+        .push(json!({"role": "assistant", "content": "Plan written."}));
+    // Plan mode itself never adds the handoff line.
+    assert_eq!(super::prefix::turn_system_prompt(&plan, &chat), sys);
+
+    chat.messages
+        .push(json!({"role": "user", "content": "implement it"}));
+    let build = make(false);
+    let build_sys = super::prefix::turn_system_prompt(&build, &chat);
+    assert!(build_sys.contains("`.entropy/plans/cache/`"), "{build_sys}");
+    assert_eq!(chat.sync_system_prompt_for_turn(&build_sys), frozen);
+    let delta = chat.messages.last().unwrap()["entropy_runtime_delta"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        delta.contains("+ Plan written in Plan mode: `.entropy/plans/cache/`"),
+        "{delta}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

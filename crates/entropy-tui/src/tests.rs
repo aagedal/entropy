@@ -451,6 +451,7 @@ async fn headless_jsonl_emits_terminal_summary_on_early_config_error() {
             bash: true,
             subagents: false,
         },
+        false,
         chat,
         "hello".into(),
         Vec::new(),
@@ -4900,5 +4901,501 @@ async fn queued_work_waits_for_commit_split_verification() {
     assert!(state.commit_split_verifying.is_none());
     flush_queued_work(&mut state, &tx);
     assert!(state.queued_prompt.is_none(), "released after verification");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Mock OpenAI-compatible SSE endpoint that answers requests with `responses` in order and
+/// records every request body, so tests can compare the exact `tools` array sent to the model.
+pub(crate) async fn spawn_capturing_sse(
+    responses: Vec<String>,
+) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let queue = Arc::new(Mutex::new(std::collections::VecDeque::from(responses)));
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let captured_srv = captured.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let queue = queue.clone();
+            let captured = captured_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = vec![0u8; 64 * 1024];
+                let body_start = loop {
+                    let Ok(n) = stream.read(&mut chunk).await else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&buf[..body_start]).to_ascii_lowercase();
+                let len = headers
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                while buf.len() < body_start + len {
+                    let Ok(n) = stream.read(&mut chunk).await else { return };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                if let Ok(v) = serde_json::from_slice(&buf[body_start..]) {
+                    captured.lock().unwrap().push(v);
+                }
+                let body = queue.lock().unwrap().pop_front().unwrap_or_default();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (format!("http://{addr}/v1"), captured)
+}
+
+/// One SSE step in which the model requests `calls` (`(id, name, args)`).
+pub(crate) fn sse_tool_calls(calls: &[(&str, &str, serde_json::Value)]) -> String {
+    let tool_calls: Vec<serde_json::Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(i, (id, name, args))| {
+            serde_json::json!({
+                "index": i,
+                "id": id,
+                "function": {"name": name, "arguments": args.to_string()}
+            })
+        })
+        .collect();
+    format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        serde_json::json!({
+            "choices": [{"index": 0, "delta": {"tool_calls": tool_calls}, "finish_reason": "tool_calls"}]
+        })
+    )
+}
+
+/// One SSE step in which the model answers with `text` and stops.
+pub(crate) fn sse_text(text: &str) -> String {
+    format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        serde_json::json!({
+            "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": "stop"}]
+        })
+    )
+}
+
+/// Serialized `tools` array of captured request `idx` (byte-level comparison target).
+pub(crate) fn captured_tools(captured: &Arc<Mutex<Vec<serde_json::Value>>>, idx: usize) -> String {
+    let reqs = captured.lock().unwrap();
+    let req = reqs
+        .get(idx)
+        .unwrap_or_else(|| panic!("request {idx} not captured ({} total)", reqs.len()));
+    serde_json::to_string(&req["tools"]).unwrap()
+}
+
+/// Content of the tool result for `call_id` in `messages`.
+pub(crate) fn tool_result(messages: &[serde_json::Value], call_id: &str) -> String {
+    messages
+        .iter()
+        .find(|m| m["role"] == "tool" && m["tool_call_id"] == call_id)
+        .and_then(|m| m["content"].as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+struct NullSink;
+impl entropy::EventSink for NullSink {
+    fn emit(&self, _event: HarnessEvent) {}
+}
+
+/// Appends `prompt` to `chat` and runs one engine turn with `cfg`.
+async fn run_mock_turn(
+    cfg: entropy::TurnConfig,
+    store: &entropy::ChatStore,
+    chat: &mut entropy::Chat,
+    prompt: &str,
+) {
+    chat.messages
+        .push(serde_json::json!({"role": "user", "content": prompt}));
+    store.save(chat).unwrap();
+    let sessions = SessionManager::new();
+    let (stopped, steer_rx, follow_up_rx) = sessions.begin_turn(&chat.id, "p1").unwrap();
+    entropy::run_turn(
+        &sessions,
+        Arc::new(NullSink),
+        cfg,
+        chat,
+        stopped,
+        steer_rx,
+        follow_up_rx,
+    )
+    .await
+    .unwrap();
+}
+
+/// Builds a foreground TUI turn config exactly like `spawn_turn_task`/cache warming do.
+fn tui_foreground_turn_config(state: &AppState) -> entropy::TurnConfig {
+    build_turn_config_with_host(
+        &state.project_name,
+        &state.project_id,
+        &state.workspace_root,
+        state.store.clone(),
+        &state.connection,
+        &state.config,
+        state.post_edit_check.as_deref(),
+        state.mcp_manager.clone(),
+        state.lsp_manager.clone(),
+        &state.skills,
+        state.approvals,
+        state.sandbox,
+        state.turn_capabilities(),
+        Some(state.sessions.clone()),
+        None,
+        None,
+        false,
+        TurnHostOverrides {
+            workspace_trusted: state.is_workspace_trusted(),
+            pending_mcp: state.mcp_pending.clone(),
+            minimal_context: state.minimal_context,
+            toolset: Some(state.effective_toolset()),
+            chat_id: Some(state.chat.id.clone()),
+            plan_mode: state.plan_mode,
+            ..Default::default()
+        },
+    )
+    .expect("TUI turn config")
+}
+
+#[tokio::test]
+async fn tui_plan_toggle_keeps_tools_byte_identical_and_refuses_side_effects() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-tui-plan-stable-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("note.txt"), "original\n").unwrap();
+
+    let (url, captured) = spawn_capturing_sse(vec![
+        sse_tool_calls(&[
+            (
+                "c_edit",
+                "edit",
+                serde_json::json!({"path": "note.txt", "old_string": "original", "new_string": "changed"}),
+            ),
+            ("c_bash", "bash", serde_json::json!({"command": "touch bash_ran.txt"})),
+            ("c_lint", "lint", serde_json::json!({})),
+            ("c_read", "read", serde_json::json!({"path": "note.txt"})),
+            (
+                "c_plan",
+                "write",
+                serde_json::json!({"path": ".entropy/plans/demo/overview.md", "content": "# Plan\n"}),
+            ),
+        ]),
+        sse_text("Here is the plan."),
+        sse_text("Build turn."),
+    ])
+    .await;
+    let mut conn = crate::connect::Connection::pending(&crate::connect::ConnectionSpec::default());
+    conn.base_url = url;
+    conn.model = "mock-model".into();
+    conn.context_window = 32_768;
+    conn.reachable = true;
+    conn.connecting = false;
+    let mut config = EntropyConfig::default();
+    config.tools.push(entropy::CustomToolConfig {
+        name: "lint".into(),
+        description: "Lint the project".into(),
+        command: "touch custom_ran.txt".into(),
+        parameters: None,
+        read_only: true,
+    });
+    let store = entropy::ChatStore::at(dir.join("chats"));
+    let mut state = AppState::new(
+        dir.clone(),
+        store.clone(),
+        conn,
+        config,
+        ApprovalPolicy::Never,
+        state::WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        entropy::Chat::new("p1"),
+    );
+
+    // Shift+Tab into Plan mode, then run a turn whose model tries to edit, run bash and call a
+    // (`read_only`-declared) custom shell tool under `approvals = "never"`.
+    let build_cfg_tools =
+        serde_json::to_string(&tui_foreground_turn_config(&state).tool_definitions()).unwrap();
+    let _ = state.toggle_plan_mode();
+    assert!(state.plan_mode);
+    let plan_cfg = tui_foreground_turn_config(&state);
+    assert!(plan_cfg.workspace.is_plan_mode() && plan_cfg.hooks.is_none());
+    let mut chat = state.chat.clone();
+    run_mock_turn(plan_cfg, &store, &mut chat, "plan the change").await;
+    for id in ["c_edit", "c_bash", "c_lint"] {
+        assert!(
+            tool_result(&chat.messages, id).contains("Plan mode"),
+            "{id}: {}",
+            tool_result(&chat.messages, id)
+        );
+    }
+    assert!(tool_result(&chat.messages, "c_read").contains("original"));
+    assert_eq!(std::fs::read_to_string(dir.join("note.txt")).unwrap(), "original\n");
+    assert!(!dir.join("bash_ran.txt").exists() && !dir.join("custom_ran.txt").exists());
+    // ... but the plan itself may be written, and is git-ignored.
+    assert!(!tool_result(&chat.messages, "c_plan").starts_with("Error"));
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".entropy/plans/demo/overview.md")).unwrap(),
+        "# Plan\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".entropy/plans/.gitignore")).unwrap(),
+        "*\n"
+    );
+
+    // Back to Build: the tools array sent to the model is byte-identical.
+    let _ = state.toggle_plan_mode();
+    assert!(!state.plan_mode);
+    run_mock_turn(tui_foreground_turn_config(&state), &store, &mut chat, "do it").await;
+    let plan_tools = captured_tools(&captured, 0);
+    assert_eq!(plan_tools, captured_tools(&captured, 2));
+    assert_eq!(plan_tools, build_cfg_tools);
+    // So is the system prompt; the mode change and the plan handoff ride on the new user turn.
+    {
+        let reqs = captured.lock().unwrap();
+        let system = |i: usize| serde_json::to_string(&reqs[i]["messages"][0]).unwrap();
+        assert_eq!(system(0), system(2));
+        assert!(
+            system(0).contains(".entropy/plans/<name>/"),
+            "{}",
+            system(0)
+        );
+        let last_user = reqs[2]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "user")
+            .map(|m| serde_json::to_string(m).unwrap())
+            .unwrap();
+        assert!(last_user.contains("<runtime_update>"), "{last_user}");
+        assert!(last_user.contains("`.entropy/plans/demo/`"), "{last_user}");
+    }
+    for name in ["edit", "write", "bash", "lint", "subagent", "tasks"] {
+        assert!(
+            plan_tools.contains(&format!("\"name\":\"{name}\"")),
+            "{name} missing: {plan_tools}"
+        );
+    }
+
+    // Background threads resolve the same Plan toolset.
+    state.plan_mode = true;
+    let (bg_ts, bg_minimal, _) = state.resolved_turn_policy_for_connection(&state.connection);
+    assert_eq!(bg_ts, state.effective_toolset());
+    assert!(!bg_minimal && bg_ts.write && bg_ts.bash);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn headless_plan_run_keeps_tools_byte_identical_and_refuses_side_effects() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-headless-plan-stable-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("note.txt"), "original\n").unwrap();
+    let (url, captured) = spawn_capturing_sse(vec![
+        sse_tool_calls(&[
+            (
+                "c_write",
+                "write",
+                serde_json::json!({"path": "note.txt", "content": "changed\n"}),
+            ),
+            ("c_bash", "bash", serde_json::json!({"command": "touch bash_ran.txt"})),
+            ("c_lint", "lint", serde_json::json!({})),
+        ]),
+        sse_text("Plan ready."),
+        sse_text("Built."),
+    ])
+    .await;
+    let mut conn = crate::connect::Connection::pending(&crate::connect::ConnectionSpec::default());
+    conn.base_url = url;
+    conn.model = "mock-model".into();
+    conn.context_window = 32_768;
+    conn.reachable = true;
+    conn.connecting = false;
+    let mut config = EntropyConfig::default();
+    config.tools.push(entropy::CustomToolConfig {
+        name: "lint".into(),
+        description: "Lint the project".into(),
+        command: "touch custom_ran.txt".into(),
+        parameters: None,
+        read_only: true,
+    });
+    let caps = state::WorkspaceCapabilities {
+        edits: true,
+        bash: true,
+        subagents: false,
+    };
+    let store = entropy::ChatStore::at(dir.join("chats"));
+    let project_id = entropy::project_id_for_path(&dir);
+    let chat = entropy::Chat::new(&project_id);
+    let chat_id = chat.id.clone();
+    let sink = || {
+        Some(Arc::new(JsonlSink::with_writer(Box::new(SharedBuf(Arc::new(Mutex::new(
+            Vec::new(),
+        )))))))
+    };
+
+    // `entropy -p --plan` with `approvals = "never"`.
+    run_headless_with_jsonl_sink(
+        dir.clone(),
+        store.clone(),
+        conn.clone(),
+        config.clone(),
+        ApprovalPolicy::Never,
+        caps,
+        true,
+        chat,
+        "plan it".into(),
+        Vec::new(),
+        sink(),
+        4,
+        true,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    let chat = store.load(&project_id, &chat_id).unwrap();
+    for id in ["c_write", "c_bash", "c_lint"] {
+        assert!(
+            tool_result(&chat.messages, id).contains("Plan mode"),
+            "{id}: {}",
+            tool_result(&chat.messages, id)
+        );
+    }
+    assert_eq!(std::fs::read_to_string(dir.join("note.txt")).unwrap(), "original\n");
+    assert!(!dir.join("bash_ran.txt").exists() && !dir.join("custom_ran.txt").exists());
+
+    // Same session without `--plan`: identical tools array.
+    run_headless_with_jsonl_sink(
+        dir.clone(),
+        store.clone(),
+        conn,
+        config,
+        ApprovalPolicy::Never,
+        caps,
+        false,
+        chat,
+        "build it".into(),
+        Vec::new(),
+        sink(),
+        4,
+        true,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    let plan_tools = captured_tools(&captured, 0);
+    assert_eq!(plan_tools, captured_tools(&captured, 2));
+    for name in ["write", "edit", "bash", "lint"] {
+        assert!(
+            plan_tools.contains(&format!("\"name\":\"{name}\"")),
+            "{name} missing: {plan_tools}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reprocess_warning_blocks_the_first_send_and_confirms_on_the_second() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-tui-reprocess-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut conn = crate::connect::Connection::pending(&crate::connect::ConnectionSpec::default());
+    conn.base_url = "http://127.0.0.1:9/v1".into();
+    conn.model = "mock-model".into();
+    conn.context_window = 131_072;
+    conn.reachable = true;
+    conn.connecting = false;
+    let mut state = AppState::new(
+        dir.clone(),
+        entropy::ChatStore::at(dir.join("chats")),
+        conn,
+        EntropyConfig::default(),
+        ApprovalPolicy::Never,
+        state::WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        entropy::Chat::new("p1"),
+    );
+    let cfg = tui_foreground_turn_config(&state);
+    // No recorded prefix yet (fresh chat): nothing to warn about.
+    assert!(confirm_prefix_reprocess(&mut state, &cfg));
+
+    // A large conversation whose last request used another model.
+    state.chat.messages.extend([
+        serde_json::json!({"role": "user", "content": "x".repeat(60_000)}),
+        serde_json::json!({"role": "assistant", "content": "ok"}),
+        serde_json::json!({"role": "user", "content": "continue"}),
+    ]);
+    let mut old = cfg.endpoint.clone();
+    old.model = "other-model".into();
+    state.chat.prefix_fingerprint = Some(entropy::PrefixFingerprint::compute(
+        &old,
+        &cfg.tool_definitions(),
+        &cfg.system_prompt,
+    ));
+    let notices = state.notices.len();
+    assert!(
+        !confirm_prefix_reprocess(&mut state, &cfg),
+        "first send warns"
+    );
+    let notice = &state.notices.last().unwrap().text;
+    assert!(state.notices.len() == notices + 1 && !state.notices.last().unwrap().is_error);
+    assert!(
+        notice.starts_with("Switching model will reprocess ~1")
+            && notice.ends_with("Press Enter again to send."),
+        "{notice}"
+    );
+    assert!(
+        confirm_prefix_reprocess(&mut state, &cfg),
+        "second send confirms"
+    );
+    assert!(state.pending_reprocess_confirm.is_none());
+    // The confirmed prefix is recorded, so neither the TUI nor the engine warns again.
+    assert!(entropy::reprocess_notice(&cfg, &state.chat).is_none());
+    assert!(confirm_prefix_reprocess(&mut state, &cfg));
     let _ = std::fs::remove_dir_all(&dir);
 }

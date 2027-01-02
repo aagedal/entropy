@@ -597,6 +597,64 @@ pub fn append_project_memory(workspace_root: &Path, note: &str) -> anyhow::Resul
     Ok((path, true))
 }
 
+/// Returns the existing `.entropy/MEMORY.md` bullet that `note` would supersede (same subject
+/// with a changed value, or an explicit update cue), if there is exactly one confident match.
+/// See [`crate::memory_supersede::find_superseded_line`].
+pub fn project_memory_replacement(
+    workspace_root: &Path,
+    note: &str,
+) -> anyhow::Result<Option<crate::memory_supersede::MemoryReplacement>> {
+    let path = validate_memory_write_path(workspace_root)?;
+    let existing = read_existing_project_memory_for_write(&path)?;
+    Ok(crate::memory_supersede::find_superseded_line(&existing, note))
+}
+
+/// Replaces 1-based `line` of `.entropy/MEMORY.md` with the bullet `- note`, in place.
+///
+/// Refuses (without writing) when that line no longer holds the bullet `expected_old`, so a
+/// replacement approved against an older view of the file never clobbers a different note.
+pub fn replace_project_memory_line(
+    workspace_root: &Path,
+    line: usize,
+    expected_old: &str,
+    note: &str,
+) -> anyhow::Result<PathBuf> {
+    let cleaned = normalize_memory_bullet(note);
+    anyhow::ensure!(!cleaned.is_empty(), "memory note cannot be empty");
+    let path = validate_memory_write_path(workspace_root)?;
+    let existing = read_existing_project_memory_for_write(&path)?;
+    let mut segments: Vec<&str> = existing.split_inclusive('\n').collect();
+    let current = line
+        .checked_sub(1)
+        .and_then(|i| segments.get(i))
+        .map(|seg| seg.trim_end_matches(['\n', '\r']))
+        .filter(|seg| {
+            let t = seg.trim_start();
+            (t.starts_with("- ") || t.starts_with("* ") || t.starts_with("• "))
+                && normalize_memory_bullet(seg) == normalize_memory_bullet(expected_old)
+        });
+    anyhow::ensure!(
+        current.is_some(),
+        "`{PROJECT_MEMORY_FILE}` changed: line {line} no longer reads \"{expected_old}\""
+    );
+    let needle = cleaned.to_ascii_lowercase();
+    if segments.iter().enumerate().any(|(i, seg)| {
+        i != line - 1 && normalize_memory_bullet(seg).to_ascii_lowercase() == needle
+    }) {
+        anyhow::bail!("an identical memory note already exists");
+    }
+    let eol = &segments[line - 1][segments[line - 1].trim_end_matches(['\n', '\r']).len()..];
+    let replacement = format!("- {cleaned}{eol}");
+    segments[line - 1] = &replacement;
+    let updated = segments.concat();
+    anyhow::ensure!(
+        updated.chars().count() <= MAX_MEMORY_CHARS,
+        "project memory budget exceeded ({MAX_MEMORY_CHARS} chars); edit or remove older notes before adding more"
+    );
+    atomic_write_project_memory(&path, &updated)?;
+    Ok(path)
+}
+
 /// Removes `.entropy/MEMORY.md` if present. Returns `true` when a file was deleted.
 pub fn clear_project_memory(workspace_root: &Path) -> anyhow::Result<bool> {
     let path = validate_memory_write_path(workspace_root)?;
@@ -614,6 +672,10 @@ pub struct LearnMemoryResult {
     pub added: Vec<String>,
     pub skipped_duplicates: usize,
     pub skipped_over_cap: usize,
+    /// Learned bullets that would supersede an existing `MEMORY.md` line (see
+    /// [`crate::memory_supersede`]). They are *not* written; callers stage them for explicit
+    /// review (e.g. [`crate::PendingReviewQueue::push_memory_update`]).
+    pub superseding: Vec<(String, crate::memory_supersede::MemoryReplacement)>,
     /// Estimated token usage of the distillation request, for spending-cap accounting.
     pub usage: Option<crate::engine::TokenUsage>,
 }
@@ -695,6 +757,7 @@ pub fn append_project_memory_bullets_capped(
             added,
             skipped_duplicates,
             skipped_over_cap,
+            superseding: Vec::new(),
             usage: None,
         });
     }
@@ -747,12 +810,40 @@ pub fn append_project_memory_bullets_capped(
         added,
         skipped_duplicates,
         skipped_over_cap,
+        superseding: Vec::new(),
         usage: None,
     })
 }
 
+/// Like [`append_project_memory_bullets_capped`], but bullets that would supersede an existing
+/// `.entropy/MEMORY.md` line are held back in [`LearnMemoryResult::superseding`] instead of
+/// being appended, so the caller can offer them as "replace line N" for explicit approval.
+pub fn save_learned_memory_bullets(
+    workspace_root: &Path,
+    bullets: &[String],
+) -> anyhow::Result<LearnMemoryResult> {
+    let path = validate_memory_write_path(workspace_root)?;
+    let existing = read_existing_project_memory_for_write(&path)?;
+    let mut superseding = Vec::new();
+    let mut plain = Vec::new();
+    for raw in bullets {
+        let cleaned = normalize_memory_bullet(raw);
+        if cleaned.is_empty() {
+            continue;
+        }
+        match crate::memory_supersede::find_superseded_line(&existing, &cleaned) {
+            Some(r) => superseding.push((cleaned, r)),
+            None => plain.push(cleaned),
+        }
+    }
+    let mut res = append_project_memory_bullets_capped(workspace_root, &plain)?;
+    res.superseding = superseding;
+    Ok(res)
+}
+
 /// Distills durable, project-specific lessons from the current conversation into `.entropy/MEMORY.md`
-/// within [`MAX_MEMORY_CHARS`].
+/// within [`MAX_MEMORY_CHARS`]. Lessons that update an existing bullet are returned in
+/// [`LearnMemoryResult::superseding`] rather than written (see [`save_learned_memory_bullets`]).
 pub async fn distill_project_memory(
     endpoint: &crate::engine::ModelEndpoint,
     chat: &crate::chat::Chat,
@@ -857,15 +948,13 @@ pub async fn distill_project_memory_with_masker(
         .map(|b| effective_masker.mask(&b).into_owned())
         .collect();
     let root_for_save = workspace_root.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        append_project_memory_bullets_capped(&root_for_save, &bullets)
-    })
-    .await
-    .map_err(|e| anyhow::anyhow!("project memory save task failed: {e}"))?
-    .map(|mut res| {
-        res.usage = Some(usage);
-        res
-    })
+    tokio::task::spawn_blocking(move || save_learned_memory_bullets(&root_for_save, &bullets))
+        .await
+        .map_err(|e| anyhow::anyhow!("project memory save task failed: {e}"))?
+        .map(|mut res| {
+            res.usage = Some(usage);
+            res
+        })
 }
 
 /// Configuration for building the harness system prompt.
@@ -925,7 +1014,14 @@ pub struct PromptConfig {
     /// Workspace path boundary rules (`[permissions] hidden_paths` / `write_protected_paths`)
     /// enforced when reading workspace instruction, override, and project memory files.
     pub path_rules: crate::path_rules::PathBoundaryRules,
+    /// Plan mode with `write`/`edit` available: the read-only line says plans may be written to
+    /// `.entropy/plans/<name>/` (the only writes Plan mode allows; see [`crate::plans`]).
+    pub plan_files: bool,
 }
+
+/// Clause appended to the read-only / Plan-mode line when [`PromptConfig::plan_files`] is set.
+const PLAN_FILES_CLAUSE: &str =
+    " except plan markdown in `.entropy/plans/<name>/` (overview.md, optional parts)";
 
 impl PromptConfig {
     pub fn new(project_name: impl Into<String>, main_folder: PathBuf) -> Self {
@@ -956,6 +1052,7 @@ impl PromptConfig {
             global_memory_override: None,
             extra_instructions: None,
             path_rules: crate::path_rules::PathBoundaryRules::default(),
+            plan_files: false,
         }
     }
 
@@ -1149,7 +1246,12 @@ pub fn build_breakdown(cfg: &PromptConfig) -> PromptBreakdown {
     let eff_commands = cfg.commands && cfg.toolset.is_none_or(|t| t.bash);
     if !chat_only {
         if !eff_edits && !eff_commands {
-            prompt.push_str("This session is read-only (Plan mode): file edits and shell commands are disabled; suggest changes instead.\n");
+            let plan_files = if cfg.plan_files {
+                PLAN_FILES_CLAUSE
+            } else {
+                ""
+            };
+            prompt.push_str(&format!("This session is read-only (Plan mode): file edits and shell commands are disabled{plan_files}; suggest changes instead.\n"));
         } else if !eff_edits && !effective_minimal {
             prompt.push_str("This project is read-only: suggest changes instead of editing files.\n");
         }
@@ -1451,9 +1553,14 @@ fn append_override_guards(
         return;
     }
     if !eff_edits && !eff_commands {
-        prompt.push_str(
-            "\nRead-only / Plan mode: file edits and shell commands are disabled; inspect code and suggest changes instead.\n",
-        );
+        let plan_files = if cfg.plan_files {
+            PLAN_FILES_CLAUSE
+        } else {
+            ""
+        };
+        prompt.push_str(&format!(
+            "\nRead-only / Plan mode: file edits and shell commands are disabled{plan_files}; inspect code and suggest changes instead.\n",
+        ));
     } else if !eff_edits {
         prompt.push_str("\nThis project is read-only: suggest changes instead of editing files.\n");
     }
@@ -2380,6 +2487,23 @@ mod tests {
         assert!(delta.contains("<runtime_update>"));
         assert!(delta.contains("read-only (Plan mode)"), "{delta}");
         assert!(delta.len() < 1_000, "delta should stay compact: {}", delta.len());
+        assert!(!delta.contains(".entropy/plans"), "{delta}");
+
+        // With `write`/`edit` available, the same one-line Plan-mode text names the plans dir.
+        plan_cfg.plan_files = true;
+        let plan_files_prompt = build(&plan_cfg);
+        let delta = compute_prompt_delta(&build_prompt, &plan_files_prompt).unwrap();
+        let line = delta
+            .lines()
+            .find(|l| l.contains("read-only (Plan mode)"))
+            .expect("plan line");
+        assert!(line.contains("`.entropy/plans/<name>/`"), "{line}");
+        assert!(line.len() < 200, "keep the Plan-mode line short: {line}");
+        assert_eq!(
+            plan_files_prompt.len() - plan_prompt.len(),
+            PLAN_FILES_CLAUSE.len(),
+            "plan files add exactly one clause"
+        );
 
         // Wholesale prompt replacement (>60% changed) returns None to trigger a clean refresh.
         let minimal = "Minimal bash-only mode. Workspace: /tmp/demo.";
