@@ -23,6 +23,7 @@ use super::{
     ApprovalPolicy, CONTINUE_CUT_THOUGHT, CONTINUE_TRUNCATED, CONTINUE_TRUNCATED_EMPTY, DECLINED,
     DELTA_EVERY, DoomLoopGuard, EventSink, HEADLESS_DECLINED, HarnessEvent,
     INTENT_WITHOUT_ACTION_NUDGE, LOOP_BREAKER_SUMMARY_PROMPT, MALFORMED_TOOL_CALL_NUDGE, NOT_RUN, SKIPPED_STEERED,
+    TOOLS_OFF_RETRY_PROMPT,
     SessionManager, ToolCall, TurnConfig, TurnMetrics, contains_unparsed_tool_call,
     is_short_intent_without_action, offered_tool_names,
 };
@@ -1008,6 +1009,8 @@ async fn run_turn_inner(
     // message is only the fallback when that round fails.
     let mut loop_breaker_pending: Option<String> = None;
     let mut loop_breaker_used = false;
+    // One retry when a tools-off reply is just a tool call written as text.
+    let mut tools_off_retry_used = false;
     const MAX_INTENT_NUDGES: usize = 1;
     const MAX_MALFORMED_TOOL_NUDGES: usize = 2;
     const MAX_STOP_HOOK_RETRIES: usize = 2;
@@ -2057,11 +2060,53 @@ async fn run_turn_inner(
         let llm_ms = llm_started.elapsed().as_millis() as u64;
         metrics_guard.llm_ms += llm_ms;
         metrics_guard.steps += 1;
-        if let Some(canned) = &breaker_round {
+        if tools_off {
             // Servers that ignore `tool_choice: none` may still emit calls; never run them here.
             reply.calls.clear();
+            // Local models often keep writing their next tool call as text (Qwen XML, `<tool_call>`)
+            // when tool calling is off. That is not a summary: drop the reply and ask once, plainly.
+            let offered = offered_tool_names(&tools);
+            if contains_unparsed_tool_call(&reply.content, &offered) {
+                if !tools_off_retry_used && !*stopped.borrow() {
+                    tools_off_retry_used = true;
+                    sink.emit(HarnessEvent::Notice {
+                        chat: chat.id.clone(),
+                        text: "Model tried to call a tool with tools off; asking for a plain-text summary…"
+                            .to_string(),
+                    });
+                    append_and_save(
+                        sessions,
+                        sink.as_ref(),
+                        &cfg.store,
+                        chat,
+                        json!({ "role": "user", "content": TOOLS_OFF_RETRY_PROMPT }),
+                    )
+                    .await?;
+                    if wire == crate::WireProtocol::OpenAiCompletions {
+                        recovery.last_reported_prompt_tokens = None;
+                    }
+                    if next_step >= effective_max_steps {
+                        effective_max_steps = effective_max_steps.saturating_add(1);
+                    }
+                    // Keep the retry tools-off: the breaker keeps its canned fallback, and the final
+                    // step stays final because the budget was only extended by one.
+                    loop_breaker_pending = breaker_round.clone();
+                    continue;
+                }
+                let (cleaned, _) = crate::wire::extract_text_tool_calls(&reply.content, &tools);
+                reply.content = if contains_unparsed_tool_call(&cleaned, &offered) {
+                    String::new()
+                } else {
+                    cleaned
+                };
+            }
             if reply.content.trim().is_empty() {
-                reply.content = canned.clone();
+                reply.content = match &breaker_round {
+                    Some(canned) => canned.clone(),
+                    None => format!(
+                        "Stopped at the step limit ({effective_max_steps} steps) before finishing; send a message or `/continue` to resume."
+                    ),
+                };
             }
         }
         metrics_guard.tool_calls += reply.calls.len();

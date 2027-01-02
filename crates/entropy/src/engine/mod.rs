@@ -73,6 +73,10 @@ pub(super) const LOOP_BREAKER_SUMMARY_PROMPT: &str =
     "Your tool calls keep looping or failing, so tools are disabled for this reply. Summarize what you completed, what is blocking you, and what guidance you need to continue.";
 
 
+/// Sent when a tools-off reply (final step or loop breaker) was a tool call written as text.
+pub(super) const TOOLS_OFF_RETRY_PROMPT: &str =
+    "Tools are disabled for this reply, so that tool call was not run. Do not write tool calls. In plain text, summarize what you completed, what remains, and the next steps.";
+
 /// When the harness asks the user before running a tool call.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ApprovalPolicy {

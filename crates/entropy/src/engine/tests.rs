@@ -5911,6 +5911,51 @@ async fn final_step_disables_tool_calls_so_the_model_summarizes() {
 }
 
 #[tokio::test]
+async fn final_step_text_tool_call_is_retried_once_for_a_plain_summary() {
+    let dir = fresh_dir("final-step-text-call");
+    let text_call = "Let me fix it:\n\n<tool_call>\n<function=edit>\n<parameter=path>\nnote.txt\n</parameter>\n</function>\n</tool_call>";
+    let responses = vec![
+        sse_call("r0", "read", &json!({"path": "note.txt"})),
+        sse_call("r1", "bash", &json!({"command": "echo one"})),
+        sse_call("r2", "bash", &json!({"command": "echo two"})),
+        sse_text(text_call),
+        sse_text("Done: read note.txt. Remaining: apply the fix to note.txt next."),
+    ];
+    let (chat, bodies, res) = run_mock_turn(&dir, responses, 4).await;
+    res.expect("retry ends the turn cleanly");
+    assert_eq!(bodies.len(), 5);
+    assert_eq!(bodies[3]["tool_choice"], json!("none"));
+    assert_eq!(bodies[4]["tool_choice"], json!("none"));
+    assert_eq!(bodies[4]["tools"], bodies[3]["tools"]);
+    assert!(chat.messages.iter().all(|m| !m["content"].as_str().unwrap_or("").contains("<tool_call>")));
+    assert!(chat.messages.iter().any(|m| m["content"].as_str() == Some(TOOLS_OFF_RETRY_PROMPT)));
+    assert_eq!(
+        chat.messages.last().unwrap()["content"].as_str(),
+        Some("Done: read note.txt. Remaining: apply the fix to note.txt next.")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn final_step_repeated_text_tool_call_falls_back_to_a_stop_message() {
+    let dir = fresh_dir("final-step-text-call-twice");
+    let text_call = "<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>";
+    let responses = vec![
+        sse_call("r0", "read", &json!({"path": "note.txt"})),
+        sse_call("r1", "bash", &json!({"command": "echo one"})),
+        sse_call("r2", "bash", &json!({"command": "echo two"})),
+        sse_text(text_call),
+        sse_text(text_call),
+    ];
+    let (chat, bodies, res) = run_mock_turn(&dir, responses, 4).await;
+    res.expect("fallback ends the turn cleanly");
+    assert_eq!(bodies.len(), 5, "only one retry");
+    let last = chat.messages.last().unwrap()["content"].as_str().unwrap().to_string();
+    assert!(last.starts_with("Stopped at the step limit"), "{last}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn continue_reconciles_interrupted_write_as_applied_or_not_applied() {
     let dir = fresh_dir("interrupted-edit");
     std::fs::write(dir.join("a.txt"), "old\n").unwrap();
