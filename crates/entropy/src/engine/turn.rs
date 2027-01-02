@@ -2099,6 +2099,18 @@ async fn run_turn_inner(
                 } else {
                     cleaned
                 };
+                // What is left is usually "Let me fix X:", so say plainly that the run stopped.
+                let stop = match &breaker_round {
+                    Some(canned) => canned.clone(),
+                    None => format!(
+                        "Stopped at the step limit ({effective_max_steps} steps) before finishing; send a message or `/continue` to resume."
+                    ),
+                };
+                reply.content = if reply.content.trim().is_empty() {
+                    stop
+                } else {
+                    format!("{}\n\n{stop}", reply.content.trim_end())
+                };
             }
             if reply.content.trim().is_empty() {
                 reply.content = match &breaker_round {

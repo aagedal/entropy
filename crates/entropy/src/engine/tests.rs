@@ -5945,13 +5945,14 @@ async fn final_step_repeated_text_tool_call_falls_back_to_a_stop_message() {
         sse_call("r1", "bash", &json!({"command": "echo one"})),
         sse_call("r2", "bash", &json!({"command": "echo two"})),
         sse_text(text_call),
-        sse_text(text_call),
+        sse_text(&format!("Let me list the files:\n\n{text_call}")),
     ];
     let (chat, bodies, res) = run_mock_turn(&dir, responses, 4).await;
     res.expect("fallback ends the turn cleanly");
     assert_eq!(bodies.len(), 5, "only one retry");
     let last = chat.messages.last().unwrap()["content"].as_str().unwrap().to_string();
-    assert!(last.starts_with("Stopped at the step limit"), "{last}");
+    assert!(last.starts_with("Let me list the files:\n\nStopped at the step limit"), "{last}");
+    assert!(!last.contains("<tool_call>"), "{last}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
