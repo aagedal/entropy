@@ -5454,6 +5454,30 @@ async fn plan_mode_keeps_tool_list_stable_and_refuses_mutations() {
     std::fs::remove_dir_all(root).ok();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn plan_mode_accepts_absolute_plan_path_spelled_through_a_symlink() {
+    // macOS temp dirs live under `/var` → `/private/var`; the stored main folder is canonical.
+    let (root, _) = workspace("planfiles-symlink");
+    let main = root.join("app");
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(&main, &alias).unwrap();
+    let folders = [WorkspaceFolder {
+        path: main.clone(),
+        writable: true,
+    }];
+    let plan = Workspace::new(&folders, None, true)
+        .unwrap()
+        .with_plan_mode(true);
+    let via_alias = alias.join(".entropy/plans/x/overview.md");
+    let res = run(&plan, "write", json!({"path": via_alias, "content": "plan\n"})).await;
+    assert!(!res.starts_with("Error"), "{res}");
+    assert!(main.join(".entropy/plans/x/overview.md").exists());
+    let outside = alias.join("src/lib.rs");
+    let res = run(&plan, "write", json!({"path": outside, "content": "x\n"})).await;
+    assert!(res.starts_with("Error"), "{res}");
+}
+
 #[tokio::test]
 async fn plan_mode_writes_only_plan_files_and_ignores_them_in_git() {
     let (root, _) = workspace("planfiles");

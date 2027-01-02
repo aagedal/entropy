@@ -36,9 +36,17 @@ impl PathResolver {
             return false;
         }
         let lexical = crate::path_rules::lexical_normalize(&self.join_unmapped(raw));
-        lexical
-            .strip_prefix(self.main())
-            .is_ok_and(|rel| crate::plans::plan_file_parts(rel).is_some())
+        let main_plain = crate::fs_util::strip_windows_verbatim_prefix(self.main().to_path_buf());
+        let is_plan = |p: &Path| {
+            [self.main(), main_plain.as_path()].iter().any(|root| {
+                p.strip_prefix(root)
+                    .is_ok_and(|rel| crate::plans::plan_file_parts(rel).is_some())
+            })
+        };
+        // The main folder is stored canonical; an absolute path may spell it differently
+        // (macOS `/var` → `/private/var`, Windows 8.3 short names or `\\?\`), so also compare
+        // after canonicalizing the deepest existing ancestor. `resolve` re-checks the real path.
+        is_plan(&lexical) || canonical_existing_prefix(&lexical).is_some_and(|p| is_plan(&p))
     }
 
     fn roots(&self) -> Vec<PathBuf> {
@@ -327,6 +335,26 @@ impl PathResolver {
 /// `diff.external`, textconv/filter drivers, `gpg.program`, `include.path`, ...), and hooks run
 /// on the user's next commit, so letting a file tool write here would turn an unprompted edit
 /// into unprompted code execution. Compared case-insensitively for case-insensitive filesystems.
+/// Canonicalizes the deepest existing ancestor of `path` and re-appends the rest (which may not
+/// exist yet), with any Windows verbatim prefix stripped. `None` when no ancestor resolves.
+fn canonical_existing_prefix(path: &Path) -> Option<PathBuf> {
+    let mut base = path.to_path_buf();
+    let mut tail = Vec::new();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(&base) {
+            let mut out = crate::fs_util::strip_windows_verbatim_prefix(canon);
+            for part in tail.iter().rev() {
+                out.push(part);
+            }
+            return Some(out);
+        }
+        tail.push(base.file_name()?.to_os_string());
+        if !base.pop() {
+            return None;
+        }
+    }
+}
+
 fn is_inside_git_metadata(path: &Path, folder: &Path) -> bool {
     path.strip_prefix(folder).is_ok_and(|rel| {
         rel.components().any(|c| {
