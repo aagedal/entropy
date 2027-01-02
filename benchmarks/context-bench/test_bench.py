@@ -2239,6 +2239,7 @@ class TargetedSuiteTests(unittest.TestCase):
         ):
             self.assertFalse(targeted_tasks.detect_pass_claim(text)[0], text)
 
+    @unittest.skipIf(sys.platform == "win32", "fake entropy is a shebang script, not a Windows executable")
     def test_run_targeted_multi_turn_plan_then_continue_with_fake_entropy(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
