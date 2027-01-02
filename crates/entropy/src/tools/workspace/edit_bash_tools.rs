@@ -1882,6 +1882,10 @@ impl Workspace {
         self.flush_finished_bg_git_snapshots().await;
 
         let raw_command = str_arg(args, "command")?;
+        // `cmd &` would be killed with the foreground process group when the call returns, so
+        // run it as a tracked background job instead (kept alive, finish notice, `bg=output:`).
+        let ampersand_bg = strip_trailing_background_ampersand(raw_command);
+        let raw_command = ampersand_bg.as_deref().unwrap_or(raw_command);
         let effective_command: String = if let Some(raw_cwd) = args
             .get("cwd")
             .and_then(Value::as_str)
@@ -1938,7 +1942,7 @@ impl Workspace {
         if *cancel.borrow() {
             return Err("command cancelled.".into());
         }
-        if args.get("background").and_then(Value::as_bool).unwrap_or(false) {
+        if ampersand_bg.is_some() || args.get("background").and_then(Value::as_bool).unwrap_or(false) {
             let (bg_id, msg) = match self
                 .background_processes
                 .start_with_id_cancellable(runner.as_ref(), &effective_command, cancel.clone())
@@ -1959,6 +1963,9 @@ impl Workspace {
                 }
             }
             self.refresh_tracked_if_bg_finished().await;
+            if ampersand_bg.is_some() {
+                return Ok(format!("{msg}\n(trailing `&` → ran as background job {bg_id}; you'll be told when it finishes)"));
+            }
             return Ok(msg);
         }
         let explicit_timeout = args.get("timeout").and_then(Value::as_u64);
@@ -2286,5 +2293,90 @@ pub(super) async fn exec_post_edit_cmd(
             }
         }
         Err(err) => Some(format!("\n\n[Post-edit check error: {err}]")),
+    }
+}
+
+/// Returns the command without its trailing background `&` when the whole command is one job
+/// sent to the background (`cmd args &`, `cd dir && nohup cmd > log 2>&1 &`, `a | b &`).
+/// Returns `None` for a trailing `&&`, escaped or quoted `&`, redirections like `2>&`, multi-line
+/// scripts, subshells, and commands with another bare `&` or a `;` before the end, where only part
+/// of the command would be backgrounded (those keep normal shell semantics).
+#[cfg(not(windows))]
+pub(crate) fn strip_trailing_background_ampersand(command: &str) -> Option<String> {
+    let trimmed = command.trim_end();
+    if trimmed.contains('\n') || !trimmed.ends_with('&') {
+        return None;
+    }
+    let body = &trimmed[..trimmed.len() - 1];
+    if body.ends_with('&') || body.ends_with('>') || body.ends_with('\\') || body.trim().is_empty() {
+        return None;
+    }
+    let (mut in_single, mut in_double, mut escaped) = (false, false, false);
+    let bytes = body.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match b {
+            b'\\' if !in_single => escaped = true,
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            // `;` would background only the last command; `a && b &`, `a || b &` and `a | b &`
+            // background the whole list or pipeline, which one background job matches.
+            b';' if !in_single && !in_double => return None,
+            b'&' if !in_single && !in_double => {
+                let redirect = i > 0 && matches!(bytes[i - 1], b'>' | b'<');
+                let and_list = bytes.get(i + 1) == Some(&b'&') || (i > 0 && bytes[i - 1] == b'&');
+                if !redirect && !and_list {
+                    return None;
+                }
+            }
+            b'`' | b'(' | b')' | b'{' | b'}' if !in_single && !in_double => return None,
+            _ => {}
+        }
+    }
+    if in_single || in_double || escaped {
+        return None;
+    }
+    Some(body.trim_end().to_string())
+}
+
+#[cfg(windows)]
+pub(crate) fn strip_trailing_background_ampersand(_command: &str) -> Option<String> {
+    None
+}
+
+#[cfg(all(test, not(windows)))]
+mod ampersand_tests {
+    use super::strip_trailing_background_ampersand as strip;
+
+    #[test]
+    fn strips_single_backgrounded_job() {
+        assert_eq!(strip("./run_slow_tests.sh > /tmp/out.log 2>&1 &").as_deref(), Some("./run_slow_tests.sh > /tmp/out.log 2>&1"));
+        assert_eq!(strip("nohup cargo test &  ").as_deref(), Some("nohup cargo test"));
+        assert_eq!(strip("echo 'a & b' &").as_deref(), Some("echo 'a & b'"));
+        assert_eq!(strip("cd /tmp/x && ./run.sh > /tmp/o.log 2>&1 &").as_deref(), Some("cd /tmp/x && ./run.sh > /tmp/o.log 2>&1"));
+        assert_eq!(strip("cat x | grep y &").as_deref(), Some("cat x | grep y"));
+        assert_eq!(strip("make || true &").as_deref(), Some("make || true"));
+    }
+
+    #[test]
+    fn leaves_other_shapes_alone() {
+        for cmd in [
+            "cargo build && cargo test",
+            "echo a &&",
+            "echo a \\&",
+            "echo 'unterminated &",
+            "a & b &",
+            "./run.sh & echo $!",
+            "sleep 1; ./run.sh &",
+            "(./run.sh) &",
+            "echo >&",
+            "&",
+            "printf 'a\nb' &\nwait",
+        ] {
+            assert_eq!(strip(cmd), None, "{cmd}");
+        }
     }
 }
