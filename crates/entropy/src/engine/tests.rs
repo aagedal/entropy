@@ -6228,3 +6228,180 @@ async fn plan_mode_keeps_tool_list_identical_and_refuses_side_effects_before_app
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn reprocess_notice_ignores_plan_toggle_and_flags_model_tool_and_prompt_rewrites() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-prefix-notice-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let folders = [crate::tools::WorkspaceFolder {
+        path: dir.clone(),
+        writable: true,
+    }];
+    let mut prompt_cfg = crate::prompt::PromptConfig::local("demo", dir.clone(), "bash");
+    prompt_cfg.include_global_memory = false;
+    let build_prompt = crate::prompt::build(&prompt_cfg);
+    prompt_cfg.edits = false;
+    prompt_cfg.commands = false;
+    prompt_cfg.plan_files = true;
+    let plan_prompt = crate::prompt::build(&prompt_cfg);
+    let make = |model: &str, plan: bool, toolset: Option<crate::tools::ToolSet>| {
+        let mut ws = Workspace::new(&folders, None, true).unwrap();
+        if let Some(ts) = toolset {
+            ws = ws.with_toolset(ts);
+        }
+        TurnConfig::new(
+            ChatStore::at(dir.join("chats")),
+            ModelEndpoint::new("http://127.0.0.1:9/v1", "", model, 32_768),
+            if plan {
+                plan_prompt.clone()
+            } else {
+                build_prompt.clone()
+            },
+            ws.with_plan_mode(plan),
+        )
+    };
+    let record = |cfg: &TurnConfig, chat: &mut Chat| {
+        let tools = cfg.tool_definitions();
+        let system = super::prefix::turn_system_prompt(cfg, chat);
+        let (fp, notice) = super::prefix::check_prefix(cfg, chat, &tools, &system);
+        chat.prefix_fingerprint = Some(fp);
+        (chat.sync_system_prompt_for_turn(&system), notice)
+    };
+
+    // Turn 1 (Build) on a large conversation records the prefix.
+    let mut chat = Chat::new("p1");
+    chat.messages
+        .push(json!({"role": "user", "content": "x".repeat(40_000)}));
+    let build = make("m1", false, None);
+    let (wire1, notice) = record(&build, &mut chat);
+    assert!(notice.is_none() && wire1 == build_prompt);
+    chat.messages
+        .push(json!({"role": "assistant", "content": "ok"}));
+    chat.messages
+        .push(json!({"role": "user", "content": "plan next"}));
+
+    // Plan <-> Build: same tools array and the same (frozen) system prompt, so no reprocess.
+    let plan = make("m1", true, None);
+    assert_eq!(
+        serde_json::to_string(&plan.tool_definitions()).unwrap(),
+        serde_json::to_string(&build.tool_definitions()).unwrap()
+    );
+    assert!(crate::reprocess_notice(&plan, &chat).is_none());
+    let (wire2, notice) = record(&plan, &mut chat);
+    assert!(notice.is_none());
+    assert_eq!(wire2, wire1, "system prompt prefix stays byte-identical");
+    let delta = chat.messages.last().unwrap()["entropy_runtime_delta"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        delta.contains("read-only (Plan mode)") && delta.contains(".entropy/plans"),
+        "{delta}"
+    );
+    chat.messages
+        .push(json!({"role": "assistant", "content": "planned"}));
+    chat.messages
+        .push(json!({"role": "user", "content": "build it"}));
+    assert!(crate::reprocess_notice(&build, &chat).is_none());
+
+    // Model switch, toolset change and a wholesale prompt rewrite all force a reprocess.
+    let notice = crate::reprocess_notice(&make("m2", false, None), &chat).expect("model switch");
+    assert_eq!(notice.change, crate::PrefixChange::Model);
+    assert!(
+        notice.tokens >= crate::REPROCESS_WARN_MIN_TOKENS,
+        "{}",
+        notice.tokens
+    );
+    let msg = notice.message();
+    assert!(
+        msg.starts_with("Switching model will reprocess ~1"),
+        "{msg}"
+    );
+    assert!(
+        msg.ends_with("k tokens of context (slow on local models)."),
+        "{msg}"
+    );
+    assert!(crate::is_reprocess_notice(&msg) && !crate::is_reprocess_notice("Compacted."));
+    let lean = crate::tools::ToolSet::from_preset(crate::tools::ToolPreset::Lean);
+    let notice = crate::reprocess_notice(&make("m1", false, Some(lean)), &chat).expect("tools");
+    assert_eq!(notice.change, crate::PrefixChange::Tools);
+    let mut rewritten = make("m1", false, None);
+    rewritten.system_prompt = "You are a pirate. Answer in rhymes only.".into();
+    let notice = crate::reprocess_notice(&rewritten, &chat).expect("prompt rewrite");
+    assert_eq!(notice.change, crate::PrefixChange::SystemPrompt);
+
+    // Small conversations reprocess quickly: no notice below the threshold.
+    let mut small = Chat::new("p1");
+    small
+        .messages
+        .push(json!({"role": "user", "content": "hi"}));
+    let _ = record(&build, &mut small);
+    small
+        .messages
+        .push(json!({"role": "assistant", "content": "hello"}));
+    small
+        .messages
+        .push(json!({"role": "user", "content": "again"}));
+    assert!(crate::reprocess_notice(&make("m2", false, None), &small).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn build_turn_after_plan_writes_names_the_plan_in_the_runtime_delta() {
+    let dir = std::env::temp_dir().join(format!("entropy-plan-handoff-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = std::fs::canonicalize(&dir).unwrap();
+    let folders = [crate::tools::WorkspaceFolder {
+        path: dir.clone(),
+        writable: true,
+    }];
+    let make = |plan: bool| {
+        TurnConfig::new(
+            ChatStore::at(dir.join("chats")),
+            ModelEndpoint::new("http://127.0.0.1:9/v1", "", "m", 32_768),
+            "You are Entropy.\nTools: read, write, edit.\nWorkspace: /repo.",
+            Workspace::new(&folders, None, true)
+                .unwrap()
+                .with_plan_mode(plan),
+        )
+    };
+    let mut chat = Chat::new("p1");
+    chat.messages
+        .push(json!({"role": "user", "content": "plan it"}));
+    let plan = make(true);
+    let sys = super::prefix::turn_system_prompt(&plan, &chat);
+    let frozen = chat.sync_system_prompt_for_turn(&sys);
+    chat.messages.push(json!({"role": "assistant", "content": "", "tool_calls": [{
+        "id": "w1", "type": "function", "function": {"name": "write",
+        "arguments": json!({"path": ".entropy/plans/cache/overview.md", "content": "# Plan"}).to_string()}
+    }]}));
+    chat.messages
+        .push(json!({"role": "tool", "tool_call_id": "w1", "content": "Wrote 1 line"}));
+    chat.messages
+        .push(json!({"role": "assistant", "content": "Plan written."}));
+    // Plan mode itself never adds the handoff line.
+    assert_eq!(super::prefix::turn_system_prompt(&plan, &chat), sys);
+
+    chat.messages
+        .push(json!({"role": "user", "content": "implement it"}));
+    let build = make(false);
+    let build_sys = super::prefix::turn_system_prompt(&build, &chat);
+    assert!(build_sys.contains("`.entropy/plans/cache/`"), "{build_sys}");
+    assert_eq!(chat.sync_system_prompt_for_turn(&build_sys), frozen);
+    let delta = chat.messages.last().unwrap()["entropy_runtime_delta"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        delta.contains("+ Plan written in Plan mode: `.entropy/plans/cache/`"),
+        "{delta}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

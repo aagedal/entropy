@@ -395,6 +395,10 @@ pub struct Chat {
     /// `frozen_system_prompt` or via append-only `<runtime_update>` deltas).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_system_prompt: Option<String>,
+    /// Model / tools / wire-system-prompt fingerprint of the last request prefix, used to warn
+    /// before an in-session change forces a full reprocess (see [`crate::reprocess_notice`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_fingerprint: Option<crate::engine::PrefixFingerprint>,
     /// Whether the user archived this thread from the multi-thread overview.
     #[serde(default, skip_serializing_if = "is_false")]
     pub archived: bool,
@@ -1280,6 +1284,7 @@ impl Chat {
             prune_state: PruneState::default(),
             frozen_system_prompt: None,
             last_system_prompt: None,
+            prefix_fingerprint: None,
             parent_id: None,
             forked_at: None,
             subagent: None,
@@ -1380,6 +1385,34 @@ impl Chat {
         self.prune_state.reset();
         self.frozen_system_prompt = None;
         self.last_system_prompt = None;
+    }
+
+    /// The system prompt [`Self::sync_system_prompt_for_turn`] would send for
+    /// `current_system_prompt`, without recording anything: the frozen prompt while an
+    /// append-only delta suffices, otherwise `current_system_prompt` (a full prefix refresh).
+    pub fn wire_system_prompt_preview<'a>(&'a self, current_system_prompt: &'a str) -> &'a str {
+        let active = &self.messages[self.active_start_index()..];
+        let Some(frozen) = self.frozen_system_prompt.as_deref() else {
+            return current_system_prompt;
+        };
+        if !active
+            .iter()
+            .any(|m| m["role"].as_str() == Some("assistant"))
+        {
+            return current_system_prompt;
+        }
+        let prev = self.last_system_prompt.as_deref().unwrap_or(frozen);
+        let tail_is_user = active
+            .last()
+            .is_some_and(|m| m["role"].as_str() == Some("user"));
+        if prev == current_system_prompt
+            || (tail_is_user
+                && crate::prompt::compute_prompt_delta(prev, current_system_prompt).is_some())
+        {
+            frozen
+        } else {
+            current_system_prompt
+        }
     }
 
     /// Resolves the wire system prompt for the upcoming turn while keeping Message 0 byte-for-byte

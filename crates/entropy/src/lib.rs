@@ -112,11 +112,12 @@ pub use edit::{
 };
 pub use engine::{
     ApprovalPolicy, DoomLoopGuard, EventSink, GOAL_MAX_STEPS, HandoffResult, HarnessEvent,
-    MAX_STEPS, ModelEndpoint, PendingUserQuestion, SessionManager, StopReason, StreamReply,
+    MAX_STEPS, ModelEndpoint, PendingUserQuestion, PrefixChange, PrefixFingerprint,
+    REPROCESS_WARN_MIN_TOKENS, ReprocessNotice, SessionManager, StopReason, StreamReply,
     SubagentHandler, TokenUsage, ToolCall, TurnConfig, TurnMetrics, UserQuestionAnswer,
     UserQuestionItem, ask_user_tool_definition, compact_chat, compact_chat_before,
     compact_chat_with_config, compact_chat_with_focus, contains_unparsed_tool_call,
-    estimate_compaction_usage, handoff_chat,
+    estimate_compaction_usage, handoff_chat, is_reprocess_notice, reprocess_notice,
     is_short_intent_without_action, normalize_inline_thinking, normalize_side_chat_history,
     run_turn, side_chat_reply, side_chat_reply_with_masker, side_chat_reply_with_usage,
 };

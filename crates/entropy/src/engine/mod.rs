@@ -2,6 +2,7 @@
 //! automatic context pruning & compaction, and pluggable sub-agent execution.
 
 mod compact;
+mod prefix;
 mod session;
 pub(crate) mod sse;
 mod turn;
@@ -14,6 +15,10 @@ pub use compact::{
     estimate_compaction_usage,
     compact_chat_with_focus, handoff_chat, normalize_side_chat_history, side_chat_reply,
     side_chat_reply_with_masker, side_chat_reply_with_usage,
+};
+pub use prefix::{
+    PrefixChange, PrefixFingerprint, REPROCESS_WARN_MIN_TOKENS, ReprocessNotice,
+    is_reprocess_notice, reprocess_notice,
 };
 pub use session::SessionManager;
 pub use sse::{
