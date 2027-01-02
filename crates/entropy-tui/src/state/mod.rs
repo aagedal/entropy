@@ -176,6 +176,9 @@ pub struct AppState {
     pub saved_toolset_before_minimal: Option<entropy::ToolSet>,
     /// Approval policy active before entering minimal context mode, restored when exiting it.
     pub saved_approvals_before_minimal: Option<ApprovalPolicy>,
+    /// Prefix the user was warned about (model/tools/prompt change that reprocesses the whole
+    /// conversation); sending again with the same would-be prefix confirms it.
+    pub pending_reprocess_confirm: Option<entropy::PrefixFingerprint>,
     pub approvals: ApprovalPolicy,
     pub sandbox: SandboxMode,
     pub skills: Vec<Skill>,
@@ -555,6 +558,7 @@ impl AppState {
             toolset_user_override: false,
             saved_toolset_before_minimal: None,
             saved_approvals_before_minimal: None,
+            pending_reprocess_confirm: None,
             approvals,
             sandbox,
             // Skills are discovered asynchronously in the background after first render so TUI launch is instant.

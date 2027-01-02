@@ -5098,6 +5098,11 @@ async fn tui_plan_toggle_keeps_tools_byte_identical_and_refuses_side_effects() {
             ("c_bash", "bash", serde_json::json!({"command": "touch bash_ran.txt"})),
             ("c_lint", "lint", serde_json::json!({})),
             ("c_read", "read", serde_json::json!({"path": "note.txt"})),
+            (
+                "c_plan",
+                "write",
+                serde_json::json!({"path": ".entropy/plans/demo/overview.md", "content": "# Plan\n"}),
+            ),
         ]),
         sse_text("Here is the plan."),
         sse_text("Build turn."),
@@ -5152,6 +5157,16 @@ async fn tui_plan_toggle_keeps_tools_byte_identical_and_refuses_side_effects() {
     assert!(tool_result(&chat.messages, "c_read").contains("original"));
     assert_eq!(std::fs::read_to_string(dir.join("note.txt")).unwrap(), "original\n");
     assert!(!dir.join("bash_ran.txt").exists() && !dir.join("custom_ran.txt").exists());
+    // ... but the plan itself may be written, and is git-ignored.
+    assert!(!tool_result(&chat.messages, "c_plan").starts_with("Error"));
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".entropy/plans/demo/overview.md")).unwrap(),
+        "# Plan\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".entropy/plans/.gitignore")).unwrap(),
+        "*\n"
+    );
 
     // Back to Build: the tools array sent to the model is byte-identical.
     let _ = state.toggle_plan_mode();
@@ -5160,6 +5175,27 @@ async fn tui_plan_toggle_keeps_tools_byte_identical_and_refuses_side_effects() {
     let plan_tools = captured_tools(&captured, 0);
     assert_eq!(plan_tools, captured_tools(&captured, 2));
     assert_eq!(plan_tools, build_cfg_tools);
+    // So is the system prompt; the mode change and the plan handoff ride on the new user turn.
+    {
+        let reqs = captured.lock().unwrap();
+        let system = |i: usize| serde_json::to_string(&reqs[i]["messages"][0]).unwrap();
+        assert_eq!(system(0), system(2));
+        assert!(
+            system(0).contains(".entropy/plans/<name>/"),
+            "{}",
+            system(0)
+        );
+        let last_user = reqs[2]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "user")
+            .map(|m| serde_json::to_string(m).unwrap())
+            .unwrap();
+        assert!(last_user.contains("<runtime_update>"), "{last_user}");
+        assert!(last_user.contains("`.entropy/plans/demo/`"), "{last_user}");
+    }
     for name in ["edit", "write", "bash", "lint", "subagent", "tasks"] {
         assert!(
             plan_tools.contains(&format!("\"name\":\"{name}\"")),
@@ -5291,5 +5327,75 @@ async fn headless_plan_run_keeps_tools_byte_identical_and_refuses_side_effects()
         );
     }
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reprocess_warning_blocks_the_first_send_and_confirms_on_the_second() {
+    let dir = std::env::temp_dir().join(format!(
+        "entropy-tui-reprocess-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut conn = crate::connect::Connection::pending(&crate::connect::ConnectionSpec::default());
+    conn.base_url = "http://127.0.0.1:9/v1".into();
+    conn.model = "mock-model".into();
+    conn.context_window = 131_072;
+    conn.reachable = true;
+    conn.connecting = false;
+    let mut state = AppState::new(
+        dir.clone(),
+        entropy::ChatStore::at(dir.join("chats")),
+        conn,
+        EntropyConfig::default(),
+        ApprovalPolicy::Never,
+        state::WorkspaceCapabilities {
+            edits: true,
+            bash: true,
+            subagents: true,
+        },
+        entropy::Chat::new("p1"),
+    );
+    let cfg = tui_foreground_turn_config(&state);
+    // No recorded prefix yet (fresh chat): nothing to warn about.
+    assert!(confirm_prefix_reprocess(&mut state, &cfg));
+
+    // A large conversation whose last request used another model.
+    state.chat.messages.extend([
+        serde_json::json!({"role": "user", "content": "x".repeat(60_000)}),
+        serde_json::json!({"role": "assistant", "content": "ok"}),
+        serde_json::json!({"role": "user", "content": "continue"}),
+    ]);
+    let mut old = cfg.endpoint.clone();
+    old.model = "other-model".into();
+    state.chat.prefix_fingerprint = Some(entropy::PrefixFingerprint::compute(
+        &old,
+        &cfg.tool_definitions(),
+        &cfg.system_prompt,
+    ));
+    let notices = state.notices.len();
+    assert!(
+        !confirm_prefix_reprocess(&mut state, &cfg),
+        "first send warns"
+    );
+    let notice = &state.notices.last().unwrap().text;
+    assert!(state.notices.len() == notices + 1 && !state.notices.last().unwrap().is_error);
+    assert!(
+        notice.starts_with("Switching model will reprocess ~1")
+            && notice.ends_with("Press Enter again to send."),
+        "{notice}"
+    );
+    assert!(
+        confirm_prefix_reprocess(&mut state, &cfg),
+        "second send confirms"
+    );
+    assert!(state.pending_reprocess_confirm.is_none());
+    // The confirmed prefix is recorded, so neither the TUI nor the engine warns again.
+    assert!(entropy::reprocess_notice(&cfg, &state.chat).is_none());
+    assert!(confirm_prefix_reprocess(&mut state, &cfg));
     let _ = std::fs::remove_dir_all(&dir);
 }

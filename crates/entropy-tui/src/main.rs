@@ -4420,6 +4420,11 @@ pub(crate) fn submit_user_message(
 
     if !launch_turn_task(state, stopped, steer_rx, follow_up_rx, checkpoint, tx, true) {
         state.chat.messages.pop();
+        // Keep the prompt (e.g. to confirm a reprocess warning by pressing Enter again).
+        state.restore_queued_prompt_to_composer(QueuedPrompt {
+            text,
+            images: Vec::new(),
+        });
         let max_idx = state.chat.messages.len();
         for notice in &mut state.notices {
             notice.after_message = notice.after_message.min(max_idx);
@@ -4497,6 +4502,27 @@ pub(crate) fn resume_interrupted_turn(state: &mut AppState, tx: &mpsc::Unbounded
     let turn_message_index = state.chat.messages.len();
     let checkpoint = Arc::new(CheckpointRecorder::new(turn_message_index, "Resumed turn"));
     let _ = launch_turn_task(state, stopped, steer_rx, follow_up_rx, checkpoint, tx, false);
+}
+
+/// Asks for confirmation before a send that would reprocess a non-trivial conversation because
+/// the cached prefix changed (model/provider switch, different tools array, or a system prompt
+/// rewrite too large for a `<runtime_update>` delta). Returns `false` after warning; sending
+/// again with the same would-be prefix confirms and records it so the engine stays quiet.
+fn confirm_prefix_reprocess(state: &mut AppState, cfg: &TurnConfig) -> bool {
+    let Some(notice) = entropy::reprocess_notice(cfg, &state.chat) else {
+        state.pending_reprocess_confirm = None;
+        return true;
+    };
+    if state.pending_reprocess_confirm.take() == Some(notice.fingerprint) {
+        state.chat.prefix_fingerprint = Some(notice.fingerprint);
+        return true;
+    }
+    state.pending_reprocess_confirm = Some(notice.fingerprint);
+    state.push_notice(
+        format!("{} Press Enter again to send.", notice.message()),
+        false,
+    );
+    false
 }
 
 fn launch_turn_task(
@@ -4583,6 +4609,10 @@ fn launch_turn_task(
     cfg.max_steps = state.max_steps;
     cfg.ask_user = state.effective_toolset().ask_user;
     cfg.persistent = state.persistent_mode;
+    if save_before_run && !confirm_prefix_reprocess(state, &cfg) {
+        state.sessions.end_turn(&state.chat.id);
+        return false;
+    }
 
     let turn_id = state.allocate_turn_id();
     state.busy = true;
