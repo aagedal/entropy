@@ -40,6 +40,7 @@ pub mod memory_supersede;
 pub mod mentions;
 pub mod models;
 pub mod path_rules;
+pub mod plans;
 pub mod profile;
 pub mod prompt;
 pub mod sandbox;

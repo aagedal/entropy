@@ -1957,6 +1957,9 @@ pub(crate) fn build_turn_config_with_host(
     }
     prompt_cfg.commands = capabilities.bash && !plan_mode;
     prompt_cfg.edits = capabilities.edits && !plan_mode;
+    // Plan mode still lets `write`/`edit` create plan files under `.entropy/plans/<name>/`.
+    prompt_cfg.plan_files =
+        plan_mode && capabilities.edits && (effective_toolset.write || effective_toolset.edit);
     prompt_cfg.subagents = capabilities.subagents && effective_toolset.subagent && !minimal_context;
     prompt_cfg.trust_project_prompts = host.workspace_trusted;
     prompt_cfg.path_rules = config.permissions.path_boundary_rules();

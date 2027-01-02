@@ -169,6 +169,7 @@ impl Workspace {
                 path_mapper: None,
                 allowed_read_files: HashSet::new(),
                 path_rules: crate::path_rules::PathBoundaryRules::default(),
+                plan_files_only: false,
             }),
             runner,
             unsandboxed_runner: None,
@@ -216,8 +217,14 @@ impl Workspace {
     /// `bash`, and the mutating `lsp` ops keep their schemas but calls are refused with a short
     /// "disabled in Plan mode" error. Build the workspace with the Build-mode capabilities and
     /// toolset, then flip this flag, so Plan ↔ Build switches keep the KV cache warm.
+    ///
+    /// The one exception is plan files: `write` / `edit` may create or update
+    /// `.entropy/plans/<name>/<file>.md` (see [`crate::plans`]). The resolver then confines every
+    /// write to that tree after symlink resolution, and `.git` / `hidden_paths` /
+    /// `write_protected_paths` guards still apply.
     pub fn with_plan_mode(mut self, plan_mode: bool) -> Self {
         self.plan_mode = plan_mode;
+        Arc::make_mut(&mut self.resolver).plan_files_only = plan_mode;
         self
     }
 
@@ -234,9 +241,21 @@ impl Workspace {
             return None;
         }
         match name {
-            "write" | "edit" | "apply_patch" => Some(format!(
-                "Error: `{name}` is disabled in Plan mode; describe the change instead."
+            "write" | "edit"
+                if crate::wire::parse_tool_args_object(raw_args)
+                    .and_then(|args| args["path"].as_str().map(str::to_string))
+                    .is_some_and(|path| self.resolver.is_plan_file_arg(&path)) =>
+            {
+                None
+            }
+            "write" | "edit" => Some(format!(
+                "Error: `{name}` is disabled in Plan mode except for plan files under `{}/<name>/` (e.g. `overview.md`); describe other changes instead.",
+                crate::plans::PLANS_DIR
             )),
+            "apply_patch" => Some(
+                "Error: `apply_patch` is disabled in Plan mode; describe the change instead."
+                    .to_string(),
+            ),
             "bash" => Some(
                 "Error: `bash` is disabled in Plan mode; suggest the command instead.".to_string(),
             ),
@@ -246,6 +265,27 @@ impl Workspace {
             ),
             _ => None,
         }
+    }
+
+    /// Creates `.entropy/plans/.gitignore` (`*`) after the first plan-file write so plans are not
+    /// committed by accident. Never overwrites an existing file (or symlink) and skips remote
+    /// host filesystems. Best effort: failures are ignored.
+    fn ensure_plans_gitignore(&self) {
+        if self.host_fs.as_ref().is_some_and(|fs| fs.is_remote()) {
+            return;
+        }
+        let main = self.main();
+        let dir = main.join(crate::plans::PLANS_DIR);
+        let is_real_dir =
+            |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir());
+        if !is_real_dir(&main.join(".entropy")) || !is_real_dir(&dir) {
+            return;
+        }
+        let target = dir.join(".gitignore");
+        if std::fs::symlink_metadata(&target).is_ok() {
+            return;
+        }
+        let _ = path_resolver::write_file_contained(main, &target, b"*\n", false);
     }
 
     /// Configures a granular [`super::ToolSet`] controlling which built-in workspace tools
@@ -1068,6 +1108,13 @@ impl Workspace {
         };
         match result {
             Ok(mut text) => {
+                if matches!(name, "write" | "edit")
+                    && args["path"]
+                        .as_str()
+                        .is_some_and(|p| self.resolver.is_plan_file_arg(p))
+                {
+                    self.ensure_plans_gitignore();
+                }
                 if matches!(name, "read" | "write" | "edit") {
                     let instr_note = if let Some(paths) = read_processed_paths {
                         self.collect_lazy_subdir_instructions_for_paths(paths).await

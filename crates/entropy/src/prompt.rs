@@ -1014,7 +1014,14 @@ pub struct PromptConfig {
     /// Workspace path boundary rules (`[permissions] hidden_paths` / `write_protected_paths`)
     /// enforced when reading workspace instruction, override, and project memory files.
     pub path_rules: crate::path_rules::PathBoundaryRules,
+    /// Plan mode with `write`/`edit` available: the read-only line says plans may be written to
+    /// `.entropy/plans/<name>/` (the only writes Plan mode allows; see [`crate::plans`]).
+    pub plan_files: bool,
 }
+
+/// Clause appended to the read-only / Plan-mode line when [`PromptConfig::plan_files`] is set.
+const PLAN_FILES_CLAUSE: &str =
+    " except plan markdown in `.entropy/plans/<name>/` (overview.md, optional parts)";
 
 impl PromptConfig {
     pub fn new(project_name: impl Into<String>, main_folder: PathBuf) -> Self {
@@ -1045,6 +1052,7 @@ impl PromptConfig {
             global_memory_override: None,
             extra_instructions: None,
             path_rules: crate::path_rules::PathBoundaryRules::default(),
+            plan_files: false,
         }
     }
 
@@ -1238,7 +1246,12 @@ pub fn build_breakdown(cfg: &PromptConfig) -> PromptBreakdown {
     let eff_commands = cfg.commands && cfg.toolset.is_none_or(|t| t.bash);
     if !chat_only {
         if !eff_edits && !eff_commands {
-            prompt.push_str("This session is read-only (Plan mode): file edits and shell commands are disabled; suggest changes instead.\n");
+            let plan_files = if cfg.plan_files {
+                PLAN_FILES_CLAUSE
+            } else {
+                ""
+            };
+            prompt.push_str(&format!("This session is read-only (Plan mode): file edits and shell commands are disabled{plan_files}; suggest changes instead.\n"));
         } else if !eff_edits && !effective_minimal {
             prompt.push_str("This project is read-only: suggest changes instead of editing files.\n");
         }
@@ -1540,9 +1553,14 @@ fn append_override_guards(
         return;
     }
     if !eff_edits && !eff_commands {
-        prompt.push_str(
-            "\nRead-only / Plan mode: file edits and shell commands are disabled; inspect code and suggest changes instead.\n",
-        );
+        let plan_files = if cfg.plan_files {
+            PLAN_FILES_CLAUSE
+        } else {
+            ""
+        };
+        prompt.push_str(&format!(
+            "\nRead-only / Plan mode: file edits and shell commands are disabled{plan_files}; inspect code and suggest changes instead.\n",
+        ));
     } else if !eff_edits {
         prompt.push_str("\nThis project is read-only: suggest changes instead of editing files.\n");
     }
@@ -2469,6 +2487,23 @@ mod tests {
         assert!(delta.contains("<runtime_update>"));
         assert!(delta.contains("read-only (Plan mode)"), "{delta}");
         assert!(delta.len() < 1_000, "delta should stay compact: {}", delta.len());
+        assert!(!delta.contains(".entropy/plans"), "{delta}");
+
+        // With `write`/`edit` available, the same one-line Plan-mode text names the plans dir.
+        plan_cfg.plan_files = true;
+        let plan_files_prompt = build(&plan_cfg);
+        let delta = compute_prompt_delta(&build_prompt, &plan_files_prompt).unwrap();
+        let line = delta
+            .lines()
+            .find(|l| l.contains("read-only (Plan mode)"))
+            .expect("plan line");
+        assert!(line.contains("`.entropy/plans/<name>/`"), "{line}");
+        assert!(line.len() < 200, "keep the Plan-mode line short: {line}");
+        assert_eq!(
+            plan_files_prompt.len() - plan_prompt.len(),
+            PLAN_FILES_CLAUSE.len(),
+            "plan files add exactly one clause"
+        );
 
         // Wholesale prompt replacement (>60% changed) returns None to trigger a clean refresh.
         let minimal = "Minimal bash-only mode. Workspace: /tmp/demo.";

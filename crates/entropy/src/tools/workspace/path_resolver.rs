@@ -18,11 +18,27 @@ pub(super) struct PathResolver {
     pub(super) allowed_read_files: HashSet<PathBuf>,
     /// Deterministic workspace path boundaries (`hidden_paths`, `write_protected_paths`).
     pub(super) path_rules: crate::path_rules::PathBoundaryRules,
+    /// Plan mode: every write must land on a plan file (`.entropy/plans/<name>/<file>.md` under
+    /// the main folder), checked on both the lexical and the symlink-resolved path.
+    pub(super) plan_files_only: bool,
 }
 
 impl PathResolver {
     pub(super) fn main(&self) -> &Path {
         &self.folders[0].path
+    }
+
+    /// Returns `true` when raw path argument `raw` names a plan file in the main folder
+    /// (lexically, before symlink resolution; [`Self::resolve`] re-checks the real path).
+    pub(super) fn is_plan_file_arg(&self, raw: &str) -> bool {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return false;
+        }
+        let lexical = crate::path_rules::lexical_normalize(&self.join_unmapped(raw));
+        lexical
+            .strip_prefix(self.main())
+            .is_ok_and(|rel| crate::plans::plan_file_parts(rel).is_some())
     }
 
     fn roots(&self) -> Vec<PathBuf> {
@@ -213,6 +229,19 @@ impl PathResolver {
             }
             return Err(msg);
         };
+        if access == Access::Write
+            && self.plan_files_only
+            && !(self.is_plan_file_arg(raw_path)
+                && real
+                    .strip_prefix(self.main())
+                    .is_ok_and(|rel| crate::plans::plan_file_parts(rel).is_some()))
+        {
+            return Err(format!(
+                "{} is not a plan file; Plan mode only writes `{}/<name>/<file>.md`",
+                self.show(&real),
+                crate::plans::PLANS_DIR
+            ));
+        }
         if access == Access::Write && !folder.writable {
             return Err(format!(
                 "{} is in a read-only folder of this project",
