@@ -4,6 +4,8 @@ All notable changes to Entropy are documented in this file.
 
 ## [Unreleased]
 
+## [0.23.0] - 2027-01-02
+
 ### What's new
 - **Checks before "tests pass".** If the agent says tests or the build pass, but it edited files after the last run, the last run failed, or it never ran a command you asked for (like `` `cargo test` ``), it is asked once to run the check first.
 - **A real summary at the step limit.** On its last step, or when it gets stuck in a loop, the agent writes a summary with tools switched off, instead of stopping with a canned message.
@@ -27,6 +29,8 @@ All notable changes to Entropy are documented in this file.
 - In Plan mode, Entropy refuses edit, delete, move and run requests from external ACP agents, even with `approvals = "never"`. Before, an agent that didn't support a `plan` mode got them approved automatically.
 
 ### Fixes
+- Commands ending in `&` (`cd dir && ./slow_tests.sh > log 2>&1 &`) now run as tracked background jobs. Before, they were killed as soon as the command returned, so the agent kept restarting them.
+- At the step limit, a local model that writes its next tool call as text instead of a summary is asked once more for a plain summary, and the markup never ends up as the final answer.
 - `/stats` now loads your older history even if you ran a turn before opening it for the first time after upgrading.
 - Live output from commands with progress bars (`curl -#`, `docker pull`) shows the latest frame instead of filling the screen.
 - Remote (SSH) commands that print more than 8 MiB report their real exit code, and oversized remote files say so instead of showing an empty error.

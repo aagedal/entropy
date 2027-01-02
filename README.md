@@ -202,7 +202,7 @@ Add `entropy` as a git dependency in your `Cargo.toml` (see [docs/automation-and
 
 ```toml
 [dependencies]
-entropy = { git = "https://github.com/aagedal/entropy", tag = "v0.22.0" }
+entropy = { git = "https://github.com/aagedal/entropy", tag = "v0.23.0" }
 ```
 
 ## License
